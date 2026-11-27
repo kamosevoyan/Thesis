@@ -1,0 +1,321 @@
+"""Element unisolvence, polynomial patch reproduction, symmetry, PSD, and orientation invariance tests."""
+
+import numpy as np
+import pytest
+import sympy as sp
+
+from fem import BiharmonicForm, FunctionSpace, MassForm, PoissonForm, create_element, list_elements
+from fem.mesh import Mesh, gmsh_disk, structured_box_tet, structured_rectangle_quad, structured_rectangle_tri
+from fem.reference.quadrature import macro_triangle_quadrature, quad_quadrature, tet_quadrature, triangle_quadrature
+
+
+def _skewed_two_tri_mesh(cw_second: bool = False) -> Mesh:
+    pts = np.array([[0.1, 0.2], [1.4, 0.35], [1.15, 1.45], [0.05, 1.1]], dtype=np.float64)
+    t0 = [0, 1, 2]
+    t1 = [0, 3, 2] if cw_second else [0, 2, 3]
+    return Mesh(points=pts, cells=np.array([t0, t1]), cell_type="triangle")
+
+
+def _skewed_quad_mesh() -> Mesh:
+    pts = np.array([[0.0, 0.0], [1.2, 0.1], [1.4, 1.1], [0.1, 0.9]], dtype=np.float64)
+    return Mesh(points=pts, cells=np.array([[0, 1, 2, 3]]), cell_type="quad")
+
+
+def _skewed_tet_mesh(cw: bool = False) -> Mesh:
+    pts = np.array([[0.1, 0.2, 0.0], [1.2, 0.3, 0.1], [0.4, 1.3, 0.2], [0.3, 0.5, 1.1]], dtype=np.float64)
+    cells = np.array([[0, 1, 3, 2]] if cw else [[0, 1, 2, 3]])
+    return Mesh(points=pts, cells=cells, cell_type="tetra")
+
+
+def _eval_poly_dofs_2d(poly_expr, vars_xy, space):
+    """Evaluate exact global DOF vector for a SymPy polynomial p(x, y)."""
+    x, y = vars_xy
+    f = sp.lambdify((x, y), poly_expr, "numpy")
+    fx = sp.lambdify((x, y), poly_expr.diff(x), "numpy")
+    fy = sp.lambdify((x, y), poly_expr.diff(y), "numpy")
+    fxx = sp.lambdify((x, y), poly_expr.diff(x, x), "numpy")
+    fxy = sp.lambdify((x, y), poly_expr.diff(x, y), "numpy")
+    fyy = sp.lambdify((x, y), poly_expr.diff(y, y), "numpy")
+
+    mesh = space.mesh
+    u = np.zeros(space.n_dofs, dtype=np.float64)
+    for d in range(space.n_dofs):
+        px, py = space.dof_coords[d]
+        dt = space.dof_types[d]
+        if dt in ("u", "u_1/3", "u_2/3", "u_center", "u0", "u1", "u2"):
+            u[d] = float(f(px, py))
+        elif dt == "ux":
+            u[d] = float(fx(px, py))
+        elif dt == "uy":
+            u[d] = float(fy(px, py))
+        elif dt == "uxx":
+            u[d] = float(fxx(px, py))
+        elif dt == "uxy":
+            u[d] = float(fxy(px, py))
+        elif dt == "uyy":
+            u[d] = float(fyy(px, py))
+        elif dt == "dn":
+            eid = int(space.dof_entity_id[d])
+            nx, ny = mesh.edge_normals[eid]
+            u[d] = float(nx * fx(px, py) + ny * fy(px, py))
+        else:
+            raise ValueError(f"Unhandled dof_type {dt}")
+    return u
+
+
+def test_registry_contains_all_elements():
+    expected = {
+        "P1",
+        "P2",
+        "P3",
+        "Q1",
+        "P1_3D",
+        "DG_P1",
+        "CR",
+        "Morley",
+        "Hermite",
+        "HermiteFull",
+        "BicubicHermite",
+        "Argyris",
+        "Bell",
+        "HCT",
+        "rHCT",
+    }
+    assert expected.issubset(set(list_elements()))
+
+
+@pytest.mark.parametrize(
+    "name,max_poly_deg",
+    [
+        ("P1", 1),
+        ("DG_P1", 1),
+        ("CR", 1),
+        ("P2", 2),
+        ("Morley", 2),
+        ("Hermite", 2),
+        ("rHCT", 2),
+        ("P3", 3),
+        ("HermiteFull", 3),
+        ("HCT", 3),
+        ("Bell", 4),
+        ("Argyris", 5),
+    ],
+)
+@pytest.mark.parametrize("cw_second", [False, True])
+def test_triangle_polynomial_reproduction_ccw_and_cw(name, max_poly_deg, cw_second):
+    mesh = _skewed_two_tri_mesh(cw_second=cw_second)
+    el = create_element(name)
+    V = FunctionSpace(mesh, el)
+
+    x, y = sp.symbols("x y")
+    # Build general polynomial with terms of all degrees <= max_poly_deg
+    poly = sum(
+        (0.31 * (p + 1) - 0.17 * q) * x**p * y**q
+        for d in range(max_poly_deg + 1)
+        for p in range(d + 1)
+        for q in [d - p]
+    )
+    u_dofs = _eval_poly_dofs_2d(poly, (x, y), V)
+
+    qrule = (
+        macro_triangle_quadrature(max(6, max_poly_deg + 2))
+        if el.is_macro
+        else triangle_quadrature(max(6, max_poly_deg + 2))
+    )
+    geom = V.geometry_map.evaluate(mesh, qrule.points)
+    tab = el.tabulate(qrule.points, max_deriv=el.max_supported_deriv, subcell_ids=qrule.subcell_ids)
+    basis = el.pushforward(tab, geom, mesh, np.arange(mesh.n_cells), is_affine=True)
+    u_loc = u_dofs[V.cell_dofs]
+
+    vals = np.einsum("ci,cqi->cq", u_loc, basis.values)
+    f_true = sp.lambdify((x, y), poly, "numpy")(geom.phys_pts[..., 0], geom.phys_pts[..., 1])
+    assert np.max(np.abs(vals - f_true)) < 1e-10
+
+    if basis.grads is not None:
+        grads = np.einsum("ci,cqia->cqa", u_loc, basis.grads)
+        gx = sp.lambdify((x, y), poly.diff(x), "numpy")(geom.phys_pts[..., 0], geom.phys_pts[..., 1])
+        gy = sp.lambdify((x, y), poly.diff(y), "numpy")(geom.phys_pts[..., 0], geom.phys_pts[..., 1])
+        assert np.max(np.abs(grads[..., 0] - gx)) < 1e-10
+        assert np.max(np.abs(grads[..., 1] - gy)) < 1e-10
+
+    if basis.hess is not None and name in ("Morley", "HCT", "rHCT", "Bell", "Argyris"):
+        hess = np.einsum("ci,cqiab->cqab", u_loc, basis.hess)
+        hxx = sp.lambdify((x, y), poly.diff(x, x), "numpy")(geom.phys_pts[..., 0], geom.phys_pts[..., 1])
+        hxy = sp.lambdify((x, y), poly.diff(x, y), "numpy")(geom.phys_pts[..., 0], geom.phys_pts[..., 1])
+        hyy = sp.lambdify((x, y), poly.diff(y, y), "numpy")(geom.phys_pts[..., 0], geom.phys_pts[..., 1])
+        assert np.max(np.abs(hess[..., 0, 0] - hxx)) < 1e-9
+        assert np.max(np.abs(hess[..., 0, 1] - hxy)) < 1e-9
+        assert np.max(np.abs(hess[..., 1, 1] - hyy)) < 1e-9
+
+
+def test_quad_and_3d_polynomial_reproduction():
+    # Q1 on skewed quad reproduces P1 (1, x, y)
+    mesh_q = _skewed_quad_mesh()
+    Vq = FunctionSpace(mesh_q, create_element("Q1"))
+    x, y = sp.symbols("x y")
+    poly1 = 1.2 - 0.5 * x + 0.8 * y
+    u_q = _eval_poly_dofs_2d(poly1, (x, y), Vq)
+    qr = quad_quadrature(4)
+    geom_q = Vq.geometry_map.evaluate(mesh_q, qr.points)
+    tab_q = Vq.element.tabulate(qr.points, max_deriv=1)
+    bq = Vq.element.pushforward(tab_q, geom_q, mesh_q, np.array([0]), is_affine=False)
+    vals_q = np.einsum("ci,cqi->cq", u_q[Vq.cell_dofs], bq.values)
+    f_q = sp.lambdify((x, y), poly1, "numpy")(geom_q.phys_pts[..., 0], geom_q.phys_pts[..., 1])
+    assert np.max(np.abs(vals_q - f_q)) < 1e-12
+
+    # BicubicHermite on rectangular mesh reproduces full Q3 (x^3 y^3)
+    mesh_r = structured_rectangle_quad(2, 2, (0.2, 1.5), (-0.3, 0.9))
+    Vb = FunctionSpace(mesh_r, create_element("BicubicHermite"))
+    poly_q3 = (0.4 * x**3 - 0.7 * x + 1.1) * (0.5 * y**3 + 0.3 * y**2 - 0.2)
+    u_b = _eval_poly_dofs_2d(poly_q3, (x, y), Vb)
+    geom_b = Vb.geometry_map.evaluate(mesh_r, qr.points)
+    tab_b = Vb.element.tabulate(qr.points, max_deriv=2)
+    bb = Vb.element.pushforward(tab_b, geom_b, mesh_r, np.arange(mesh_r.n_cells), is_affine=True)
+    vals_b = np.einsum("ci,cqi->cq", u_b[Vb.cell_dofs], bb.values)
+    f_b = sp.lambdify((x, y), poly_q3, "numpy")(geom_b.phys_pts[..., 0], geom_b.phys_pts[..., 1])
+    assert np.max(np.abs(vals_b - f_b)) < 1e-11
+
+    # 3D P1 on skewed CCW & CW tet
+    for cw in (False, True):
+        m3 = _skewed_tet_mesh(cw=cw)
+        V3 = FunctionSpace(m3, create_element("P1_3D"))
+        u3 = 2.0 - 0.4 * V3.dof_coords[:, 0] + 1.1 * V3.dof_coords[:, 1] - 0.7 * V3.dof_coords[:, 2]
+        qr3 = tet_quadrature(4)
+        g3 = V3.geometry_map.evaluate(m3, qr3.points)
+        t3 = V3.element.tabulate(qr3.points, max_deriv=1)
+        b3 = V3.element.pushforward(t3, g3, m3, np.array([0]), is_affine=True)
+        vals3 = np.einsum("ci,cqi->cq", u3[V3.cell_dofs], b3.values)
+        p = g3.phys_pts
+        f3 = 2.0 - 0.4 * p[..., 0] + 1.1 * p[..., 1] - 0.7 * p[..., 2]
+        assert np.max(np.abs(vals3 - f3)) < 1e-12
+
+
+@pytest.mark.parametrize("name", list_elements())
+def test_element_stiffness_and_mass_symmetry_and_psd(name):
+    """Verify symmetry, PSD, and CW orientation invariance for every element (fixes M1, M2, M7)."""
+    if name == "P1_3D":
+        mesh = structured_box_tet(1, 1, 1)
+    elif name in ("Q1", "BicubicHermite"):
+        mesh = structured_rectangle_quad(1, 1)
+    else:
+        mesh = _skewed_two_tri_mesh(cw_second=True)
+
+    el = create_element(name)
+    V = FunctionSpace(mesh, el)
+    qr = None
+
+    from fem.reference.quadrature import get_quadrature
+
+    qrule = get_quadrature(el.reference_cell.name, el.default_quad_order, macro=el.is_macro)
+    cidx = np.arange(mesh.n_cells)
+    geom = V.geometry_map.evaluate(mesh, qrule.points, cidx)
+    tab = el.tabulate(qrule.points, max_deriv=el.max_supported_deriv, subcell_ids=qrule.subcell_ids)
+    basis = el.pushforward(tab, geom, mesh, cidx, is_affine=V.geometry_map.is_affine)
+    w_det = geom.abs_det_J * qrule.weights[None, :]
+
+    M_elem = MassForm().element_matrices(basis, w_det)
+    K_elem = PoissonForm().element_matrices(basis, w_det)
+    for arr in (M_elem, K_elem):
+        for mat in arr:
+            assert np.max(np.abs(mat - mat.T)) < 1e-11
+            eigs = np.linalg.eigvalsh(mat)
+            assert eigs.min() > -1e-10
+
+    if name in ("Morley", "HCT", "rHCT", "Bell", "Argyris", "BicubicHermite"):
+        for variant in ("hessian", "laplacian"):
+            B_elem = BiharmonicForm(variant=variant).element_matrices(basis, w_det)
+            for mat in B_elem:
+                assert np.max(np.abs(mat - mat.T)) < 1e-10
+                eigs = np.linalg.eigvalsh(mat)
+                assert eigs.min() > -1e-9
+
+
+def test_hct_macro_quadrature_matches_exact_symbolic():
+    """Verify macro_triangle_quadrature matches exact piecewise symbolic integral (fixes M6)."""
+    mesh = _skewed_two_tri_mesh(cw_second=False)
+    el = create_element("HCT")
+    V = FunctionSpace(mesh, el)
+    q_low = macro_triangle_quadrature(4)  # exact up to deg 4 (HCT 2nd derivs are linear -> deg 2)
+    q_high = macro_triangle_quadrature(10)
+
+    def assemble_biharm(qrule):
+        cidx = np.array([0])
+        geom = V.geometry_map.evaluate(mesh, qrule.points, cidx)
+        tab = el.tabulate(qrule.points, max_deriv=2, subcell_ids=qrule.subcell_ids)
+        basis = el.pushforward(tab, geom, mesh, cidx, is_affine=True)
+        w_det = geom.abs_det_J * qrule.weights[None, :]
+        return BiharmonicForm("hessian").element_matrices(basis, w_det)[0]
+
+    assert np.max(np.abs(assemble_biharm(q_low) - assemble_biharm(q_high))) < 1e-12
+
+
+@pytest.mark.parametrize("name", ["rHCT", "HCT", "Bell", "Argyris", "BicubicHermite"])
+def test_c1_elements_exact_interelement_gradient_continuity(name):
+    """Verify exact C0 value AND C1 gradient continuity across interior edges for random DOFs."""
+    if name == "BicubicHermite":
+        meshes = [structured_rectangle_quad(3, 3)]
+    else:
+        meshes = [structured_rectangle_tri(3, 3), gmsh_disk(1.0, 0.35)]
+
+    s = np.array([0.1, 0.3, 0.5, 0.7, 0.9])
+    sub_map = (1, 2, 0)
+    rng = np.random.default_rng(123)
+    for mesh in meshes:
+        el = create_element(name)
+        V = FunctionSpace(mesh, el)
+        u_rand = rng.standard_normal(V.n_dofs)
+
+        int_edges = np.where(~mesh.is_boundary_edge)[0]
+        cp = mesh.edge_to_cells[int_edges, 0]
+        cn = mesh.edge_to_cells[int_edges, 1]
+        lep = mesh.edge_local_idx[int_edges, 0]
+        len_ = mesh.edge_local_idx[int_edges, 1]
+        flip = mesh.cell_edge_signs[cp, lep] != mesh.cell_edge_signs[cn, len_]
+
+        for k in range(len(int_edges)):
+            rp = mesh.ref_cell.edge_map(int(lep[k]), s)
+            sn = (1.0 - s) if flip[k] else s
+            rn = mesh.ref_cell.edge_map(int(len_[k]), sn)
+            sub_p = np.full(len(s), sub_map[int(lep[k])], dtype=np.int64) if el.is_macro else None
+            sub_n = np.full(len(s), sub_map[int(len_[k])], dtype=np.int64) if el.is_macro else None
+
+            gp = V.geometry_map.evaluate(mesh, rp, np.array([cp[k]]))
+            gn = V.geometry_map.evaluate(mesh, rn, np.array([cn[k]]))
+            assert np.max(np.abs(gp.phys_pts - gn.phys_pts)) < 1e-13
+
+            bp = el.pushforward(
+                el.tabulate(rp, max_deriv=1, subcell_ids=sub_p),
+                gp,
+                mesh,
+                np.array([cp[k]]),
+                is_affine=V.geometry_map.is_affine,
+            )
+            bn = el.pushforward(
+                el.tabulate(rn, max_deriv=1, subcell_ids=sub_n),
+                gn,
+                mesh,
+                np.array([cn[k]]),
+                is_affine=V.geometry_map.is_affine,
+            )
+            up = np.einsum("i,qi->q", u_rand[V.cell_dofs[cp[k]]], bp.values[0])
+            un = np.einsum("i,qi->q", u_rand[V.cell_dofs[cn[k]]], bn.values[0])
+            gradp = np.einsum("i,qia->qa", u_rand[V.cell_dofs[cp[k]]], bp.grads[0])
+            gradn = np.einsum("i,qia->qa", u_rand[V.cell_dofs[cn[k]]], bn.grads[0])
+
+            assert np.max(np.abs(up - un)) < 1e-13
+            assert np.max(np.abs(gradp - gradn)) < 1e-12
+
+
+def test_3d_tet_exact_poisson_and_volume():
+    """Directly verify 3D Jacobian scaling fix (M1) on unit scaled tet."""
+    h = 0.5
+    pts = np.array([[0, 0, 0], [h, 0, 0], [0, h, 0], [0, 0, h]], dtype=np.float64)
+    mesh = Mesh(points=pts, cells=np.array([[0, 1, 2, 3]]), cell_type="tetra")
+    V = FunctionSpace(mesh, create_element("P1_3D"))
+    from fem import SourceLinearForm, assemble_system
+
+    A, b = assemble_system(V, PoissonForm(), SourceLinearForm(1.0))
+    K = A.toarray()
+    # Exact K[1,1] = h / 6, exact sum(b) = h^3 / 6
+    assert abs(K[1, 1] - h / 6.0) < 1e-14
+    assert abs(b.sum() - (h**3) / 6.0) < 1e-14

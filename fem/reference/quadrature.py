@@ -1,0 +1,127 @@
+"""Exact Gauss-Legendre, Duffy simplex, quad, and HCT macro-triangle quadrature rules."""
+
+from __future__ import annotations
+
+import math
+from dataclasses import dataclass
+from functools import lru_cache
+
+import numpy as np
+
+
+@dataclass(frozen=True)
+class QuadratureRule:
+    """Quadrature points and weights on a reference cell."""
+
+    points: np.ndarray
+    weights: np.ndarray
+    subcell_ids: np.ndarray | None = None
+
+
+@lru_cache(maxsize=64)
+def gauss_legendre_1d(order: int) -> QuadratureRule:
+    """Gauss-Legendre rule on [0, 1] exact for polynomials of degree <= order."""
+    n = max(1, math.ceil((order + 1) / 2))
+    xi, w = np.polynomial.legendre.leggauss(n)
+    pts = (0.5 * (xi + 1.0))[:, None]
+    wts = 0.5 * w
+    return QuadratureRule(points=pts.astype(np.float64), weights=wts.astype(np.float64))
+
+
+@lru_cache(maxsize=64)
+def triangle_quadrature(order: int) -> QuadratureRule:
+    """Duffy-transformed Gauss-Legendre rule on reference triangle, exact for degree <= order.
+
+    Points are strictly interior to the triangle (never on edges or vertices) and
+    weights sum to 0.5.
+    """
+    n = max(1, math.ceil((order + 2) / 2))
+    r1d = gauss_legendre_1d(2 * n - 1)
+    s = r1d.points[:, 0]
+    ws = r1d.weights
+
+    S, T = np.meshgrid(s, s, indexing="ij")
+    WS, WT = np.meshgrid(ws, ws, indexing="ij")
+
+    x = S.ravel()
+    y = ((1.0 - S) * T).ravel()
+    w = (WS * WT * (1.0 - S)).ravel()
+    pts = np.stack([x, y], axis=-1)
+    return QuadratureRule(points=pts.astype(np.float64), weights=w.astype(np.float64))
+
+
+@lru_cache(maxsize=64)
+def macro_triangle_quadrature(order: int) -> QuadratureRule:
+    """Composite quadrature rule for HCT/rHCT barycentric macro-triangles.
+
+    Applies triangle_quadrature(order) separately on each of the 3 subtriangles
+    so no quadrature point ever crosses internal C1-discontinuous 2nd-derivative
+    interfaces or lies on the barycenter.
+    """
+    base = triangle_quadrature(order)
+    bary = np.array([1.0 / 3.0, 1.0 / 3.0], dtype=np.float64)
+    verts = np.array([[0.0, 0.0], [1.0, 0.0], [0.0, 1.0]], dtype=np.float64)
+    # Subtriangle 0: (v0, v1, bary) - touches edge 2
+    # Subtriangle 1: (v1, v2, bary) - touches edge 0
+    # Subtriangle 2: (v2, v0, bary) - touches edge 1
+    subtris = [(verts[0], verts[1], bary), (verts[1], verts[2], bary), (verts[2], verts[0], bary)]
+    all_pts = []
+    all_wts = []
+    all_ids = []
+    u = base.points[:, 0:1]
+    v = base.points[:, 1:2]
+    l0 = 1.0 - u - v
+    for sid, (p0, p1, p2) in enumerate(subtris):
+        pts = l0 * p0[None, :] + u * p1[None, :] + v * p2[None, :]
+        # Each subtriangle has area 1/6 vs reference triangle area 1/2 -> scale = 1/3
+        wts = base.weights / 3.0
+        all_pts.append(pts)
+        all_wts.append(wts)
+        all_ids.append(np.full(len(wts), sid, dtype=np.int64))
+
+    return QuadratureRule(
+        points=np.concatenate(all_pts, axis=0),
+        weights=np.concatenate(all_wts, axis=0),
+        subcell_ids=np.concatenate(all_ids, axis=0),
+    )
+
+
+@lru_cache(maxsize=64)
+def quad_quadrature(order: int) -> QuadratureRule:
+    """Tensor-product Gauss-Legendre rule on [0, 1]^2 exact for tensor degree <= order."""
+    r1d = gauss_legendre_1d(order)
+    p = r1d.points[:, 0]
+    w = r1d.weights
+    X, Y = np.meshgrid(p, p, indexing="ij")
+    WX, WY = np.meshgrid(w, w, indexing="ij")
+    pts = np.stack([X.ravel(), Y.ravel()], axis=-1)
+    wts = (WX * WY).ravel()
+    return QuadratureRule(points=pts.astype(np.float64), weights=wts.astype(np.float64))
+
+
+@lru_cache(maxsize=64)
+def tet_quadrature(order: int) -> QuadratureRule:
+    """Duffy-transformed Gauss-Legendre rule on reference tetrahedron, exact for degree <= order."""
+    n = max(1, math.ceil((order + 3) / 2))
+    r1d = gauss_legendre_1d(2 * n - 1)
+    p = r1d.points[:, 0]
+    w = r1d.weights
+    U, V, W = np.meshgrid(p, p, p, indexing="ij")
+    WU, WV, WW = np.meshgrid(w, w, w, indexing="ij")
+    x = U.ravel()
+    y = ((1.0 - U) * V).ravel()
+    z = ((1.0 - U) * (1.0 - V) * W).ravel()
+    wt = (WU * WV * WW * (1.0 - U) ** 2 * (1.0 - V)).ravel()
+    pts = np.stack([x, y, z], axis=-1)
+    return QuadratureRule(points=pts.astype(np.float64), weights=wt.astype(np.float64))
+
+
+def get_quadrature(cell_name: str, order: int, macro: bool = False) -> QuadratureRule:
+    """Dispatch quadrature rule by reference cell name."""
+    if cell_name == "triangle":
+        return macro_triangle_quadrature(order) if macro else triangle_quadrature(order)
+    if cell_name == "quad":
+        return quad_quadrature(order)
+    if cell_name == "tetra":
+        return tet_quadrature(order)
+    raise ValueError(f"Unsupported reference cell '{cell_name}'.")

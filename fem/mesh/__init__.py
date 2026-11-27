@@ -1,0 +1,29 @@
+"""Unified mesh representation, canonical topology, and mesh generators."""
+
+from fem.mesh.generators import (
+    from_triangle,
+    gmsh_disk,
+    gmsh_ellipse,
+    gmsh_lshape,
+    gmsh_rectangle,
+    gmsh_sphere,
+    split_double_boundary_cells,
+    structured_box_tet,
+    structured_rectangle_quad,
+    structured_rectangle_tri,
+)
+from fem.mesh.mesh import Mesh
+
+__all__ = [
+    "Mesh",
+    "structured_rectangle_tri",
+    "structured_rectangle_quad",
+    "structured_box_tet",
+    "gmsh_disk",
+    "gmsh_ellipse",
+    "gmsh_rectangle",
+    "gmsh_lshape",
+    "gmsh_sphere",
+    "split_double_boundary_cells",
+    "from_triangle",
+]

@@ -1,0 +1,245 @@
+"""Vectorized solution evaluation, L2/H1/H2/Linf error computation, and convergence studies."""
+
+from __future__ import annotations
+
+from typing import Callable
+
+import numpy as np
+
+from fem.reference.quadrature import get_quadrature
+from fem.transforms.geometry import AffineMap
+
+
+def evaluate_solution(
+    space, u_h: np.ndarray, ref_pts: np.ndarray, max_deriv: int = 0, subcell_ids: np.ndarray | None = None
+) -> dict[str, np.ndarray]:
+    """Evaluate finite element solution u_h (and optional gradients/Hessians) at ref_pts on all cells."""
+    mesh = space.mesh
+    ref_pts = np.asarray(ref_pts, dtype=np.float64)
+    n_c = mesh.n_cells
+    n_q = ref_pts.shape[0]
+    dim = mesh.dim
+    need_hess = max_deriv >= 2
+    aff_map = AffineMap()
+
+    phys_pts = np.empty((n_c, n_q, dim), dtype=np.float64)
+    values = np.empty((n_c, n_q), dtype=np.float64)
+    grads = np.empty((n_c, n_q, dim), dtype=np.float64) if max_deriv >= 1 else None
+    hess = np.empty((n_c, n_q, dim, dim), dtype=np.float64) if max_deriv >= 2 else None
+
+    for grp in space.cell_groups():
+        el = grp.element
+        geom = (
+            aff_map.evaluate(mesh, ref_pts, grp.cell_ids)
+            if grp.is_affine
+            else space.geometry_map.evaluate(mesh, ref_pts, grp.cell_ids, compute_hess=need_hess)
+        )
+        tab = el.tabulate(ref_pts, max_deriv=max_deriv, subcell_ids=subcell_ids)
+        basis = el.pushforward(tab, geom, mesh, grp.cell_ids, is_affine=grp.is_affine, geometry_map=space.geometry_map)
+        u_loc = u_h[grp.cell_dofs]
+        phys_pts[grp.cell_ids] = geom.phys_pts
+        values[grp.cell_ids] = np.einsum("ci,cqi->cq", u_loc, basis.values)
+        if grads is not None and basis.grads is not None:
+            grads[grp.cell_ids] = np.einsum("ci,cqia->cqa", u_loc, basis.grads)
+        elif max_deriv >= 1:
+            grads = None
+        if hess is not None and basis.hess is not None:
+            hess[grp.cell_ids] = np.einsum("ci,cqiab->cqab", u_loc, basis.hess)
+        elif max_deriv >= 2:
+            hess = None
+
+    out = {"phys_pts": phys_pts, "values": values}
+    if grads is not None:
+        out["grads"] = grads
+    if hess is not None:
+        out["hess"] = hess
+    return out
+
+
+def evaluate_at_points(
+    space,
+    u_h: np.ndarray,
+    phys_pts: np.ndarray | list | tuple,
+    max_deriv: int = 0,
+    tol: float = 1e-9,
+    fill_value: float | None = None,
+) -> dict[str, np.ndarray]:
+    """Evaluate finite element solution u_h at arbitrary physical coordinates `(N, dim)` or `(dim,)`."""
+    el = space.element
+    mesh = space.mesh
+    aff_map = AffineMap()
+    pts = np.asarray(phys_pts, dtype=np.float64)
+    if pts.ndim == 1:
+        pts = pts[None, :]
+    if pts.ndim != 2 or pts.shape[1] != mesh.dim:
+        raise ValueError(f"Expected points of shape ({mesh.dim},) or (N, {mesh.dim}), got {pts.shape}.")
+
+    n_pts = pts.shape[0]
+    has_grads = max_deriv >= 1 and el.max_supported_deriv >= 1
+    has_hess = max_deriv >= 2 and el.max_supported_deriv >= 2
+    vals = np.empty(n_pts, dtype=np.float64)
+    grads = np.empty((n_pts, mesh.dim), dtype=np.float64) if has_grads else None
+    hess = np.empty((n_pts, mesh.dim, mesh.dim), dtype=np.float64) if has_hess else None
+    req_deriv = 2 if has_hess else (1 if has_grads else 0)
+
+    for i, pt in enumerate(pts):
+        matches = space.locate_point(pt, tol=tol)
+        if not matches:
+            if fill_value is None:
+                raise ValueError(f"Point {pt.tolist()} lies outside the mesh.")
+            vals[i] = fill_value
+            if grads is not None:
+                grads[i] = fill_value
+            if hess is not None:
+                hess[i] = fill_value
+            continue
+
+        val_acc = 0.0
+        grad_acc = np.zeros(mesh.dim, dtype=np.float64) if grads is not None else None
+        hess_acc = np.zeros((mesh.dim, mesh.dim), dtype=np.float64) if hess is not None else None
+        for cid, ref_pt in matches:
+            grp, loc = space.cell_group_for(cid)
+            el_c = grp.element
+            c_arr = np.array([cid], dtype=np.int64)
+            geom = (
+                aff_map.evaluate(mesh, ref_pt[None, :], c_arr)
+                if grp.is_affine
+                else space.geometry_map.evaluate(mesh, ref_pt[None, :], c_arr, compute_hess=(req_deriv >= 2))
+            )
+            tab = el_c.tabulate(ref_pt[None, :], max_deriv=req_deriv)
+            basis = el_c.pushforward(tab, geom, mesh, c_arr, is_affine=grp.is_affine, geometry_map=space.geometry_map)
+            u_loc = u_h[grp.cell_dofs[loc]]
+            val_acc += float(np.dot(u_loc, basis.values[0, 0]))
+            if grad_acc is not None and basis.grads is not None:
+                grad_acc += np.einsum("i,ia->a", u_loc, basis.grads[0, 0])
+            if hess_acc is not None and basis.hess is not None:
+                hess_acc += np.einsum("i,iab->ab", u_loc, basis.hess[0, 0])
+
+        inv_m = 1.0 / len(matches)
+        vals[i] = val_acc * inv_m
+        if grads is not None and grad_acc is not None:
+            grads[i] = grad_acc * inv_m
+        if hess is not None and hess_acc is not None:
+            hess[i] = hess_acc * inv_m
+
+    out: dict[str, np.ndarray] = {"values": vals}
+    if grads is not None:
+        out["grads"] = grads
+    if hess is not None:
+        out["hess"] = hess
+    return out
+
+
+def compute_errors(
+    space,
+    u_h: np.ndarray,
+    u_exact: Callable[..., np.ndarray],
+    grad_exact: Callable[..., tuple | np.ndarray] | None = None,
+    hess_exact: Callable[..., np.ndarray] | None = None,
+    quad_order: int | None = None,
+) -> dict[str, float]:
+    """Compute exact L2, nodal Linf, and optional H1 / H2 errors via high-order quadrature."""
+    max_deriv = 2 if hess_exact is not None else (1 if grad_exact is not None else 0)
+    mesh = space.mesh
+    aff_map = AffineMap()
+
+    l2_sq = 0.0
+    linf_quad = 0.0
+    h1_sq = 0.0
+    h2_sq = 0.0
+    has_grads = grad_exact is not None
+    has_hess = hess_exact is not None
+
+    for grp in space.cell_groups():
+        el = grp.element
+        q_order = quad_order if quad_order is not None else max(2 * el.degree + 4, grp.default_quad_order, 8)
+        qrule = get_quadrature(el.reference_cell.name, q_order, macro=el.is_macro)
+        geom = (
+            aff_map.evaluate(mesh, qrule.points, grp.cell_ids)
+            if grp.is_affine
+            else space.geometry_map.evaluate(mesh, qrule.points, grp.cell_ids, compute_hess=(max_deriv >= 2))
+        )
+        tab = el.tabulate(qrule.points, max_deriv=max_deriv, subcell_ids=qrule.subcell_ids)
+        basis = el.pushforward(tab, geom, mesh, grp.cell_ids, is_affine=grp.is_affine, geometry_map=space.geometry_map)
+        w_det = geom.abs_det_J * qrule.weights[None, :]
+        u_loc = u_h[grp.cell_dofs]
+
+        u_num = np.einsum("ci,cqi->cq", u_loc, basis.values)
+        coords = [geom.phys_pts[..., d] for d in range(mesh.dim)]
+        u_ex = np.broadcast_to(np.asarray(u_exact(*coords), dtype=np.float64), u_num.shape)
+        l2_sq += float(np.sum((u_num - u_ex) ** 2 * w_det))
+        linf_quad = max(linf_quad, float(np.max(np.abs(u_num - u_ex))))
+
+        if has_grads and basis.grads is not None:
+            g_num = np.einsum("ci,cqia->cqa", u_loc, basis.grads)
+            g_raw = grad_exact(*coords)
+            if isinstance(g_raw, tuple):
+                g_ex = np.stack(
+                    [np.broadcast_to(np.asarray(gi, dtype=np.float64), u_num.shape) for gi in g_raw], axis=-1
+                )
+            else:
+                g_ex = np.asarray(g_raw, dtype=np.float64)
+            h1_sq += float(np.sum(np.sum((g_num - g_ex) ** 2, axis=-1) * w_det))
+        else:
+            has_grads = False
+
+        if has_hess and basis.hess is not None:
+            h_num = np.einsum("ci,cqiab->cqab", u_loc, basis.hess)
+            h_ex = np.asarray(hess_exact(*coords), dtype=np.float64)
+            if h_ex.shape != h_num.shape:
+                h_ex = np.broadcast_to(h_ex, h_num.shape)
+            h2_sq += float(np.sum(np.sum((h_num - h_ex) ** 2, axis=(-2, -1)) * w_det))
+        else:
+            has_hess = False
+
+    l2_err = float(np.sqrt(l2_sq))
+
+    # Nodal Linf error on scalar 'u' DOFs
+    u_mask = np.array([dt == "u" or str(dt).startswith("u_") or dt in ("u0", "u1", "u2") for dt in space.dof_types])
+    if np.any(u_mask):
+        pts_u = space.dof_coords[u_mask]
+        u_ex_nodal = np.asarray(u_exact(*[pts_u[:, d] for d in range(mesh.dim)]), dtype=np.float64)
+        linf_nodal = float(np.max(np.abs(u_h[u_mask] - u_ex_nodal)))
+    else:
+        linf_nodal = linf_quad
+
+    errors: dict[str, float] = {"L2": l2_err, "Linf_nodal": linf_nodal, "Linf_quad": linf_quad}
+
+    if has_grads:
+        h1_semi = float(np.sqrt(h1_sq))
+        errors["H1_semi"] = h1_semi
+        errors["H1"] = float(np.hypot(l2_err, h1_semi))
+
+    if has_hess:
+        errors["H2_semi"] = float(np.sqrt(h2_sq))
+
+    return errors
+
+
+def compute_domain_measure(space, quad_order: int = 8) -> float:
+    """Integrate 1 over the mapped mesh to measure geometric domain area/volume."""
+    el = space.element
+    qrule = get_quadrature(el.reference_cell.name, quad_order, macro=False)
+    cell_idx = np.arange(space.mesh.n_cells, dtype=np.int64)
+    geom = space.geometry_map.evaluate(space.mesh, qrule.points, cell_idx)
+    return float(np.sum(geom.abs_det_J * qrule.weights[None, :]))
+
+
+def convergence_study(
+    h_values: list[float] | np.ndarray, solve_at_h: Callable[[float], dict[str, float]]
+) -> dict[str, object]:
+    """Run a mesh-refinement convergence study and compute empirical orders of convergence."""
+    h_arr = np.asarray(h_values, dtype=np.float64)
+    records = [solve_at_h(float(h)) for h in h_arr]
+    keys = list(records[0].keys())
+    series = {k: np.array([r[k] for r in records], dtype=np.float64) for k in keys}
+    rates = {}
+    for k, vals in series.items():
+        r_list = []
+        for i in range(len(h_arr) - 1):
+            if vals[i] > 0 and vals[i + 1] > 0:
+                r_list.append(float(np.log(vals[i] / vals[i + 1]) / np.log(h_arr[i] / h_arr[i + 1])))
+            else:
+                r_list.append(float("nan"))
+        rates[k] = r_list
+    return {"h": h_arr, "errors": series, "rates": rates}

@@ -1,0 +1,51 @@
+"""Element registry and factory."""
+
+from __future__ import annotations
+
+from fem.elements.base import FiniteElement
+from fem.elements.c1_curved import CurvedArgyrisP3, CurvedArgyrisP5, CurvedBellP3, CurvedBellP5, FullHepticP7
+from fem.elements.c1_elements import ArgyrisP5, BellP5, HCTMacroCubic, ReducedHCTMacroCubic
+from fem.elements.hermite import BicubicHermiteQuad, CubicHermiteTriangle, CubicHermiteTriangleFull
+from fem.elements.lagrange import DiscontinuousLagrangeP1, LagrangeP1, LagrangeP1_3D, LagrangeP2, LagrangeP3, LagrangeQ1
+from fem.elements.nonconforming import CrouzeixRaviartP1, MorleyP2
+
+ELEMENTS: dict[str, type[FiniteElement]] = {
+    "P1": LagrangeP1,
+    "P2": LagrangeP2,
+    "P3": LagrangeP3,
+    "Q1": LagrangeQ1,
+    "P1_3D": LagrangeP1_3D,
+    "DG_P1": DiscontinuousLagrangeP1,
+    "CR": CrouzeixRaviartP1,
+    "Morley": MorleyP2,
+    "Hermite": CubicHermiteTriangle,
+    "HermiteFull": CubicHermiteTriangleFull,
+    "BicubicHermite": BicubicHermiteQuad,
+    "Argyris": ArgyrisP5,
+    "Bell": BellP5,
+    "HCT": HCTMacroCubic,
+    "rHCT": ReducedHCTMacroCubic,
+    "Heptic": FullHepticP7,
+    "CurvedArgyrisP3": CurvedArgyrisP3,
+    "CurvedArgyrisP5": CurvedArgyrisP5,
+    "CurvedBellP3": CurvedBellP3,
+    "CurvedBellP5": CurvedBellP5,
+}
+
+
+def create_element(name: str, **kwargs) -> FiniteElement:
+    """Instantiate a finite element by canonical registry name."""
+    if name in ("CurvedArgyris", "CurvedBell"):
+        geo_degree = kwargs.pop("geo_degree", 5)
+        if geo_degree not in (3, 5):
+            raise ValueError(f"Curved C1 element `geo_degree` must be 3 or 5, got {geo_degree}.")
+        cls_name = f"{name}P{geo_degree}"
+        return ELEMENTS[cls_name](**kwargs)
+    if name not in ELEMENTS:
+        raise KeyError(f"Unknown finite element '{name}'. Available: {list_elements()}")
+    return ELEMENTS[name](**kwargs)
+
+
+def list_elements() -> list[str]:
+    """Return all registered finite element names."""
+    return list(ELEMENTS.keys())

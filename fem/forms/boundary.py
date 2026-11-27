@@ -1,0 +1,151 @@
+"""Shared boundary-facet quadrature and basis pushforward evaluator (2D & 3D, straight & curved)."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import Iterator
+
+import numpy as np
+
+from fem.elements.base import PhysicalBasis
+from fem.reference.quadrature import gauss_legendre_1d, triangle_quadrature
+from fem.transforms.geometry import AffineMap, GeometryData
+
+
+@dataclass
+class BoundaryFacetBatch:
+    """Evaluated basis, geometry, outward normals, and weights on boundary facets sharing a local facet index."""
+
+    facet_ids: np.ndarray
+    cell_ids: np.ndarray
+    local_facet: int
+    basis: PhysicalBasis
+    geom: GeometryData
+    weights_dS: np.ndarray
+    normals: np.ndarray
+    tangents: np.ndarray | None
+    h_facet: np.ndarray
+    cell_dofs: np.ndarray
+
+
+def iter_boundary_facets(
+    space, tag: str = "boundary", max_deriv: int = 0, quad_order: int | None = None
+) -> Iterator[BoundaryFacetBatch]:
+    """Yield vectorized BoundaryFacetBatch objects grouped by (CellGroup, local_facet) for `tag`."""
+    mesh = space.mesh
+    if tag not in mesh.facet_tags:
+        raise KeyError(f"Unknown boundary tag '{tag}'. Available: {list(mesh.facet_tags)}")
+
+    groups = space.cell_groups()
+    aff_map = AffineMap()
+    need_hess = max_deriv >= 2
+
+    if mesh.dim == 2:
+        bnd_facets = np.where(mesh.facet_tags[tag] & mesh.is_boundary_edge)[0]
+        if len(bnd_facets) == 0:
+            return
+
+        cp = mesh.edge_to_cells[bnd_facets, 0]
+        lep = mesh.edge_local_idx[bnd_facets, 0]
+        grp_idx = space._cell_to_group[cp, 0]
+        grp_loc = space._cell_to_group[cp, 1]
+        chord_normals = mesh.facet_outward_normals[bnd_facets]
+        lengths = mesh.edge_lengths[bnd_facets]
+        inradii = mesh.triangle_inradii() if mesh.cell_type == "triangle" else None
+        h_all = inradii[cp] if inradii is not None else lengths
+        sub_map = (1, 2, 0)
+
+        for gi, grp in enumerate(groups):
+            g_mask = grp_idx == gi
+            if not np.any(g_mask):
+                continue
+            el = grp.element
+            q_order_g = quad_order if quad_order is not None else max(2 * el.degree + 4, grp.default_quad_order, 4)
+            q1d = gauss_legendre_1d(q_order_g)
+            s = q1d.points[:, 0]
+            w1d = q1d.weights
+
+            for le in range(mesh.ref_cell.n_edges):
+                mask = g_mask & (lep == le)
+                if not np.any(mask):
+                    continue
+                f_sub = bnd_facets[mask]
+                c_sub = cp[mask]
+                loc_sub = grp_loc[mask]
+                ref_s = mesh.ref_cell.edge_map(le, s)
+                sub_id = np.full(len(s), sub_map[le], dtype=np.int64) if el.is_macro else None
+                geom = (
+                    aff_map.evaluate(mesh, ref_s, c_sub)
+                    if grp.is_affine
+                    else space.geometry_map.evaluate(mesh, ref_s, c_sub, compute_hess=need_hess)
+                )
+
+                if grp.is_affine:
+                    ds_det = lengths[mask][:, None]
+                    n_sub = np.broadcast_to(chord_normals[mask][:, None, :], (len(c_sub), len(s), 2)).copy()
+                else:
+                    a_v, b_v = mesh.ref_cell.local_edges[le]
+                    dxi_ds = mesh.ref_cell.vertices[b_v] - mesh.ref_cell.vertices[a_v]
+                    dx_ds = np.einsum("cqab,b->cqa", geom.J, dxi_ds)
+                    ds_det = np.linalg.norm(dx_ds, axis=-1)
+                    t_hat = dx_ds / ds_det[..., None]
+                    n_cand = np.stack([t_hat[..., 1], -t_hat[..., 0]], axis=-1)
+                    dot = np.sum(n_cand * chord_normals[mask][:, None, :], axis=-1, keepdims=True)
+                    n_sub = np.where(dot >= 0.0, n_cand, -n_cand)
+
+                t_sub = np.stack([-n_sub[..., 1], n_sub[..., 0]], axis=-1)
+                tab = el.tabulate(ref_s, max_deriv=max_deriv, subcell_ids=sub_id)
+                basis = el.pushforward(tab, geom, mesh, c_sub, is_affine=grp.is_affine, geometry_map=space.geometry_map)
+                yield BoundaryFacetBatch(
+                    facet_ids=f_sub,
+                    cell_ids=c_sub,
+                    local_facet=le,
+                    basis=basis,
+                    geom=geom,
+                    weights_dS=ds_det * w1d[None, :],
+                    normals=n_sub,
+                    tangents=t_sub,
+                    h_facet=h_all[mask],
+                    cell_dofs=grp.cell_dofs[loc_sub],
+                )
+    else:
+        bnd_facets = np.where(mesh.facet_tags[tag] & mesh.is_boundary_face)[0]
+        if len(bnd_facets) == 0:
+            return
+
+        grp = groups[0]
+        el = grp.element
+        q_order = quad_order if quad_order is not None else max(2 * el.degree + 2, 4)
+        q2d = triangle_quadrature(q_order)
+        cp = mesh.face_to_cells[bnd_facets, 0]
+        lfp = mesh.face_local_idx[bnd_facets, 0]
+        grp_loc = space._cell_to_group[cp, 1]
+        face_areas = mesh.face_areas[bnd_facets]
+        face_normals = mesh.facet_outward_normals[bnd_facets]
+        h_all = 3.0 * mesh.cell_measures[cp] / face_areas
+
+        for lf in range(mesh.ref_cell.n_faces):
+            mask = lfp == lf
+            if not np.any(mask):
+                continue
+            f_sub = bnd_facets[mask]
+            c_sub = cp[mask]
+            loc_sub = grp_loc[mask]
+            ref_pts = mesh.ref_cell.face_map(lf, q2d.points)
+            geom = space.geometry_map.evaluate(mesh, ref_pts, c_sub, compute_hess=need_hess)
+            tab = el.tabulate(ref_pts, max_deriv=max_deriv)
+            basis = el.pushforward(tab, geom, mesh, c_sub, is_affine=grp.is_affine, geometry_map=space.geometry_map)
+            w_da = (2.0 * face_areas[mask][:, None]) * q2d.weights[None, :]
+            n_sub = np.broadcast_to(face_normals[mask][:, None, :], (len(c_sub), len(q2d.weights), 3)).copy()
+            yield BoundaryFacetBatch(
+                facet_ids=f_sub,
+                cell_ids=c_sub,
+                local_facet=lf,
+                basis=basis,
+                geom=geom,
+                weights_dS=w_da,
+                normals=n_sub,
+                tangents=None,
+                h_facet=h_all[mask],
+                cell_dofs=grp.cell_dofs[loc_sub],
+            )

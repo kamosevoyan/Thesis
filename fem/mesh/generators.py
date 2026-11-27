@@ -1,0 +1,566 @@
+"""Structured NumPy mesh generators, safe Gmsh builders, and triangle adapters."""
+
+from __future__ import annotations
+
+import numpy as np
+
+from fem.mesh.mesh import Mesh
+
+
+def structured_rectangle_tri(
+    nx: int, ny: int, x_bounds: tuple[float, float] = (0.0, 1.0), y_bounds: tuple[float, float] = (0.0, 1.0)
+) -> Mesh:
+    """Create a structured triangular mesh on [x0, x1] x [y0, y1] with nx x ny quads."""
+    x = np.linspace(x_bounds[0], x_bounds[1], nx + 1)
+    y = np.linspace(y_bounds[0], y_bounds[1], ny + 1)
+    X, Y = np.meshgrid(x, y, indexing="xy")
+    points = np.stack([X.ravel(), Y.ravel()], axis=1)
+
+    stride = nx + 1
+    jj, ii = np.meshgrid(np.arange(ny), np.arange(nx), indexing="ij")
+    v00 = (jj * stride + ii).ravel()
+    v10 = v00 + 1
+    v01 = v00 + stride
+    v11 = v01 + 1
+
+    # Alternating diagonal (Union-Jack-like / symmetric) or consistent CCW split:
+    t1 = np.stack([v00, v10, v11], axis=1)
+    t2 = np.stack([v00, v11, v01], axis=1)
+    cells = np.concatenate([t1, t2], axis=0)
+
+    bnd = _rect_boundary_edges(nx, ny, stride)
+    return Mesh(points=points, cells=cells, cell_type="triangle", boundary_facets=bnd)
+
+
+def structured_rectangle_quad(
+    nx: int, ny: int, x_bounds: tuple[float, float] = (0.0, 1.0), y_bounds: tuple[float, float] = (0.0, 1.0)
+) -> Mesh:
+    """Create a structured quadrilateral mesh on [x0, x1] x [y0, y1]."""
+    x = np.linspace(x_bounds[0], x_bounds[1], nx + 1)
+    y = np.linspace(y_bounds[0], y_bounds[1], ny + 1)
+    X, Y = np.meshgrid(x, y, indexing="xy")
+    points = np.stack([X.ravel(), Y.ravel()], axis=1)
+
+    stride = nx + 1
+    jj, ii = np.meshgrid(np.arange(ny), np.arange(nx), indexing="ij")
+    v00 = (jj * stride + ii).ravel()
+    v10 = v00 + 1
+    v11 = v00 + stride + 1
+    v01 = v00 + stride
+    cells = np.stack([v00, v10, v11, v01], axis=1)
+
+    bnd = _rect_boundary_edges(nx, ny, stride)
+    return Mesh(points=points, cells=cells, cell_type="quad", boundary_facets=bnd)
+
+
+def _rect_boundary_edges(nx: int, ny: int, stride: int) -> dict[str, np.ndarray]:
+    ix = np.arange(nx)
+    iy = np.arange(ny)
+    bottom = np.stack([ix, ix + 1], axis=1)
+    top = np.stack([ny * stride + ix, ny * stride + ix + 1], axis=1)
+    left = np.stack([iy * stride, (iy + 1) * stride], axis=1)
+    right = np.stack([iy * stride + nx, (iy + 1) * stride + nx], axis=1)
+    return {"bottom": bottom, "right": right, "top": top, "left": left}
+
+
+def structured_box_tet(
+    nx: int,
+    ny: int,
+    nz: int,
+    x_bounds: tuple[float, float] = (0.0, 1.0),
+    y_bounds: tuple[float, float] = (0.0, 1.0),
+    z_bounds: tuple[float, float] = (0.0, 1.0),
+) -> Mesh:
+    """Create a structured tetrahedral mesh (6 Kuhn tets per hexahedron) on a 3D box."""
+    x = np.linspace(x_bounds[0], x_bounds[1], nx + 1)
+    y = np.linspace(y_bounds[0], y_bounds[1], ny + 1)
+    z = np.linspace(z_bounds[0], z_bounds[1], nz + 1)
+    X, Y, Z = np.meshgrid(x, y, z, indexing="ij")
+    points = np.stack([X.ravel(), Y.ravel(), Z.ravel()], axis=1)
+
+    sy = nz + 1
+    sx = (ny + 1) * (nz + 1)
+
+    def idx(i, j, k):
+        return i * sx + j * sy + k
+
+    I, J, K = np.meshgrid(np.arange(nx), np.arange(ny), np.arange(nz), indexing="ij")
+    I, J, K = I.ravel(), J.ravel(), K.ravel()
+
+    v000 = idx(I, J, K)
+    v100 = idx(I + 1, J, K)
+    v010 = idx(I, J + 1, K)
+    v110 = idx(I + 1, J + 1, K)
+    v001 = idx(I, J, K + 1)
+    v101 = idx(I + 1, J, K + 1)
+    v011 = idx(I, J + 1, K + 1)
+    v111 = idx(I + 1, J + 1, K + 1)
+
+    # 6 Kuhn tetrahedra sharing main diagonal (v000, v111)
+    tets = [
+        np.stack([v000, v100, v110, v111], axis=1),
+        np.stack([v000, v110, v010, v111], axis=1),
+        np.stack([v000, v010, v011, v111], axis=1),
+        np.stack([v000, v011, v001, v111], axis=1),
+        np.stack([v000, v001, v101, v111], axis=1),
+        np.stack([v000, v101, v100, v111], axis=1),
+    ]
+    cells = np.concatenate(tets, axis=0)
+
+    def quad_face_tris(a, b, c, d):
+        return np.concatenate([np.stack([a, b, c], axis=1), np.stack([a, c, d], axis=1)], axis=0)
+
+    # Face boundary tags
+    jy, kz = np.meshgrid(np.arange(ny), np.arange(nz), indexing="ij")
+    jy, kz = jy.ravel(), kz.ravel()
+    f_x0 = quad_face_tris(idx(0, jy, kz), idx(0, jy + 1, kz), idx(0, jy + 1, kz + 1), idx(0, jy, kz + 1))
+    f_x1 = quad_face_tris(idx(nx, jy, kz), idx(nx, jy + 1, kz), idx(nx, jy + 1, kz + 1), idx(nx, jy, kz + 1))
+
+    ix, kz2 = np.meshgrid(np.arange(nx), np.arange(nz), indexing="ij")
+    ix, kz2 = ix.ravel(), kz2.ravel()
+    f_y0 = quad_face_tris(idx(ix, 0, kz2), idx(ix + 1, 0, kz2), idx(ix + 1, 0, kz2 + 1), idx(ix, 0, kz2 + 1))
+    f_y1 = quad_face_tris(idx(ix, ny, kz2), idx(ix + 1, ny, kz2), idx(ix + 1, ny, kz2 + 1), idx(ix, ny, kz2 + 1))
+
+    ix2, jy2 = np.meshgrid(np.arange(nx), np.arange(ny), indexing="ij")
+    ix2, jy2 = ix2.ravel(), jy2.ravel()
+    f_z0 = quad_face_tris(idx(ix2, jy2, 0), idx(ix2 + 1, jy2, 0), idx(ix2 + 1, jy2 + 1, 0), idx(ix2, jy2 + 1, 0))
+    f_z1 = quad_face_tris(idx(ix2, jy2, nz), idx(ix2 + 1, jy2, nz), idx(ix2 + 1, jy2 + 1, nz), idx(ix2, jy2 + 1, nz))
+
+    return Mesh(
+        points=points,
+        cells=cells,
+        cell_type="tetra",
+        boundary_facets={"x0": f_x0, "x1": f_x1, "y0": f_y0, "y1": f_y1, "z0": f_z0, "z1": f_z1},
+    )
+
+
+def _extract_gmsh_2d_mesh(
+    physical_curve_groups: dict[str, int], surface_group: int, order: int = 1, recombine: bool = False
+) -> Mesh:
+    """Safely extract 2D Mesh from active Gmsh model using explicit node-tag mapping."""
+    import gmsh
+
+    # Extract all nodes belonging to the surface physical group (or entire mesh for high order)
+    # Note: gmsh.model.mesh.getNodes() includes geometry-only nodes if unused; filter via elements!
+    node_tags, node_coords, _ = gmsh.model.mesh.getNodes()
+    coords_all = np.asarray(node_coords, dtype=np.float64).reshape(-1, 3)[:, :2]
+    tag_to_global = {int(t): i for i, t in enumerate(node_tags)}
+
+    element_types, _, element_node_tags = gmsh.model.mesh.getElements(dim=2)
+
+    if recombine:
+        if 3 not in element_types:
+            raise RuntimeError("Expected 4-node quads (etype 3) from recombined Gmsh mesh.")
+        raw = next(nodes for et, nodes in zip(element_types, element_node_tags) if et == 3)
+        raw = np.asarray([tag_to_global[int(t)] for t in raw], dtype=np.int64).reshape(-1, 4)
+        cell_type = "quad"
+        geo_cells = None
+        cells = raw
+    else:
+        target_etype = {1: 2, 2: 9, 3: 21}[order]
+        if target_etype not in element_types:
+            raise RuntimeError(f"Expected Gmsh element type {target_etype} for order={order}, got {element_types}.")
+        raw = next(nodes for et, nodes in zip(element_types, element_node_tags) if et == target_etype)
+        n_nodes = {1: 3, 2: 6, 3: 10}[order]
+        raw = np.asarray([tag_to_global[int(t)] for t in raw], dtype=np.int64).reshape(-1, n_nodes)
+        cell_type = "triangle"
+        cells = raw[:, :3].copy()
+        if order == 1:
+            geo_cells = None
+        elif order == 2:
+            # Gmsh tri6: [0,1,2, 3:(0.5,0), 4:(0.5,0.5), 5:(0,0.5)]
+            # Canonical: [0,1,2, e0(4), e1(5), e2(3)]
+            geo_cells = raw[:, [0, 1, 2, 4, 5, 3]].copy()
+        elif order == 3:
+            # Gmsh tri10: [0,1,2, 3:(1/3,0), 4:(2/3,0), 5:(2/3,1/3), 6:(1/3,2/3), 7:(0,2/3), 8:(0,1/3), 9:(1/3,1/3)]
+            # Canonical: [0,1,2, e0a(5), e0b(6), e1a(8), e1b(7), e2a(3), e2b(4), center(9)]
+            geo_cells = raw[:, [0, 1, 2, 5, 6, 8, 7, 3, 4, 9]].copy()
+
+    # Compact point array so unused points (e.g., circle center geo point) are removed cleanly
+    used_indices = np.unique(geo_cells if geo_cells is not None else cells)
+    old_to_new = np.full(coords_all.shape[0], -1, dtype=np.int64)
+    old_to_new[used_indices] = np.arange(len(used_indices), dtype=np.int64)
+    points = coords_all[used_indices]
+    cells = old_to_new[cells]
+    if geo_cells is not None:
+        geo_cells = old_to_new[geo_cells]
+
+    # Extract 1D boundary line facets per physical group using primary vertex endpoints
+    boundary_facets: dict[str, np.ndarray] = {}
+    for name, pg_tag in physical_curve_groups.items():
+        entities = gmsh.model.getEntitiesForPhysicalGroup(dim=1, tag=pg_tag)
+        segs = []
+        for ent in entities:
+            etypes, _, enodes = gmsh.model.mesh.getElements(dim=1, tag=ent)
+            for et, nodes in zip(etypes, enodes):
+                # et=1: 2-node line, et=8: 3-node line, et=26: 4-node line -> first 2 nodes are endpoints
+                stride = {1: 2, 8: 3, 26: 4}.get(int(et))
+                if stride is None:
+                    continue
+                arr = np.asarray([tag_to_global[int(t)] for t in nodes], dtype=np.int64).reshape(-1, stride)
+                segs.append(old_to_new[arr[:, :2]])
+        boundary_facets[name] = np.concatenate(segs, axis=0) if segs else np.zeros((0, 2), dtype=np.int64)
+
+    return Mesh(
+        points=points,
+        cells=cells,
+        cell_type=cell_type,
+        boundary_facets=boundary_facets,
+        geo_cells=geo_cells,
+        geo_order=order,
+    )
+
+
+def gmsh_disk(
+    radius: float = 1.0,
+    mesh_size: float = 0.2,
+    order: int = 1,
+    transfinite_n: int | None = None,
+    boundary_split: dict[str, list[int]] | None = None,
+    embed_points: list[tuple[float, float, float]] | None = None,
+) -> Mesh:
+    """Generate a triangular disk mesh centered at origin using Gmsh.
+
+    Parameters
+    ----------
+    boundary_split : dict[str, list[int]], optional
+        Map tag names to subsets of quarter-circle arc indices in {0, 1, 2, 3}.
+        Default labels all 4 arcs as "outer".
+    embed_points : list of (x, y, local_size), optional
+        Interior points embedded as mesh vertices with local target element size.
+    """
+    import gmsh
+
+    if boundary_split is None:
+        boundary_split = {"outer": [0, 1, 2, 3]}
+
+    gmsh.initialize()
+    try:
+        gmsh.option.setNumber("General.Terminal", 0)
+        gmsh.model.add("disk")
+
+        c = gmsh.model.geo.addPoint(0.0, 0.0, 0.0, mesh_size)
+        p0 = gmsh.model.geo.addPoint(radius, 0.0, 0.0, mesh_size)
+        p1 = gmsh.model.geo.addPoint(0.0, radius, 0.0, mesh_size)
+        p2 = gmsh.model.geo.addPoint(-radius, 0.0, 0.0, mesh_size)
+        p3 = gmsh.model.geo.addPoint(0.0, -radius, 0.0, mesh_size)
+
+        arcs = [
+            gmsh.model.geo.addCircleArc(p0, c, p1),
+            gmsh.model.geo.addCircleArc(p1, c, p2),
+            gmsh.model.geo.addCircleArc(p2, c, p3),
+            gmsh.model.geo.addCircleArc(p3, c, p0),
+        ]
+        loop = gmsh.model.geo.addCurveLoop(arcs)
+        plane = gmsh.model.geo.addPlaneSurface([loop])
+
+        embed_entries: list[tuple[int, float]] = []
+        if embed_points is not None:
+            for px, py, h_loc in embed_points:
+                if np.hypot(px, py) < 1e-12:
+                    embed_entries.append((c, float(h_loc)))
+                else:
+                    pt_tag = gmsh.model.geo.addPoint(float(px), float(py), 0.0, float(h_loc))
+                    embed_entries.append((pt_tag, float(h_loc)))
+
+        gmsh.model.geo.synchronize()
+
+        if transfinite_n is not None:
+            for arc in arcs:
+                gmsh.model.mesh.setTransfiniteCurve(arc, transfinite_n)
+            gmsh.model.mesh.setTransfiniteSurface(plane)
+
+        if embed_entries:
+            for pt_tag, h_loc in embed_entries:
+                gmsh.model.mesh.setSize([(0, pt_tag)], h_loc)
+            gmsh.model.mesh.embed(0, [pt for pt, _ in embed_entries], 2, plane)
+
+        curve_groups = {
+            name: gmsh.model.addPhysicalGroup(1, [arcs[i] for i in idxs], name=name)
+            for name, idxs in boundary_split.items()
+        }
+        surf_group = gmsh.model.addPhysicalGroup(2, [plane], name="surface")
+
+        if order > 1:
+            gmsh.option.setNumber("Mesh.SecondOrderLinear", 0)
+        gmsh.model.mesh.generate(2)
+        if order > 1:
+            gmsh.model.mesh.setOrder(order)
+            gmsh.model.mesh.optimize("HighOrder")
+
+        return _extract_gmsh_2d_mesh(curve_groups, surf_group, order=order)
+    finally:
+        gmsh.finalize()
+
+
+def gmsh_rectangle(
+    x_bounds: tuple[float, float] = (0.0, 1.0),
+    y_bounds: tuple[float, float] = (0.0, 1.0),
+    mesh_size: float = 0.2,
+    recombine: bool = False,
+    embed_points: list[tuple[float, float, float]] | None = None,
+) -> Mesh:
+    """Generate a 2D unstructured/recombined mesh on a rectangle using Gmsh."""
+    import gmsh
+
+    x0, x1 = x_bounds
+    y0, y1 = y_bounds
+    gmsh.initialize()
+    try:
+        gmsh.option.setNumber("General.Terminal", 0)
+        gmsh.model.add("rectangle")
+
+        p0 = gmsh.model.geo.addPoint(x0, y0, 0.0, mesh_size)
+        p1 = gmsh.model.geo.addPoint(x1, y0, 0.0, mesh_size)
+        p2 = gmsh.model.geo.addPoint(x1, y1, 0.0, mesh_size)
+        p3 = gmsh.model.geo.addPoint(x0, y1, 0.0, mesh_size)
+
+        l_bot = gmsh.model.geo.addLine(p0, p1)
+        l_right = gmsh.model.geo.addLine(p1, p2)
+        l_top = gmsh.model.geo.addLine(p2, p3)
+        l_left = gmsh.model.geo.addLine(p3, p0)
+
+        loop = gmsh.model.geo.addCurveLoop([l_bot, l_right, l_top, l_left])
+        plane = gmsh.model.geo.addPlaneSurface([loop])
+
+        embed_entries: list[tuple[int, float]] = []
+        if embed_points is not None:
+            for px, py, h_loc in embed_points:
+                pt_tag = gmsh.model.geo.addPoint(float(px), float(py), 0.0, float(h_loc))
+                embed_entries.append((pt_tag, float(h_loc)))
+
+        gmsh.model.geo.synchronize()
+
+        if recombine:
+            gmsh.model.mesh.setRecombine(2, plane)
+
+        if embed_entries:
+            for pt_tag, h_loc in embed_entries:
+                gmsh.model.mesh.setSize([(0, pt_tag)], h_loc)
+            gmsh.model.mesh.embed(0, [pt for pt, _ in embed_entries], 2, plane)
+
+        curve_groups = {
+            "bottom": gmsh.model.addPhysicalGroup(1, [l_bot], name="bottom"),
+            "right": gmsh.model.addPhysicalGroup(1, [l_right], name="right"),
+            "top": gmsh.model.addPhysicalGroup(1, [l_top], name="top"),
+            "left": gmsh.model.addPhysicalGroup(1, [l_left], name="left"),
+        }
+        surf_group = gmsh.model.addPhysicalGroup(2, [plane], name="surface")
+
+        gmsh.model.mesh.generate(2)
+        return _extract_gmsh_2d_mesh(curve_groups, surf_group, order=1, recombine=recombine)
+    finally:
+        gmsh.finalize()
+
+
+def gmsh_lshape(mesh_size: float = 0.15) -> Mesh:
+    r"""Generate an L-shaped domain [0,2]^2 \ (1,2]^2 using Gmsh."""
+    import gmsh
+
+    gmsh.initialize()
+    try:
+        gmsh.option.setNumber("General.Terminal", 0)
+        gmsh.model.add("lshape")
+        pts_coords = [(0, 0), (2, 0), (2, 1), (1, 1), (1, 2), (0, 2)]
+        pts = [gmsh.model.geo.addPoint(x, y, 0.0, mesh_size) for x, y in pts_coords]
+        lines = [gmsh.model.geo.addLine(pts[i], pts[(i + 1) % len(pts)]) for i in range(len(pts))]
+        loop = gmsh.model.geo.addCurveLoop(lines)
+        plane = gmsh.model.geo.addPlaneSurface([loop])
+        gmsh.model.geo.synchronize()
+
+        curve_groups = {"outer": gmsh.model.addPhysicalGroup(1, lines, name="outer")}
+        surf_group = gmsh.model.addPhysicalGroup(2, [plane], name="surface")
+        gmsh.model.mesh.generate(2)
+        return _extract_gmsh_2d_mesh(curve_groups, surf_group, order=1)
+    finally:
+        gmsh.finalize()
+
+
+def gmsh_sphere(
+    radius: float = 1.0, mesh_size: float = 0.35, embed_points: list[tuple[float, float, float, float]] | None = None
+) -> Mesh:
+    """Generate a 3D tetrahedral mesh of a ball of given radius using Gmsh."""
+    import gmsh
+
+    gmsh.initialize()
+    try:
+        gmsh.option.setNumber("General.Terminal", 0)
+        gmsh.model.add("sphere")
+        sphere = gmsh.model.occ.addSphere(0.0, 0.0, 0.0, radius)
+        embed_entries: list[tuple[int, float]] = []
+        if embed_points is not None:
+            for px, py, pz, h_loc in embed_points:
+                pt_tag = gmsh.model.occ.addPoint(float(px), float(py), float(pz), float(h_loc))
+                embed_entries.append((pt_tag, float(h_loc)))
+        gmsh.model.occ.synchronize()
+
+        boundary = gmsh.model.getBoundary([(3, sphere)], combined=False, oriented=False, recursive=False)
+        bnd_tags = [tag for dim, tag in boundary if dim == 2]
+        gmsh.model.addPhysicalGroup(2, bnd_tags, name="outer")
+        gmsh.model.addPhysicalGroup(3, [sphere], name="volume")
+
+        gmsh.model.mesh.setSize(gmsh.model.getEntities(0), mesh_size)
+        if embed_entries:
+            gmsh.model.mesh.embed(0, [pt for pt, _ in embed_entries], 3, sphere)
+            thr_fields = []
+            for pt_tag, h_loc in embed_entries:
+                f_dist = gmsh.model.mesh.field.add("Distance")
+                gmsh.model.mesh.field.setNumbers(f_dist, "PointsList", [pt_tag])
+                f_thr = gmsh.model.mesh.field.add("Threshold")
+                gmsh.model.mesh.field.setNumber(f_thr, "InField", f_dist)
+                gmsh.model.mesh.field.setNumber(f_thr, "SizeMin", h_loc)
+                gmsh.model.mesh.field.setNumber(f_thr, "SizeMax", mesh_size)
+                gmsh.model.mesh.field.setNumber(f_thr, "DistMin", h_loc)
+                gmsh.model.mesh.field.setNumber(f_thr, "DistMax", max(3.0 * h_loc, 0.5 * radius))
+                thr_fields.append(f_thr)
+            if len(thr_fields) == 1:
+                bg = thr_fields[0]
+            else:
+                bg = gmsh.model.mesh.field.add("Min")
+                gmsh.model.mesh.field.setNumbers(bg, "FieldsList", thr_fields)
+            gmsh.model.mesh.field.setAsBackgroundMesh(bg)
+            gmsh.option.setNumber("Mesh.MeshSizeExtendFromBoundary", 0)
+            gmsh.option.setNumber("Mesh.MeshSizeFromPoints", 0)
+        gmsh.model.mesh.generate(3)
+
+        node_tags, node_coords, _ = gmsh.model.mesh.getNodes()
+        points = np.asarray(node_coords, dtype=np.float64).reshape(-1, 3)
+        tag_to_idx = {int(t): i for i, t in enumerate(node_tags)}
+
+        etypes3, _, enodes3 = gmsh.model.mesh.getElements(dim=3)
+        raw_tets = next(nodes for et, nodes in zip(etypes3, enodes3) if et == 4)
+        cells = np.asarray([tag_to_idx[int(t)] for t in raw_tets], dtype=np.int64).reshape(-1, 4)
+
+        bnd_faces = []
+        for tag in bnd_tags:
+            etypes2, _, enodes2 = gmsh.model.mesh.getElements(dim=2, tag=tag)
+            for et, nodes in zip(etypes2, enodes2):
+                if et == 2:
+                    arr = np.asarray([tag_to_idx[int(t)] for t in nodes], dtype=np.int64).reshape(-1, 3)
+                    bnd_faces.append(arr)
+
+        return Mesh(
+            points=points,
+            cells=cells,
+            cell_type="tetra",
+            boundary_facets={
+                "outer": np.concatenate(bnd_faces, axis=0) if bnd_faces else np.zeros((0, 3), dtype=np.int64)
+            },
+        )
+    finally:
+        gmsh.finalize()
+
+
+def gmsh_ellipse(
+    rx: float = 1.5,
+    ry: float = 1.0,
+    mesh_size: float = 0.25,
+    transfinite_n: int | None = None,
+    embed_points: list[tuple[float, float, float]] | None = None,
+) -> Mesh:
+    """Generate a triangular ellipse mesh `(x/rx)^2 + (y/ry)^2 <= 1` using Gmsh."""
+    import gmsh
+
+    gmsh.initialize()
+    try:
+        gmsh.option.setNumber("General.Terminal", 0)
+        gmsh.model.add("ellipse")
+
+        c = gmsh.model.geo.addPoint(0.0, 0.0, 0.0, mesh_size)
+        p0 = gmsh.model.geo.addPoint(rx, 0.0, 0.0, mesh_size)
+        p1 = gmsh.model.geo.addPoint(0.0, ry, 0.0, mesh_size)
+        p2 = gmsh.model.geo.addPoint(-rx, 0.0, 0.0, mesh_size)
+        p3 = gmsh.model.geo.addPoint(0.0, -ry, 0.0, mesh_size)
+
+        arcs = [
+            gmsh.model.geo.addEllipseArc(p0, c, p0 if rx >= ry else p1, p1),
+            gmsh.model.geo.addEllipseArc(p1, c, p2 if rx >= ry else p1, p2),
+            gmsh.model.geo.addEllipseArc(p2, c, p2 if rx >= ry else p3, p3),
+            gmsh.model.geo.addEllipseArc(p3, c, p0 if rx >= ry else p3, p0),
+        ]
+        loop = gmsh.model.geo.addCurveLoop(arcs)
+        plane = gmsh.model.geo.addPlaneSurface([loop])
+
+        embed_entries: list[tuple[int, float]] = []
+        if embed_points is not None:
+            for px, py, h_loc in embed_points:
+                if np.hypot(px, py) < 1e-12:
+                    embed_entries.append((c, float(h_loc)))
+                else:
+                    pt_tag = gmsh.model.geo.addPoint(float(px), float(py), 0.0, float(h_loc))
+                    embed_entries.append((pt_tag, float(h_loc)))
+
+        gmsh.model.geo.synchronize()
+
+        if transfinite_n is not None:
+            for arc in arcs:
+                gmsh.model.mesh.setTransfiniteCurve(arc, transfinite_n)
+            gmsh.model.mesh.setTransfiniteSurface(plane)
+
+        if embed_entries:
+            for pt_tag, h_loc in embed_entries:
+                gmsh.model.mesh.setSize([(0, pt_tag)], h_loc)
+            gmsh.model.mesh.embed(0, [pt for pt, _ in embed_entries], 2, plane)
+
+        curve_groups = {"outer": gmsh.model.addPhysicalGroup(1, arcs, name="outer")}
+        surf_group = gmsh.model.addPhysicalGroup(2, [plane], name="surface")
+        gmsh.model.mesh.generate(2)
+        return _extract_gmsh_2d_mesh(curve_groups, surf_group, order=1)
+    finally:
+        gmsh.finalize()
+
+
+def split_double_boundary_cells(mesh: Mesh, tag: str = "boundary") -> Mesh:
+    """Split any triangle having >= 2 boundary edges on `tag` into 3 centroid subtriangles.
+
+    Ensures Bernadou's requirement that each curved triangle has at most 1 curved edge.
+    """
+    if mesh.cell_type != "triangle":
+        raise ValueError(f"split_double_boundary_cells requires a triangular mesh, got '{mesh.cell_type}'.")
+    if tag not in mesh.facet_tags:
+        raise KeyError(f"Unknown boundary tag '{tag}'. Available: {list(mesh.facet_tags)}")
+
+    bnd_mask = mesh.facet_tags[tag] & mesh.is_boundary_edge
+    counts = np.sum(bnd_mask[mesh.cell_to_edges], axis=1)
+    split_ids = np.where(counts > 1)[0]
+    if len(split_ids) == 0:
+        return mesh
+
+    split_set = set(int(c) for c in split_ids)
+    new_pts = [mesh.points]
+    next_v = mesh.n_points
+    new_cells = []
+    extra_pts = []
+
+    for cid in range(mesh.n_cells):
+        tri = mesh.cells[cid]
+        if cid not in split_set:
+            new_cells.append(tri)
+        else:
+            vc = next_v
+            next_v += 1
+            extra_pts.append(mesh.points[tri].mean(axis=0))
+            v0, v1, v2 = int(tri[0]), int(tri[1]), int(tri[2])
+            new_cells.append(np.array([v0, v1, vc], dtype=np.int64))
+            new_cells.append(np.array([v1, v2, vc], dtype=np.int64))
+            new_cells.append(np.array([v2, v0, vc], dtype=np.int64))
+
+    points_out = np.vstack(new_pts + [np.asarray(extra_pts, dtype=np.float64)])
+    cells_out = np.asarray(new_cells, dtype=np.int64)
+    return Mesh(
+        points=points_out,
+        cells=cells_out,
+        cell_type="triangle",
+        boundary_facets={k: v.copy() for k, v in mesh.boundary_facets.items()},
+    )
+
+
+def from_triangle(cndt: dict) -> Mesh:
+    """Adapt an output dictionary from `triangle.triangulate` into a unified `Mesh`."""
+    points = np.asarray(cndt["vertices"], dtype=np.float64)
+    tris = np.asarray(cndt["triangles"], dtype=np.int64)[:, :3]
+    bnd_edges = np.zeros((0, 2), dtype=np.int64)
+    if "edges" in cndt and "edge_markers" in cndt:
+        em = np.asarray(cndt["edge_markers"]).ravel().astype(bool)
+        bnd_edges = np.asarray(cndt["edges"], dtype=np.int64)[em]
+    return Mesh(points=points, cells=tris, cell_type="triangle", boundary_facets={"outer": bnd_edges})

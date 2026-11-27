@@ -1,0 +1,28 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "fem"
+version = "0.1.0"
+description = "Unified Finite Element Method framework for 2D/3D PDEs (Lagrange, Hermite, Nonconforming, C1, DG, Curvilinear)"
+readme = "README"
+requires-python = ">=3.9"
+dependencies = [
+    "ipykernel>=6.31.0",
+    "matplotlib>=3.9.4",
+    "numpy>=1.21",
+    "pypardiso>=0.4.7",
+    "scipy>=1.7",
+    "sympy>=1.10",
+]
+
+[project.optional-dependencies]
+gmsh = ["gmsh>=4.10"]
+viz = ["plotly>=5.0", "matplotlib>=3.5"]
+triangle = ["triangle"]
+pardiso = ["pypardiso"]
+dev = ["pytest>=7.0", "nbconvert", "ipykernel", "dill"]
+
+[tool.setuptools.packages.find]
+include = ["fem*"]

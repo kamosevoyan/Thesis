@@ -18,7 +18,14 @@ from fem import (
     evaluate_solution,
     solve_linear,
 )
-from fem.mesh import gmsh_disk, gmsh_sphere, structured_box_tet, structured_rectangle_quad, structured_rectangle_tri
+from fem.mesh import (
+    gmsh_disk,
+    gmsh_disk_quad,
+    gmsh_sphere,
+    structured_box_tet,
+    structured_rectangle_quad,
+    structured_rectangle_tri,
+)
 
 
 def _solve_square_poisson(el_name: str, n: int, u_ex, f_rhs, grad_ex=None, hess_ex=None):
@@ -222,3 +229,40 @@ def test_poisson_3d_structured_and_gmsh_sphere():
         errs_list.append(compute_errors(Vs, u_s, u_ball)["L2"])
     assert errs_list[1] < 0.008
     assert errs_list[1] < errs_list[0] / 2.2
+
+
+def test_gmsh_disk_quad_unstructured_and_structured():
+    """Verify gmsh_disk_quad generates valid quadrilateral meshes on a circle and solves Poisson with Q1."""
+    # 1. Unstructured Blossom quad disk
+    m_unstr = gmsh_disk_quad(radius=1.0, mesh_size=0.25, structured=False)
+    assert m_unstr.cell_type == "quad"
+    assert m_unstr.n_cells > 0
+    assert m_unstr.cells.shape[1] == 4
+    assert "outer" in m_unstr.boundary_facets
+
+    # 2. Structured 5-patch O-grid quad disk
+    m_str = gmsh_disk_quad(radius=1.0, mesh_size=0.25, structured=True)
+    assert m_str.cell_type == "quad"
+    assert m_str.n_cells > 0
+    assert m_str.cells.shape[1] == 4
+    assert "outer" in m_str.boundary_facets
+
+    # 3. gmsh_disk with recombine=True
+    m_rec = gmsh_disk(radius=1.0, mesh_size=0.25, recombine=True)
+    assert m_rec.cell_type == "quad"
+
+    # 4. Center offset and custom boundary split
+    bnd_split = {"top": [0, 1], "bottom": [2, 3]}
+    m_off = gmsh_disk_quad(radius=2.0, center=(1.0, -1.0), mesh_size=0.4, boundary_split=bnd_split)
+    assert m_off.cell_type == "quad"
+    assert "top" in m_off.boundary_facets and "bottom" in m_off.boundary_facets
+
+    # 5. Solve Poisson -Delta u = 4 with Q1 (exact u = 1 - r^2)
+    for mesh in (m_unstr, m_str):
+        V = FunctionSpace(mesh, create_element("Q1"))
+        A, b = assemble_system(V, PoissonForm(), SourceLinearForm(4.0))
+        A, b = DirichletBC(V, 0.0, tag="outer").apply(A, b)
+        u_h = solve_linear(A, b)
+        u_exact = lambda x, y: 1.0 - (x**2 + y**2)
+        err = compute_errors(V, u_h, u_exact)["L2"]
+        assert err < 0.08

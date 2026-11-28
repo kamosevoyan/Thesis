@@ -149,13 +149,17 @@ def _extract_gmsh_2d_mesh(
     element_types, _, element_node_tags = gmsh.model.mesh.getElements(dim=2)
 
     if recombine:
-        if 3 not in element_types:
-            raise RuntimeError("Expected 4-node quads (etype 3) from recombined Gmsh mesh.")
-        raw = next(nodes for et, nodes in zip(element_types, element_node_tags) if et == 3)
-        raw = np.asarray([tag_to_global[int(t)] for t in raw], dtype=np.int64).reshape(-1, 4)
+        target_etype = {1: 3, 2: 10}[order] if order in (1, 2) else 3
+        if target_etype not in element_types and 3 in element_types:
+            target_etype = 3
+        if target_etype not in element_types:
+            raise RuntimeError(f"Expected quads (etype {target_etype}) from recombined Gmsh mesh, got {element_types}.")
+        raw = next(nodes for et, nodes in zip(element_types, element_node_tags) if et == target_etype)
+        n_nodes = 9 if target_etype == 10 else 4
+        raw = np.asarray([tag_to_global[int(t)] for t in raw], dtype=np.int64).reshape(-1, n_nodes)
         cell_type = "quad"
-        geo_cells = None
-        cells = raw
+        cells = raw[:, :4].copy()
+        geo_cells = raw if target_etype == 10 else None
     else:
         target_etype = {1: 2, 2: 9, 3: 21}[order]
         if target_etype not in element_types:
@@ -218,8 +222,9 @@ def gmsh_disk(
     transfinite_n: int | None = None,
     boundary_split: dict[str, list[int]] | None = None,
     embed_points: list[tuple[float, float, float]] | None = None,
+    recombine: bool = False,
 ) -> Mesh:
-    """Generate a triangular disk mesh centered at origin using Gmsh.
+    """Generate a triangular (or recombined quad) disk mesh centered at origin using Gmsh.
 
     Parameters
     ----------
@@ -228,6 +233,8 @@ def gmsh_disk(
         Default labels all 4 arcs as "outer".
     embed_points : list of (x, y, local_size), optional
         Interior points embedded as mesh vertices with local target element size.
+    recombine : bool, optional
+        If True, recombines triangles into quadrilaterals (cell_type="quad"). Default False.
     """
     import gmsh
 
@@ -275,6 +282,10 @@ def gmsh_disk(
                 gmsh.model.mesh.setSize([(0, pt_tag)], h_loc)
             gmsh.model.mesh.embed(0, [pt for pt, _ in embed_entries], 2, plane)
 
+        if recombine:
+            gmsh.model.mesh.setRecombine(2, plane)
+            gmsh.option.setNumber("Mesh.RecombinationAlgorithm", 1)
+
         curve_groups = {
             name: gmsh.model.addPhysicalGroup(1, [arcs[i] for i in idxs], name=name)
             for name, idxs in boundary_split.items()
@@ -288,7 +299,174 @@ def gmsh_disk(
             gmsh.model.mesh.setOrder(order)
             gmsh.model.mesh.optimize("HighOrder")
 
-        return _extract_gmsh_2d_mesh(curve_groups, surf_group, order=order)
+        return _extract_gmsh_2d_mesh(curve_groups, surf_group, order=order, recombine=recombine)
+    finally:
+        gmsh.finalize()
+
+
+def gmsh_disk_quad(
+    radius: float = 1.0,
+    mesh_size: float = 0.2,
+    order: int = 1,
+    center: tuple[float, float] = (0.0, 0.0),
+    transfinite_n: int | None = None,
+    boundary_split: dict[str, list[int]] | None = None,
+    embed_points: list[tuple[float, float, float]] | None = None,
+    structured: bool = False,
+    recombination_algorithm: int = 1,
+) -> Mesh:
+    """Generate a quadrilateral mesh for a circular disk using Gmsh.
+
+    Supports both high-quality unstructured quad recombination (using Blossom algorithm)
+    and symmetric 5-patch transfinite structured quad meshing (O-grid).
+
+    Parameters
+    ----------
+    radius : float
+        Radius of the circular disk. Default 1.0.
+    mesh_size : float
+        Target element size. Default 0.2.
+    order : int
+        Geometric order of elements (1 for standard 4-node quads, 2 for 9-node quads). Default 1.
+    center : tuple of float
+        (x, y) coordinates of the disk center. Default (0.0, 0.0).
+    transfinite_n : int, optional
+        Number of subdivision points along boundary curves / radial segments.
+    boundary_split : dict[str, list[int]], optional
+        Map tag names to subsets of quarter-circle arc indices in {0, 1, 2, 3}.
+        Default labels all 4 arcs as "outer".
+    embed_points : list of (x, y, local_size), optional
+        Interior points to embed into the mesh with local target size.
+        (Applies to unstructured quad meshing).
+    structured : bool
+        If True, generates a symmetric 5-patch transfinite structured quad mesh (O-grid).
+        If False (default), generates an unstructured quad mesh via Gmsh Blossom recombination.
+    recombination_algorithm : int
+        Gmsh recombination algorithm (1: Blossom, 2: simple, 3: Blossom full-quad). Default 1.
+
+    Returns
+    -------
+    Mesh
+        The generated quadrilateral Mesh object with cell_type="quad".
+    """
+    import gmsh
+
+    if boundary_split is None:
+        boundary_split = {"outer": [0, 1, 2, 3]}
+
+    xc, yc = center
+    gmsh.initialize()
+    try:
+        gmsh.option.setNumber("General.Terminal", 0)
+        gmsh.model.add("disk_quad")
+
+        if structured:
+            s = radius * 0.4
+            d = radius / np.sqrt(2.0)
+            n = transfinite_n if transfinite_n is not None else max(3, int(np.ceil((2.0 * s) / mesh_size)) + 1)
+
+            c = gmsh.model.geo.addPoint(xc, yc, 0.0, mesh_size)
+            q0 = gmsh.model.geo.addPoint(xc + s, yc - s, 0.0, mesh_size)
+            q1 = gmsh.model.geo.addPoint(xc + s, yc + s, 0.0, mesh_size)
+            q2 = gmsh.model.geo.addPoint(xc - s, yc + s, 0.0, mesh_size)
+            q3 = gmsh.model.geo.addPoint(xc - s, yc - s, 0.0, mesh_size)
+
+            p0 = gmsh.model.geo.addPoint(xc + d, yc - d, 0.0, mesh_size)
+            p1 = gmsh.model.geo.addPoint(xc + d, yc + d, 0.0, mesh_size)
+            p2 = gmsh.model.geo.addPoint(xc - d, yc + d, 0.0, mesh_size)
+            p3 = gmsh.model.geo.addPoint(xc - d, yc - d, 0.0, mesh_size)
+
+            l_c0 = gmsh.model.geo.addLine(q0, q1)
+            l_c1 = gmsh.model.geo.addLine(q1, q2)
+            l_c2 = gmsh.model.geo.addLine(q2, q3)
+            l_c3 = gmsh.model.geo.addLine(q3, q0)
+
+            l_r0 = gmsh.model.geo.addLine(q0, p0)
+            l_r1 = gmsh.model.geo.addLine(q1, p1)
+            l_r2 = gmsh.model.geo.addLine(q2, p2)
+            l_r3 = gmsh.model.geo.addLine(q3, p3)
+
+            arcs = [
+                gmsh.model.geo.addCircleArc(p0, c, p1),
+                gmsh.model.geo.addCircleArc(p1, c, p2),
+                gmsh.model.geo.addCircleArc(p2, c, p3),
+                gmsh.model.geo.addCircleArc(p3, c, p0),
+            ]
+
+            s_center = gmsh.model.geo.addPlaneSurface([gmsh.model.geo.addCurveLoop([l_c0, l_c1, l_c2, l_c3])])
+            s_right = gmsh.model.geo.addPlaneSurface([gmsh.model.geo.addCurveLoop([l_r0, arcs[0], -l_r1, -l_c0])])
+            s_top = gmsh.model.geo.addPlaneSurface([gmsh.model.geo.addCurveLoop([l_r1, arcs[1], -l_r2, -l_c1])])
+            s_left = gmsh.model.geo.addPlaneSurface([gmsh.model.geo.addCurveLoop([l_r2, arcs[2], -l_r3, -l_c2])])
+            s_bot = gmsh.model.geo.addPlaneSurface([gmsh.model.geo.addCurveLoop([l_r3, arcs[3], -l_r0, -l_c3])])
+
+            surfs = [s_center, s_right, s_top, s_left, s_bot]
+            all_curves = [l_c0, l_c1, l_c2, l_c3, l_r0, l_r1, l_r2, l_r3] + arcs
+
+            gmsh.model.geo.synchronize()
+            for crv in all_curves:
+                gmsh.model.mesh.setTransfiniteCurve(crv, n)
+            for srf in surfs:
+                gmsh.model.mesh.setTransfiniteSurface(srf)
+                gmsh.model.mesh.setRecombine(2, srf)
+
+            curve_groups = {
+                name: gmsh.model.addPhysicalGroup(1, [arcs[i] for i in idxs], name=name)
+                for name, idxs in boundary_split.items()
+            }
+            surf_group = gmsh.model.addPhysicalGroup(2, surfs, name="surface")
+        else:
+            c = gmsh.model.geo.addPoint(xc, yc, 0.0, mesh_size)
+            p0 = gmsh.model.geo.addPoint(xc + radius, yc, 0.0, mesh_size)
+            p1 = gmsh.model.geo.addPoint(xc, yc + radius, 0.0, mesh_size)
+            p2 = gmsh.model.geo.addPoint(xc - radius, yc, 0.0, mesh_size)
+            p3 = gmsh.model.geo.addPoint(xc, yc - radius, 0.0, mesh_size)
+
+            arcs = [
+                gmsh.model.geo.addCircleArc(p0, c, p1),
+                gmsh.model.geo.addCircleArc(p1, c, p2),
+                gmsh.model.geo.addCircleArc(p2, c, p3),
+                gmsh.model.geo.addCircleArc(p3, c, p0),
+            ]
+            loop = gmsh.model.geo.addCurveLoop(arcs)
+            plane = gmsh.model.geo.addPlaneSurface([loop])
+
+            embed_entries: list[tuple[int, float]] = []
+            if embed_points is not None:
+                for px, py, h_loc in embed_points:
+                    if np.hypot(px - xc, py - yc) < 1e-12:
+                        embed_entries.append((c, float(h_loc)))
+                    else:
+                        pt_tag = gmsh.model.geo.addPoint(float(px), float(py), 0.0, float(h_loc))
+                        embed_entries.append((pt_tag, float(h_loc)))
+
+            gmsh.model.geo.synchronize()
+
+            if transfinite_n is not None:
+                for arc in arcs:
+                    gmsh.model.mesh.setTransfiniteCurve(arc, transfinite_n)
+
+            if embed_entries:
+                for pt_tag, h_loc in embed_entries:
+                    gmsh.model.mesh.setSize([(0, pt_tag)], h_loc)
+                gmsh.model.mesh.embed(0, [pt for pt, _ in embed_entries], 2, plane)
+
+            gmsh.model.mesh.setRecombine(2, plane)
+            gmsh.option.setNumber("Mesh.RecombinationAlgorithm", recombination_algorithm)
+
+            curve_groups = {
+                name: gmsh.model.addPhysicalGroup(1, [arcs[i] for i in idxs], name=name)
+                for name, idxs in boundary_split.items()
+            }
+            surf_group = gmsh.model.addPhysicalGroup(2, [plane], name="surface")
+
+        if order > 1:
+            gmsh.option.setNumber("Mesh.SecondOrderLinear", 0)
+        gmsh.model.mesh.generate(2)
+        if order > 1:
+            gmsh.model.mesh.setOrder(order)
+            gmsh.model.mesh.optimize("HighOrder")
+
+        return _extract_gmsh_2d_mesh(curve_groups, surf_group, order=order, recombine=True)
     finally:
         gmsh.finalize()
 

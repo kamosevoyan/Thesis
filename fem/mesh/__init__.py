@@ -3,6 +3,7 @@
 from fem.mesh.generators import (
     from_triangle,
     gmsh_disk,
+    gmsh_disk_quad,
     gmsh_ellipse,
     gmsh_lshape,
     gmsh_rectangle,
@@ -20,6 +21,7 @@ __all__ = [
     "structured_rectangle_quad",
     "structured_box_tet",
     "gmsh_disk",
+    "gmsh_disk_quad",
     "gmsh_ellipse",
     "gmsh_rectangle",
     "gmsh_lshape",

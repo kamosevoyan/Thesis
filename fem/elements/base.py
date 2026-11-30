@@ -62,6 +62,7 @@ class FiniteElement(ABC):
     value_shape: tuple[int, ...] = ()
     dof_layout: DofLayout
     is_macro: bool = False
+    is_nonconforming: bool = False
     max_supported_deriv: int = 1
     straight_companion: type[FiniteElement] | None = None
     uses_geometry_map_in_transform: bool = False

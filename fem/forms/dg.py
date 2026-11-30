@@ -40,8 +40,11 @@ class DGPoissonSIPGForm:
         el = space.element
         if mesh.dim != 2 or mesh.cell_type != "triangle":
             raise NotImplementedError("DGPoissonSIPGForm currently supports 2D triangles.")
-        if not el.dof_layout.discontinuous:
-            raise ValueError(f"DGPoissonSIPGForm requires a discontinuous element (e.g. 'DG_P1'), got '{el.name}'.")
+        if not (el.dof_layout.discontinuous or el.is_nonconforming):
+            raise ValueError(
+                f"DGPoissonSIPGForm requires a discontinuous or nonconforming element "
+                f"(e.g. 'DG_P1', 'CR', 'Morley'), got '{el.name}'."
+            )
 
         q_order = quad_order if quad_order is not None else max(2 * el.degree + 1, 4)
         q_vol = get_quadrature("triangle", q_order, macro=False)

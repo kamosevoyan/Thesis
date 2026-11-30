@@ -8,9 +8,13 @@ from fem.mesh.mesh import Mesh
 
 
 def structured_rectangle_tri(
-    nx: int, ny: int, x_bounds: tuple[float, float] = (0.0, 1.0), y_bounds: tuple[float, float] = (0.0, 1.0)
+    nx: int,
+    ny: int,
+    x_bounds: tuple[float, float] = (0.0, 1.0),
+    y_bounds: tuple[float, float] = (0.0, 1.0),
+    to_quads: bool = False,
 ) -> Mesh:
-    """Create a structured triangular mesh on [x0, x1] x [y0, y1] with nx x ny quads."""
+    """Create a structured triangular mesh on [x0, x1] x [y0, y1] (optionally transformed into quads)."""
     x = np.linspace(x_bounds[0], x_bounds[1], nx + 1)
     y = np.linspace(y_bounds[0], y_bounds[1], ny + 1)
     X, Y = np.meshgrid(x, y, indexing="xy")
@@ -29,7 +33,8 @@ def structured_rectangle_tri(
     cells = np.concatenate([t1, t2], axis=0)
 
     bnd = _rect_boundary_edges(nx, ny, stride)
-    return Mesh(points=points, cells=cells, cell_type="triangle", boundary_facets=bnd)
+    mesh = Mesh(points=points, cells=cells, cell_type="triangle", boundary_facets=bnd)
+    return mesh.to_quads() if to_quads else mesh
 
 
 def structured_rectangle_quad(
@@ -223,6 +228,7 @@ def gmsh_disk(
     boundary_split: dict[str, list[int]] | None = None,
     embed_points: list[tuple[float, float, float]] | None = None,
     recombine: bool = False,
+    to_quads: bool = False,
 ) -> Mesh:
     """Generate a triangular (or recombined quad) disk mesh centered at origin using Gmsh.
 
@@ -299,7 +305,8 @@ def gmsh_disk(
             gmsh.model.mesh.setOrder(order)
             gmsh.model.mesh.optimize("HighOrder")
 
-        return _extract_gmsh_2d_mesh(curve_groups, surf_group, order=order, recombine=recombine)
+        mesh = _extract_gmsh_2d_mesh(curve_groups, surf_group, order=order, recombine=recombine)
+        return mesh.to_quads() if to_quads else mesh
     finally:
         gmsh.finalize()
 
@@ -477,6 +484,7 @@ def gmsh_rectangle(
     mesh_size: float = 0.2,
     recombine: bool = False,
     embed_points: list[tuple[float, float, float]] | None = None,
+    to_quads: bool = False,
 ) -> Mesh:
     """Generate a 2D unstructured/recombined mesh on a rectangle using Gmsh."""
     import gmsh
@@ -526,13 +534,14 @@ def gmsh_rectangle(
         surf_group = gmsh.model.addPhysicalGroup(2, [plane], name="surface")
 
         gmsh.model.mesh.generate(2)
-        return _extract_gmsh_2d_mesh(curve_groups, surf_group, order=1, recombine=recombine)
+        mesh = _extract_gmsh_2d_mesh(curve_groups, surf_group, order=1, recombine=recombine)
+        return mesh.to_quads() if to_quads else mesh
     finally:
         gmsh.finalize()
 
 
-def gmsh_lshape(mesh_size: float = 0.15) -> Mesh:
-    r"""Generate an L-shaped domain [0,2]^2 \ (1,2]^2 using Gmsh."""
+def gmsh_lshape(mesh_size: float = 0.15, recombine: bool = False, to_quads: bool = False) -> Mesh:
+    r"""Generate an L-shaped domain [0,2]^2 \ (1,2]^2 using Gmsh (optionally as quads)."""
     import gmsh
 
     gmsh.initialize()
@@ -546,10 +555,15 @@ def gmsh_lshape(mesh_size: float = 0.15) -> Mesh:
         plane = gmsh.model.geo.addPlaneSurface([loop])
         gmsh.model.geo.synchronize()
 
+        if recombine:
+            gmsh.model.mesh.setRecombine(2, plane)
+            gmsh.option.setNumber("Mesh.RecombinationAlgorithm", 1)
+
         curve_groups = {"outer": gmsh.model.addPhysicalGroup(1, lines, name="outer")}
         surf_group = gmsh.model.addPhysicalGroup(2, [plane], name="surface")
         gmsh.model.mesh.generate(2)
-        return _extract_gmsh_2d_mesh(curve_groups, surf_group, order=1)
+        mesh = _extract_gmsh_2d_mesh(curve_groups, surf_group, order=1, recombine=recombine)
+        return mesh.to_quads() if to_quads else mesh
     finally:
         gmsh.finalize()
 
@@ -635,8 +649,10 @@ def gmsh_ellipse(
     mesh_size: float = 0.25,
     transfinite_n: int | None = None,
     embed_points: list[tuple[float, float, float]] | None = None,
+    recombine: bool = False,
+    to_quads: bool = False,
 ) -> Mesh:
-    """Generate a triangular ellipse mesh `(x/rx)^2 + (y/ry)^2 <= 1` using Gmsh."""
+    """Generate a triangular (or quad) ellipse mesh `(x/rx)^2 + (y/ry)^2 <= 1` using Gmsh."""
     import gmsh
 
     gmsh.initialize()
@@ -680,10 +696,15 @@ def gmsh_ellipse(
                 gmsh.model.mesh.setSize([(0, pt_tag)], h_loc)
             gmsh.model.mesh.embed(0, [pt for pt, _ in embed_entries], 2, plane)
 
+        if recombine:
+            gmsh.model.mesh.setRecombine(2, plane)
+            gmsh.option.setNumber("Mesh.RecombinationAlgorithm", 1)
+
         curve_groups = {"outer": gmsh.model.addPhysicalGroup(1, arcs, name="outer")}
         surf_group = gmsh.model.addPhysicalGroup(2, [plane], name="surface")
         gmsh.model.mesh.generate(2)
-        return _extract_gmsh_2d_mesh(curve_groups, surf_group, order=1)
+        mesh = _extract_gmsh_2d_mesh(curve_groups, surf_group, order=1, recombine=recombine)
+        return mesh.to_quads() if to_quads else mesh
     finally:
         gmsh.finalize()
 
@@ -733,12 +754,18 @@ def split_double_boundary_cells(mesh: Mesh, tag: str = "boundary") -> Mesh:
     )
 
 
-def from_triangle(cndt: dict) -> Mesh:
-    """Adapt an output dictionary from `triangle.triangulate` into a unified `Mesh`."""
+def triangles_to_quads(mesh: Mesh) -> Mesh:
+    """Convert any 2D triangular mesh into a conforming quadrilateral mesh (alias for `mesh.to_quads()`)."""
+    return mesh.to_quads()
+
+
+def from_triangle(cndt: dict, to_quads: bool = False) -> Mesh:
+    """Adapt an output dictionary from `triangle.triangulate` into a unified `Mesh` (optionally as quads)."""
     points = np.asarray(cndt["vertices"], dtype=np.float64)
     tris = np.asarray(cndt["triangles"], dtype=np.int64)[:, :3]
     bnd_edges = np.zeros((0, 2), dtype=np.int64)
     if "edges" in cndt and "edge_markers" in cndt:
         em = np.asarray(cndt["edge_markers"]).ravel().astype(bool)
         bnd_edges = np.asarray(cndt["edges"], dtype=np.int64)[em]
-    return Mesh(points=points, cells=tris, cell_type="triangle", boundary_facets={"outer": bnd_edges})
+    mesh = Mesh(points=points, cells=tris, cell_type="triangle", boundary_facets={"outer": bnd_edges})
+    return mesh.to_quads() if to_quads else mesh

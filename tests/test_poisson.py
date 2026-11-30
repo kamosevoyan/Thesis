@@ -266,3 +266,137 @@ def test_gmsh_disk_quad_unstructured_and_structured():
         u_exact = lambda x, y: 1.0 - (x**2 + y**2)
         err = compute_errors(V, u_h, u_exact)["L2"]
         assert err < 0.08
+
+
+@pytest.mark.parametrize(
+    "el_name",
+    [
+        "Hermite",
+        "HermiteFull",
+        "BicubicHermite",
+        "rHCT",
+        "HCT",
+        "Bell",
+        "Argyris",
+        "Heptic",
+        "CurvedArgyrisP3",
+        "CurvedArgyrisP5",
+        "CurvedBellP3",
+        "CurvedBellP5",
+    ],
+)
+def test_poisson_dirichlet_bc_auto_handles_higher_order_and_c1_elements(el_name):
+    """Plain DirichletBC(V, value) must work directly on all Hermite/C1 elements without bc.recover()."""
+    u_q = lambda x, y: x**2 + y**2 - 0.5 * x * y
+    el = create_element(el_name)
+    mesh = structured_rectangle_quad(3, 3) if el.reference_cell.name == "quad" else structured_rectangle_tri(3, 3)
+    V = FunctionSpace(mesh, el)
+    A, b = assemble_system(V, PoissonForm(), SourceLinearForm(-4.0))
+    A_bc, b_bc = DirichletBC(V, u_q).apply(A, b)
+    u_h = solve_linear(A_bc, b_bc)
+    assert compute_errors(V, u_h, u_q)["L2"] < 1e-10
+
+
+def test_2d_mesh_to_quads_and_q1_poisson_convergence():
+    """Verify Mesh.to_quads() and to_quads=True produce conforming quad meshes with O(h^2) Q1 convergence."""
+    m_tri = structured_rectangle_tri(4, 3)
+    m_q = m_tri.to_quads()
+    assert m_q.cell_type == "quad"
+    assert m_q.n_cells == 3 * m_tri.n_cells
+    assert abs(m_q.cell_measures.sum() - m_tri.cell_measures.sum()) < 1e-13
+    for tag in ("bottom", "top", "left", "right"):
+        assert int(m_q.facet_tags[tag].sum()) == 2 * int(m_tri.facet_tags[tag].sum())
+
+    u_ex = lambda x, y: np.sin(np.pi * x) * np.sin(np.pi * y)
+    f_rhs = lambda x, y: 2.0 * (np.pi**2) * np.sin(np.pi * x) * np.sin(np.pi * y)
+
+    def run_q(h):
+        n = int(round(1.0 / h))
+        mq = structured_rectangle_tri(n, n, to_quads=True)
+        V = FunctionSpace(mq, create_element("Q1"))
+        A, b = assemble_system(V, PoissonForm(), SourceLinearForm(f_rhs))
+        A_bc, b_bc = DirichletBC(V, 0.0).apply(A, b)
+        return compute_errors(V, solve_linear(A_bc, b_bc), u_ex)
+
+    study = convergence_study([1 / 2, 1 / 4, 1 / 8], run_q)
+    assert study["rates"]["L2"][-1] >= 1.90
+
+
+def test_poisson_coarse_polygonal_disk_hct_rhct_no_overlocking():
+    """Verify DirichletBC avoids polygonal corner over-locking on HCT/rHCT and preserves coercivity on stretched quads."""
+    from fem.mesh import Mesh
+
+    m_sq = structured_rectangle_tri(3, 3, x_bounds=(-1.0, 1.0), y_bounds=(-1.0, 1.0))
+    u, v = m_sq.points[:, 0], m_sq.points[:, 1]
+    pts_disk = np.stack(
+        [u * np.sqrt(np.maximum(0.0, 1.0 - 0.5 * v**2)), v * np.sqrt(np.maximum(0.0, 1.0 - 0.5 * u**2))], axis=1
+    )
+    disk = Mesh(
+        points=pts_disk,
+        cells=m_sq.cells.copy(),
+        cell_type="triangle",
+        boundary_facets={"outer": np.concatenate(list(m_sq.boundary_facets.values()), axis=0)},
+    )
+    u_disk = lambda x, y: (1.0 - x**2 - y**2) / 4.0
+    for name in ("rHCT", "HCT", "Hermite", "Bell", "Argyris"):
+        V = FunctionSpace(disk, create_element(name))
+        A, b = assemble_system(V, PoissonForm(), SourceLinearForm(1.0))
+        u_h = solve_linear(*DirichletBC(V, 0.0).apply(A, b))
+        assert compute_errors(V, u_h, u_disk)["L2"] < 3.5e-2
+
+    # Stretched 10x1 quad mesh coercivity for BicubicHermite
+    m_skew = structured_rectangle_quad(10, 1)
+    Vq = FunctionSpace(m_skew, create_element("BicubicHermite"))
+    Aq, _ = assemble_system(Vq, PoissonForm(), SourceLinearForm(1.0))
+    Aq_bc = DirichletBC(Vq, 0.0).apply_matrix(Aq)
+    assert np.linalg.eigvalsh(Aq_bc.toarray())[0] > 0.0
+
+
+def test_dirichlet_bc_auto_selection_and_all_alternatives():
+    """Verify DirichletBC(method='auto') uses strong (Q=None) on parallel straight edges and all alternatives work."""
+    from fem import LagrangeMultiplierDirichletBC, PenaltyDirichletBC
+    from fem.mesh import Mesh
+
+    m_sq = structured_rectangle_tri(3, 3)
+    u_q = lambda x, y: x**2 + y**2 - 0.5 * x * y
+
+    for name in ("rHCT", "HCT", "Argyris"):
+        V = FunctionSpace(m_sq, create_element(name))
+        bc_auto = DirichletBC(V, u_q)
+        assert bc_auto._strong_impl is not None
+        assert bc_auto.build_constraint_transform()[0] is None
+
+        A, b = assemble_system(V, PoissonForm(), SourceLinearForm(-4.0))
+        for meth, tol in (
+            ("auto", 1e-10),
+            ("strong", 1e-10),
+            ("nitsche", 1e-10),
+            ("nitsche_unsymmetric", 1e-10),
+            ("penalty", 1e-4),
+            ("lagrange", 1e-10),
+        ):
+            bc_m = DirichletBC(V, u_q, method=meth)
+            u_m = bc_m.recover(solve_linear(*bc_m.apply(A, b)))
+            assert compute_errors(V, u_m, u_q)["L2"] < tol
+
+    # Standalone PenaltyDirichletBC and LagrangeMultiplierDirichletBC on coarse polygonal disk
+    m_d0 = structured_rectangle_tri(3, 3, x_bounds=(-1.0, 1.0), y_bounds=(-1.0, 1.0))
+    u, v = m_d0.points[:, 0], m_d0.points[:, 1]
+    pts_disk = np.stack(
+        [u * np.sqrt(np.maximum(0.0, 1.0 - 0.5 * v**2)), v * np.sqrt(np.maximum(0.0, 1.0 - 0.5 * u**2))], axis=1
+    )
+    disk = Mesh(
+        points=pts_disk,
+        cells=m_d0.cells.copy(),
+        cell_type="triangle",
+        boundary_facets={"outer": np.concatenate(list(m_d0.boundary_facets.values()), axis=0)},
+    )
+    u_disk = lambda x, y: (1.0 - x**2 - y**2) / 4.0
+    Vd = FunctionSpace(disk, create_element("HCT"))
+    assert DirichletBC(Vd, 0.0)._weak_impl is not None
+    Ad, bd = assemble_system(Vd, PoissonForm(), SourceLinearForm(1.0))
+    bc_lag = LagrangeMultiplierDirichletBC(Vd, 0.0)
+    u_lag = bc_lag.recover(solve_linear(*bc_lag.apply(Ad, bd)))
+    assert compute_errors(Vd, u_lag, u_disk)["L2"] < 2.2e-2
+    u_pen = solve_linear(*PenaltyDirichletBC(Vd, 0.0, penalty=50.0).apply(Ad, bd))
+    assert compute_errors(Vd, u_pen, u_disk)["L2"] < 4.5e-2

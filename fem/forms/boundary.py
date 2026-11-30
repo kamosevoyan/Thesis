@@ -51,8 +51,11 @@ def iter_boundary_facets(
         grp_loc = space._cell_to_group[cp, 1]
         chord_normals = mesh.facet_outward_normals[bnd_facets]
         lengths = mesh.edge_lengths[bnd_facets]
-        inradii = mesh.triangle_inradii() if mesh.cell_type == "triangle" else None
-        h_all = inradii[cp] if inradii is not None else lengths
+        if mesh.cell_type == "triangle":
+            h_all = mesh.triangle_inradii()[cp]
+        else:
+            # Normal thickness (Area / edge_length) ensures Nitsche coercivity on stretched quads
+            h_all = mesh.cell_measures[cp] / lengths
         sub_map = (1, 2, 0)
 
         for gi, grp in enumerate(groups):

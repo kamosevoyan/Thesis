@@ -12,6 +12,7 @@ from fem.mesh.generators import (
     structured_box_tet,
     structured_rectangle_quad,
     structured_rectangle_tri,
+    triangles_to_quads,
 )
 from fem.mesh.mesh import Mesh
 
@@ -28,4 +29,5 @@ __all__ = [
     "gmsh_sphere",
     "split_double_boundary_cells",
     "from_triangle",
+    "triangles_to_quads",
 ]

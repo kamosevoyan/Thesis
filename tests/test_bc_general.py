@@ -484,3 +484,57 @@ def test_periodic_bc_1d_2d_3d_and_eigenvalues():
 
     study_3p = convergence_study([1.0 / 6, 1.0 / 10, 1.0 / 14], run_3p)
     assert study_3p["rates"]["L2"][-1] >= 1.80
+
+
+def test_unified_bc_api_neumann_bending_moment_lagrange_and_clamped_nitsche():
+    """Verify NeumannBC, BendingMomentBC, ClampedBC(method='nitsche'), and mixed CompositeBC with Lagrange multipliers."""
+    from fem import BendingMomentBC, BoundaryCondition, LagrangeMultiplierDirichletBC, NeumannBC, PenaltyDirichletBC
+
+    # 1. Unified CompositeBC: strong Dirichlet (left) + Lagrange Dirichlet (bottom) + NeumannBC (top) + RobinBC (right)
+    u_q = lambda x, y: x**2 + y**2 - 0.5 * x * y
+    grad_q = lambda x, y: (2.0 * x - 0.5 * y, 2.0 * y - 0.5 * x)
+    mesh = structured_rectangle_tri(3, 3)
+    for el_name in ("P2", "rHCT", "HCT", "Argyris"):
+        V = FunctionSpace(mesh, create_element(el_name))
+        A, b = assemble_system(V, PoissonForm(), SourceLinearForm(-4.0))
+        bcs = [
+            DirichletBC(V, u_q, tag="left"),
+            DirichletBC(V, u_q, tag="bottom", method="lagrange"),
+            NeumannBC(V, lambda x, y: 2.0 * y - 0.5 * x, tag="top"),
+            RobinBC(V, alpha=2.0, value=lambda x, y: 4.0 - 1.5 * y + 2.0 * y**2, tag="right"),
+        ]
+        assert all(isinstance(bc_i, BoundaryCondition) for bc_i in bcs)
+        comp = CompositeBC(V, bcs)
+        u_h = comp.recover(solve_linear(*comp.apply(A, b)))
+        errs = compute_errors(V, u_h, u_q, grad_q)
+        assert errs["L2"] < 1e-10
+        assert errs["H1_semi"] < 1e-9
+
+    # 2. Cantilever Kirchhoff plate (nu=0.3) using unified ClampedBC + BendingMomentBC + NeumannBC in one CompositeBC
+    u_cant = lambda x, y: (x**3) / 6.0 + 0.5 * (x**2)
+    grad_cant = lambda x, y: (0.5 * (x**2) + x, np.zeros_like(x))
+    for el_name in ("HCT", "Argyris"):
+        V = FunctionSpace(mesh, create_element(el_name))
+        A, b = assemble_system(V, BiharmonicForm("kirchhoff", nu=0.3), SourceLinearForm(0.0))
+        comp = CompositeBC(
+            V,
+            [
+                ClampedBC(V, u_val=0.0, tag="left", constrain_hessian=(el_name == "Argyris")),
+                BendingMomentBC(V, 2.0, tag="right"),
+                NeumannBC(V, -1.0, tag="right"),
+                BendingMomentBC(V, lambda x, y: 0.3 * (x + 1.0), tag="top"),
+                BendingMomentBC(V, lambda x, y: 0.3 * (x + 1.0), tag="bottom"),
+            ],
+        )
+        u_h = comp.recover(solve_linear(*comp.apply(A, b), preconditioner="jacobi"))
+        assert compute_errors(V, u_h, u_cant, grad_cant)["L2"] < 1e-10
+
+    # 3. ClampedBC(method='nitsche') on inhomogeneous quadratic plate u = x^2 + y^2 (Delta^2 u = 0)
+    u_p = lambda x, y: x**2 + y**2
+    grad_p = lambda x, y: (2.0 * x, 2.0 * y)
+    for el_name in ("HCT", "Argyris"):
+        V = FunctionSpace(mesh, create_element(el_name))
+        A, b = assemble_system(V, BiharmonicForm("hessian"), SourceLinearForm(0.0))
+        bc_cn = ClampedBC(V, u_val=u_p, grad_val=grad_p, method="nitsche", nu=0.0, penalty=20.0)
+        u_h = bc_cn.recover(solve_linear(*bc_cn.apply(A, b), preconditioner="jacobi"))
+        assert compute_errors(V, u_h, u_p, grad_p)["L2"] < 1e-10

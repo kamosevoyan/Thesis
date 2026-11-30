@@ -81,3 +81,43 @@ def test_dg_sipg_mixed_bc_convergence_square_and_disk():
     ud = solve_linear(Ad, bd)
     errs_d = compute_errors(Vd, ud, u_harm)
     assert errs_d["L2"] < 0.02
+
+
+def test_dg_sipg_crouzeix_raviart_patch_and_convergence():
+    """CrouzeixRaviartP1 ('CR') must work on DGPoissonSIPGForm with exact linear patch and O(h^2) convergence."""
+    u_lin = lambda x, y: 2.0 * x - 3.0 * y + 1.5
+    mesh = structured_rectangle_tri(4, 4)
+    V = FunctionSpace(mesh, create_element("CR"))
+    form = DGPoissonSIPGForm(
+        penalty=10.0,
+        f=0.0,
+        dirichlet_tags=("left", "bottom"),
+        neumann_tags=("right", "top"),
+        g_dirichlet=u_lin,
+        g_neumann=lambda x, y: np.where(np.isclose(x, 1.0), 2.0, -3.0),
+    )
+    A, b = assemble_system(V, form)
+    assert np.max(np.abs((A - A.T).toarray())) < 1e-11
+    u_h = solve_linear(A, b)
+    assert compute_errors(V, u_h, u_lin)["L2"] < 1e-12
+
+    u_ex = lambda x, y: np.cos(0.5 * np.pi * x) * np.sin(np.pi * y)
+    f_rhs = lambda x, y: (1.25 * np.pi**2) * np.cos(0.5 * np.pi * x) * np.sin(np.pi * y)
+    g_neu = lambda x, y: -0.5 * np.pi * np.sin(np.pi * y)
+
+    def run_cr(h):
+        n = int(round(1.0 / h))
+        Vs = FunctionSpace(structured_rectangle_tri(n, n), create_element("CR"))
+        fm = DGPoissonSIPGForm(
+            penalty=10.0,
+            f=f_rhs,
+            dirichlet_tags=("bottom", "top", "left"),
+            neumann_tags=("right",),
+            g_dirichlet=u_ex,
+            g_neumann=g_neu,
+        )
+        A_, b_ = assemble_system(Vs, fm)
+        return compute_errors(Vs, solve_linear(A_, b_), u_ex)
+
+    study = convergence_study([1 / 4, 1 / 8, 1 / 16], run_cr)
+    assert study["rates"]["L2"][-1] >= 1.90

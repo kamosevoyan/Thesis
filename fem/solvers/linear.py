@@ -15,7 +15,9 @@ def solve_linear(A: csc_matrix, b: np.ndarray, backend: str = "auto", preconditi
 
     if preconditioner == "jacobi":
         diag = np.abs(A_csc.diagonal())
-        d_inv_sqrt = np.where(diag > 0.0, 1.0 / np.sqrt(diag), 1.0)
+        d_inv_sqrt = np.ones_like(diag)
+        pos = diag > 0.0
+        d_inv_sqrt[pos] = 1.0 / np.sqrt(diag[pos])
         D = diags(d_inv_sqrt, format="csc")
         A_work = (D @ A_csc @ D).tocsc()
         b_work = D @ b64

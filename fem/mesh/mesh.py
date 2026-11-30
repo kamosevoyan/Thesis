@@ -342,3 +342,82 @@ class Mesh:
                 nrm = np.linalg.norm(t_avg)
                 smooth_tangents[vidx] = t_avg / nrm if nrm > 0 else t1
         return is_corner, smooth_tangents
+
+    def to_quads(self) -> "Mesh":
+        """Transform a 2D mesh into a conforming quadrilateral mesh.
+
+        - If already ``cell_type == "quad"``, returns a copy of the mesh.
+        - If ``cell_type == "triangle"``, subdivides each triangle into 3 convex,
+          positively oriented quadrilaterals by inserting every edge midpoint and
+          every triangle centroid (Catmull-Clark / barycentric subdivision).
+          All boundary facet tags are preserved (each boundary edge splits into 2).
+          If quadratic curved geometry (``geo_order == 2``) is present, curved
+          edge midpoints are reused so curved boundaries are preserved.
+        """
+        if self.dim != 2:
+            raise ValueError(f"to_quads() is only supported for 2D meshes, got dim={self.dim}.")
+        if self.cell_type == "quad":
+            return Mesh(
+                points=self.points.copy(),
+                cells=self.cells.copy(),
+                cell_type="quad",
+                boundary_facets={k: v.copy() for k, v in self.boundary_facets.items()},
+                geo_cells=self.geo_cells.copy() if self.geo_cells is not None else None,
+                geo_order=self.geo_order,
+            )
+        if self.cell_type != "triangle":
+            raise ValueError(f"to_quads() unsupported for cell_type '{self.cell_type}'.")
+
+        n_pts = self.n_points
+        n_edges = self.n_edges
+        n_cells = self.n_cells
+
+        if self.geo_cells is not None and self.geo_order == 2 and self.geo_cells.shape[1] == 6:
+            c0 = self.edge_to_cells[:, 0]
+            le0 = self.edge_local_idx[:, 0]
+            mid_nodes = self.geo_cells[c0, 3 + le0]
+            edge_mids = self.points[mid_nodes]
+        else:
+            edge_mids = 0.5 * (self.points[self.edges[:, 0]] + self.points[self.edges[:, 1]])
+
+        centroids = self.points[self.cells].mean(axis=1)
+        new_points = np.vstack([self.points, edge_mids, centroids])
+
+        edge_mid_ids = n_pts + np.arange(n_edges, dtype=np.int64)
+        centroid_ids = n_pts + n_edges + np.arange(n_cells, dtype=np.int64)
+
+        v0 = self.cells[:, 0]
+        v1 = self.cells[:, 1]
+        v2 = self.cells[:, 2]
+        # Canonical REFERENCE_TRIANGLE.local_edges: e0=(v1,v2), e1=(v0,v2), e2=(v0,v1)
+        m0 = edge_mid_ids[self.cell_to_edges[:, 0]]
+        m1 = edge_mid_ids[self.cell_to_edges[:, 1]]
+        m2 = edge_mid_ids[self.cell_to_edges[:, 2]]
+        c = centroid_ids
+
+        q0 = np.stack([v0, m2, c, m1], axis=1)
+        q1 = np.stack([v1, m0, c, m2], axis=1)
+        q2 = np.stack([v2, m1, c, m0], axis=1)
+        new_cells = np.concatenate([q0, q1, q2], axis=0)
+
+        new_bnd: dict[str, np.ndarray] = {}
+        for tag in self.boundary_facets:
+            e_ids = np.where(self.facet_tags[tag])[0]
+            if len(e_ids) == 0:
+                new_bnd[tag] = np.zeros((0, 2), dtype=np.int64)
+            else:
+                ea = self.edges[e_ids, 0]
+                eb = self.edges[e_ids, 1]
+                em = n_pts + e_ids
+                new_bnd[tag] = np.concatenate([np.stack([ea, em], axis=1), np.stack([em, eb], axis=1)], axis=0)
+
+        if self.geo_cells is not None:
+            # Compact away unused high-order geometry nodes from the original triangle mesh
+            used = np.unique(new_cells)
+            old_to_new = np.full(new_points.shape[0], -1, dtype=np.int64)
+            old_to_new[used] = np.arange(len(used), dtype=np.int64)
+            new_points = new_points[used]
+            new_cells = old_to_new[new_cells]
+            new_bnd = {k: (old_to_new[v] if len(v) > 0 else v) for k, v in new_bnd.items()}
+
+        return Mesh(points=new_points, cells=new_cells, cell_type="quad", boundary_facets=new_bnd)

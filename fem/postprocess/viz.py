@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import colorsys
 import math
 from typing import TYPE_CHECKING, Iterable
 
@@ -133,7 +134,7 @@ def _weld_surface_mesh(
 
 
 def _triangulate_solution(
-    space, u_h: np.ndarray, subdivisions: int
+    space, u_h: np.ndarray, subdivisions: int, weld: bool | None = None
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     """Evaluate u_h on per-cell sub-triangulation (preserves concave domains, curved boundaries, and DG jumps)."""
     if space.mesh.dim != 2:
@@ -151,11 +152,56 @@ def _triangulate_solution(
     offsets = (np.arange(mesh.n_cells, dtype=np.int64) * n_pts_cell)[:, None, None]
     tris = (local_tris[None, :, :] + offsets).reshape(-1, 3)
 
-    is_continuous = (not el.dof_layout.discontinuous) and (el.name not in ("CR", "Morley"))
-    if is_continuous:
+    is_continuous = (not el.dof_layout.discontinuous) and (not el.is_nonconforming)
+    do_weld = is_continuous if weld is None else bool(weld)
+    if do_weld:
         px, py, tris, pz = _weld_surface_mesh(px, py, tris, pz)
 
     return px, py, pz, tris
+
+
+_QUALITATIVE_PALETTE: tuple[str, ...] = (
+    "#1f77b4",
+    "#ff7f0e",
+    "#2ca02c",
+    "#d62728",
+    "#9467bd",
+    "#8c564b",
+    "#e377c2",
+    "#7f7f7f",
+    "#bcbd22",
+    "#17becf",
+    "#aec7e8",
+    "#ffbb78",
+    "#98df8a",
+    "#ff9896",
+    "#c5b0d5",
+    "#c49c94",
+    "#f7b6d2",
+    "#c7c7c7",
+    "#dbdb8d",
+    "#9edae5",
+)
+
+
+def _distinct_element_colors(n_cells: int, element_colors: Iterable[str] | None = None) -> list[str]:
+    """Return `n_cells` visually distinct hex/CSS colors for per-element plotting."""
+    if element_colors is not None:
+        custom = list(element_colors)
+        if not custom:
+            raise ValueError("element_colors must be non-empty when provided.")
+        return [custom[i % len(custom)] for i in range(n_cells)]
+
+    colors: list[str] = list(_QUALITATIVE_PALETTE[:n_cells])
+    if n_cells > len(colors):
+        phi = 0.6180339887498949
+        for i in range(len(colors), n_cells):
+            h = (0.13 + i * phi) % 1.0
+            l = 0.52 if (i % 2 == 0) else 0.40
+            s = 0.72
+            r, g, b = colorsys.hls_to_rgb(h, l, s)
+            colors.append(f"#{int(round(r * 255)):02x}{int(round(g * 255)):02x}{int(round(b * 255)):02x}")
+    return colors
 
 
 def _local_dof_labels(el: "FiniteElement") -> list[str]:
@@ -284,14 +330,49 @@ def _build_basis_plot_data(
 
 
 def plot_solution_plotly(
-    space, u_h: np.ndarray, subdivisions: int = 8, title: str = "FEM Solution", colorscale: str = "Viridis"
+    space,
+    u_h: np.ndarray,
+    subdivisions: int = 8,
+    title: str = "FEM Solution",
+    colorscale: str = "Viridis",
+    separate_elements: bool = False,
+    element_colors: Iterable[str] | None = None,
+    element_shrink: float = 0.0,
+    show_element_edges: bool = False,
 ):
-    """Create an interactive Plotly 3D Mesh3d surface using exact per-cell sub-triangulation."""
+    """Create an interactive Plotly 3D Mesh3d surface using exact per-cell sub-triangulation.
+
+    Parameters
+    ----------
+    space : FunctionSpace
+        2D finite element function space.
+    u_h : ndarray
+        Global DOF coefficient vector.
+    subdivisions : int
+        Per-cell subdivision count for smooth curved/high-order rendering.
+    title : str
+        Figure title.
+    colorscale : str
+        Plotly colorscale used when ``separate_elements=False``.
+    separate_elements : bool
+        If True, plots each mesh element as an independent, un-glued ``go.Mesh3d``
+        trace with its own distinct color so individual elements and inter-element
+        jumps/boundaries are clearly visible. Default False.
+    element_colors : iterable of str, optional
+        Custom color sequence cycled across elements when ``separate_elements=True``.
+        If omitted, generates visually distinct colors automatically.
+    element_shrink : float
+        Optional shrink factor in ``[0, 1)`` pulling each element's ``(x, y)``
+        coordinates toward its centroid when ``separate_elements=True``. Default 0.0.
+    show_element_edges : bool
+        If True (and ``separate_elements=True``), overlays each element's 3D boundary
+        curves on the solution surface. Default False.
+    """
     import plotly.graph_objects as go
 
-    px, py, pz, tris = _triangulate_solution(space, u_h, subdivisions)
-    fig = go.Figure(
-        data=[
+    if not separate_elements:
+        px, py, pz, tris = _triangulate_solution(space, u_h, subdivisions)
+        traces = [
             go.Mesh3d(
                 x=px,
                 y=py,
@@ -306,7 +387,94 @@ def plot_solution_plotly(
                 colorbar=dict(title="u_h"),
             )
         ]
-    )
+    else:
+        if space.mesh.dim != 2:
+            raise ValueError("Solution surface visualization only supports 2D meshes.")
+        if not (0.0 <= element_shrink < 1.0):
+            raise ValueError(f"element_shrink must satisfy 0 <= element_shrink < 1, got {element_shrink}.")
+
+        mesh = space.mesh
+        el = space.element
+        ref_pts, local_tris, subcell_ids = _subdivide_ref_cell(mesh.cell_type, subdivisions, macro=el.is_macro)
+        ev = evaluate_solution(space, u_h, ref_pts, max_deriv=0, subcell_ids=subcell_ids)
+        phys_pts = ev["phys_pts"]  # (n_cells, n_pts_cell, 2)
+        vals = ev["values"]  # (n_cells, n_pts_cell)
+
+        colors = _distinct_element_colors(mesh.n_cells, element_colors)
+        show_leg = mesh.n_cells <= 30
+        traces = []
+
+        for cid in range(mesh.n_cells):
+            px_c = phys_pts[cid, :, 0].copy()
+            py_c = phys_pts[cid, :, 1].copy()
+            pz_c = vals[cid]
+            if element_shrink > 0.0:
+                cx = float(px_c.mean())
+                cy = float(py_c.mean())
+                px_c = cx + (1.0 - element_shrink) * (px_c - cx)
+                py_c = cy + (1.0 - element_shrink) * (py_c - cy)
+
+            traces.append(
+                go.Mesh3d(
+                    x=px_c,
+                    y=py_c,
+                    z=pz_c,
+                    i=local_tris[:, 0],
+                    j=local_tris[:, 1],
+                    k=local_tris[:, 2],
+                    color=colors[cid],
+                    name=f"Element {cid}",
+                    hovertemplate=(
+                        f"Element {cid}<br>x: %{{x:.4g}}<br>y: %{{y:.4g}}<br>u_h: %{{z:.4g}}<extra></extra>"
+                    ),
+                    flatshading=False,
+                    lighting=dict(ambient=0.55, diffuse=0.75, specular=0.2, roughness=0.6),
+                    showscale=False,
+                    showlegend=show_leg,
+                )
+            )
+
+        if show_element_edges:
+            s_edge = np.linspace(0.0, 1.0, max(2, int(subdivisions) + 1))
+            ref_verts = mesh.ref_cell.vertices
+            n_v = mesh.ref_cell.n_vertices
+            edge_ref_list = []
+            for iv in range(n_v):
+                va = ref_verts[iv]
+                vb = ref_verts[(iv + 1) % n_v]
+                seg = (1.0 - s_edge[:, None]) * va[None, :] + s_edge[:, None] * vb[None, :]
+                edge_ref_list.append(seg if iv == 0 else seg[1:])
+            border_ref = np.concatenate(edge_ref_list, axis=0)
+            ev_edge = evaluate_solution(space, u_h, border_ref, max_deriv=0)
+            ex_all, ey_all, ez_all = [], [], []
+            for cid in range(mesh.n_cells):
+                ex = ev_edge["phys_pts"][cid, :, 0].copy()
+                ey = ev_edge["phys_pts"][cid, :, 1].copy()
+                ez = ev_edge["values"][cid]
+                if element_shrink > 0.0:
+                    cx = float(phys_pts[cid, :, 0].mean())
+                    cy = float(phys_pts[cid, :, 1].mean())
+                    ex = cx + (1.0 - element_shrink) * (ex - cx)
+                    ey = cy + (1.0 - element_shrink) * (ey - cy)
+                ex_all.extend(ex.tolist())
+                ey_all.extend(ey.tolist())
+                ez_all.extend(ez.tolist())
+                ex_all.append(None)
+                ey_all.append(None)
+                ez_all.append(None)
+            traces.append(
+                go.Scatter3d(
+                    x=ex_all,
+                    y=ey_all,
+                    z=ez_all,
+                    mode="lines",
+                    line=dict(color="black", width=2),
+                    name="Element edges",
+                    showlegend=False,
+                )
+            )
+
+    fig = go.Figure(data=traces)
     fig.update_layout(
         title=title,
         scene=dict(xaxis_title="x", yaxis_title="y", zaxis_title="u_h", aspectmode="auto"),

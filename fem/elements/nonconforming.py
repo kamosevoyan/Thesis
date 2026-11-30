@@ -19,6 +19,7 @@ class CrouzeixRaviartP1(SympyPolynomialElement):
     degree = 1
     default_quad_order = 2
     max_supported_deriv = 2
+    is_nonconforming = True
     dof_layout = DofLayout(edge_dofs=("u",))
 
     def _build_monomial_coeffs(self):
@@ -37,6 +38,7 @@ class MorleyP2(SympyPolynomialElement):
     degree = 2
     default_quad_order = 4
     max_supported_deriv = 2
+    is_nonconforming = True
     dof_layout = DofLayout(vertex_dofs=("u",), edge_dofs=("dn",))
 
     def _build_monomial_coeffs(self):

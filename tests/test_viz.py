@@ -158,3 +158,28 @@ def test_plot_convergence_matplotlib():
     fig = plot_convergence_matplotlib({"P1": s}, norm="L2")
     assert len(fig.axes) == 1
     plt.close(fig)
+
+
+@pytest.mark.parametrize("el_name", ["P1", "DG_P1", "CR", "Q1", "HCT", "Argyris"])
+def test_plot_solution_plotly_separate_elements(el_name):
+    """Verify separate_elements=True renders each element as an un-glued Mesh3d trace with a distinct color."""
+    mesh = structured_rectangle_tri(2, 2, to_quads=True) if el_name == "Q1" else structured_rectangle_tri(2, 2)
+    V = FunctionSpace(mesh, create_element(el_name))
+    u_h = np.zeros(V.n_dofs, dtype=np.float64)
+    u_mask = np.array([dt in ("u", "u0", "u1", "u2") for dt in V.dof_types])
+    u_h[u_mask] = np.sin(np.pi * V.dof_coords[u_mask, 0])
+
+    fig = plot_solution_plotly(V, u_h, subdivisions=3, separate_elements=True)
+    assert len(fig.data) == mesh.n_cells
+    colors = [tr.color for tr in fig.data]
+    assert len(set(colors)) == mesh.n_cells
+    ref_pts, local_tris, _ = _subdivide_ref_cell(mesh.cell_type, 3, macro=V.element.is_macro)
+    for cid, tr in enumerate(fig.data):
+        assert tr.name == f"Element {cid}"
+        assert len(tr.x) == len(ref_pts)
+        assert len(tr.i) == len(local_tris)
+
+    fig_edges = plot_solution_plotly(
+        V, u_h, subdivisions=3, separate_elements=True, element_shrink=0.05, show_element_edges=True
+    )
+    assert len(fig_edges.data) == mesh.n_cells + 1

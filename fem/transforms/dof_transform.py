@@ -92,13 +92,32 @@ def bicubic_hermite_quad_M(mesh, cell_indices: np.ndarray) -> np.ndarray:
     return M
 
 
-def kirby_morley_M(mesh, cell_indices: np.ndarray) -> np.ndarray:
-    """Return (N_c, 6, 6) Kirby transformation for Morley element."""
-    J = _affine_J(mesh, cell_indices)
-    n_c = J.shape[0]
+def kirby_morley_M(mesh, cell_indices: np.ndarray, geometry_map=None) -> np.ndarray:
+    """Return (N_c, 6, 6) Kirby transformation for Morley element (supports curved edges)."""
     ref_cell = mesh.ref_cell
     lengths, n_global, t_local, _ = _edge_geometry_for_cells(mesh, cell_indices)
-    B = _edge_B_matrices(J, n_global, t_local, ref_cell.edge_normals, ref_cell.edge_tangents)
+    if geometry_map is None or geometry_map.is_affine:
+        J = _affine_J(mesh, cell_indices)
+        n_c = J.shape[0]
+        B = _edge_B_matrices(J, n_global, t_local, ref_cell.edge_normals, ref_cell.edge_tangents)
+    else:
+        # Evaluate exact isoparametric Jacobian and curved unit tangent/normal at each edge midpoint
+        verts = ref_cell.vertices
+        ref_mids = np.array([0.5 * (verts[a] + verts[b]) for a, b in ref_cell.local_edges], dtype=np.float64)
+        dxi = np.array([verts[b] - verts[a] for a, b in ref_cell.local_edges], dtype=np.float64)
+        geom_mid = geometry_map.evaluate(mesh, ref_mids, cell_indices)
+        J_mid = geom_mid.J  # (N_c, 3, 2, 2)
+        n_c = J_mid.shape[0]
+        dx_ds = np.einsum("ceab,eb->cea", J_mid, dxi)  # (N_c, 3, 2)
+        lengths = np.linalg.norm(dx_ds, axis=-1)  # midpoint metric speed ||dx/ds||
+        t_local = dx_ds / lengths[..., None]
+        n_cand = np.stack([t_local[..., 1], -t_local[..., 0]], axis=-1)
+        dot = np.sum(n_cand * n_global, axis=-1, keepdims=True)
+        n_global = np.where(dot >= 0.0, n_cand, -n_cand)
+        G_hat = np.stack([ref_cell.edge_normals, ref_cell.edge_tangents], axis=1)
+        G_phys = np.stack([n_global, t_local], axis=2)
+        JT_mid = np.swapaxes(J_mid, -1, -2)
+        B = np.einsum("eij,cejk,celk->ceil", G_hat, JT_mid, G_phys)
 
     # Physical DOFs: [u0, u1, u2, dn0, dn1, dn2]
     # Extended physical vector has 9 entries:

@@ -10,11 +10,40 @@ from fem.forms.linear import ScalarOrFn, SourceLinearForm, eval_scalar_field
 from fem.reference.quadrature import gauss_legendre_1d, get_quadrature
 
 
+def _facet_geometry_2d(
+    geom,
+    local_edge: int,
+    ref_cell,
+    chord_normals: np.ndarray,
+    chord_lengths: np.ndarray,
+    w1d: np.ndarray,
+    is_affine: bool,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Compute per-quadrature-point outward unit normals, arc-length weights, and arc lengths."""
+    if is_affine:
+        n_q = np.broadcast_to(chord_normals[:, None, :], (len(chord_lengths), len(w1d), 2))
+        w_ds = chord_lengths[:, None] * w1d[None, :]
+        return n_q, w_ds, chord_lengths
+
+    a_v, b_v = ref_cell.local_edges[local_edge]
+    dxi_ds = ref_cell.vertices[b_v] - ref_cell.vertices[a_v]
+    dx_ds = np.einsum("cqab,b->cqa", geom.J, dxi_ds)
+    ds_det = np.linalg.norm(dx_ds, axis=-1)
+    t_hat = dx_ds / ds_det[..., None]
+    n_cand = np.stack([t_hat[..., 1], -t_hat[..., 0]], axis=-1)
+    dot = np.sum(n_cand * chord_normals[:, None, :], axis=-1, keepdims=True)
+    n_q = np.where(dot >= 0.0, n_cand, -n_cand)
+    w_ds = ds_det * w1d[None, :]
+    arc_lengths = np.sum(w_ds, axis=1)
+    return n_q, w_ds, arc_lengths
+
+
 class DGPoissonSIPGForm:
     """Symmetric Interior Penalty Galerkin (SIPG) solver form for 2D triangular Poisson problems.
 
     Fixes M3 (true inradius r = 2*Area/Perimeter), M4 (guaranteed consistent outward normals
-    and matched facet quadrature points), and M5 (exact facet-tag classification).
+    and matched facet quadrature points), and M5 (exact facet-tag classification), and uses
+    exact curved facet normals and arc-length Jacobians on isoparametric meshes (order >= 2).
     """
 
     def __init__(
@@ -46,13 +75,14 @@ class DGPoissonSIPGForm:
                 f"(e.g. 'DG_P1', 'CR', 'Morley'), got '{el.name}'."
             )
 
+        is_affine = space.geometry_map.is_affine
         q_order = quad_order if quad_order is not None else max(2 * el.degree + 1, 4)
         q_vol = get_quadrature("triangle", q_order, macro=False)
         cell_idx = np.arange(mesh.n_cells, dtype=np.int64)
 
         geom = space.geometry_map.evaluate(mesh, q_vol.points, cell_idx)
         tab = el.tabulate(q_vol.points, max_deriv=1)
-        basis = el.pushforward(tab, geom, mesh, cell_idx, is_affine=space.geometry_map.is_affine)
+        basis = el.pushforward(tab, geom, mesh, cell_idx, is_affine=is_affine, geometry_map=space.geometry_map)
         w_det = geom.abs_det_J * q_vol.weights[None, :]
 
         # 1. Volume stiffness + volume source
@@ -88,26 +118,24 @@ class DGPoissonSIPGForm:
             cn = mesh.edge_to_cells[int_edges, 1]
             lep = mesh.edge_local_idx[int_edges, 0]
             len_ = mesh.edge_local_idx[int_edges, 1]
-            normals = mesh.facet_outward_normals[int_edges]  # outward from cp!
-            lengths = mesh.edge_lengths[int_edges]
-
-            if inradii is not None:
-                h_e = np.minimum(inradii[cp], inradii[cn])
-            else:
-                h_e = lengths
+            chord_normals = mesh.facet_outward_normals[int_edges]  # outward from cp!
+            chord_lengths = mesh.edge_lengths[int_edges]
 
             # Align 1D quadrature parameter s on cn so F_p(s_p) == F_n(s_n)
             sp_sign = mesh.cell_edge_signs[cp, lep]
             sn_sign = mesh.cell_edge_signs[cn, len_]
             flip_n = sp_sign != sn_sign
 
-            # Evaluate physical basis & gradients along each interior edge
+            # Evaluate physical basis, gradients, curved normals, and arc-length weights
             n_int = len(int_edges)
             n_q1 = len(s)
             vp = np.empty((n_int, n_q1, n_loc), dtype=np.float64)
             gp = np.empty((n_int, n_q1, n_loc, 2), dtype=np.float64)
             vn = np.empty((n_int, n_q1, n_loc), dtype=np.float64)
             gn = np.empty((n_int, n_q1, n_loc, 2), dtype=np.float64)
+            n_q = np.empty((n_int, n_q1, 2), dtype=np.float64)
+            w_ds = np.empty((n_int, n_q1), dtype=np.float64)
+            arc_lengths = np.empty(n_int, dtype=np.float64)
 
             for le in range(3):
                 ref_s = ref_cell.edge_map(le, s)
@@ -118,9 +146,15 @@ class DGPoissonSIPGForm:
                     c_sub = cp[mp]
                     g_p = space.geometry_map.evaluate(mesh, ref_s, c_sub)
                     t_p = el.tabulate(ref_s, max_deriv=1)
-                    bp = el.pushforward(t_p, g_p, mesh, c_sub, is_affine=space.geometry_map.is_affine)
+                    bp = el.pushforward(t_p, g_p, mesh, c_sub, is_affine=is_affine, geometry_map=space.geometry_map)
                     vp[mp] = bp.values
                     gp[mp] = bp.grads
+                    n_sub, w_sub, arc_sub = _facet_geometry_2d(
+                        g_p, le, ref_cell, chord_normals[mp], chord_lengths[mp], w1d, is_affine
+                    )
+                    n_q[mp] = n_sub
+                    w_ds[mp] = w_sub
+                    arc_lengths[mp] = arc_sub
 
                 for flipped, r_pts in ((False, ref_s), (True, ref_s_rev)):
                     mn = (len_ == le) & (flip_n == flipped)
@@ -128,40 +162,37 @@ class DGPoissonSIPGForm:
                         c_sub = cn[mn]
                         g_n = space.geometry_map.evaluate(mesh, r_pts, c_sub)
                         t_n = el.tabulate(r_pts, max_deriv=1)
-                        bn = el.pushforward(t_n, g_n, mesh, c_sub, is_affine=space.geometry_map.is_affine)
+                        bn = el.pushforward(t_n, g_n, mesh, c_sub, is_affine=is_affine, geometry_map=space.geometry_map)
                         vn[mn] = bn.values
                         gn[mn] = bn.grads
 
-            # Normal derivatives along outward normal n^+ from cell_p
-            dnp = np.einsum("eqia,ea->eqi", gp, normals)
-            dnn = np.einsum("eqia,ea->eqi", gn, normals)
-            w_ds = lengths[:, None] * w1d[None, :]
+            if inradii is not None:
+                h_e = np.minimum(inradii[cp], inradii[cn])
+            else:
+                h_e = arc_lengths
+
+            # Normal derivatives along point-varying outward normal n^+ from cell_p
+            dnp = np.einsum("eqia,eqa->eqi", gp, n_q)
+            dnn = np.einsum("eqia,eqa->eqi", gn, n_q)
             pen = self.penalty / h_e
 
             # Bilinear blocks (trial i, test j):
             # -0.5 * {{du/dn}} [[v]] - 0.5 * [[u]] {{dv/dn}} + pen * [[u]][[v]]
-            # ++ (cp, cp): -0.5 dnp*vp - 0.5 vp*dnp + pen vp*vp
             K_pp = (
                 -0.5 * np.einsum("eqi,eqj,eq->eij", dnp, vp, w_ds)
                 - 0.5 * np.einsum("eqi,eqj,eq->eij", vp, dnp, w_ds)
                 + pen[:, None, None] * np.einsum("eqi,eqj,eq->eij", vp, vp, w_ds)
             )
-            # +- (cp, cn): u on cp, v on cn -> [[v]] = -vn, {{dv/dn}} = +0.5 dnn
-            # consistency: -0.5 * dnp * (-vn) = +0.5 dnp * vn
-            # symmetry:    -0.5 * vp * dnn
-            # penalty:     -pen * vp * vn
             K_pn = (
                 +0.5 * np.einsum("eqi,eqj,eq->eij", dnp, vn, w_ds)
                 - 0.5 * np.einsum("eqi,eqj,eq->eij", vp, dnn, w_ds)
                 - pen[:, None, None] * np.einsum("eqi,eqj,eq->eij", vp, vn, w_ds)
             )
-            # -+ (cn, cp): u on cn, v on cp -> [[u]] = -un, {{du/dn}} = +0.5 dnn
             K_np = (
                 -0.5 * np.einsum("eqi,eqj,eq->eij", dnn, vp, w_ds)
                 + 0.5 * np.einsum("eqi,eqj,eq->eij", vn, dnp, w_ds)
                 - pen[:, None, None] * np.einsum("eqi,eqj,eq->eij", vn, vp, w_ds)
             )
-            # -- (cn, cn): u on cn, v on cn -> +0.5 dnn*vn + 0.5 vn*dnn + pen vn*vn
             K_nn = (
                 +0.5 * np.einsum("eqi,eqj,eq->eij", dnn, vn, w_ds)
                 + 0.5 * np.einsum("eqi,eqj,eq->eij", vn, dnn, w_ds)
@@ -186,11 +217,8 @@ class DGPoissonSIPGForm:
         if len(dir_edges) > 0:
             cp = mesh.edge_to_cells[dir_edges, 0]
             lep = mesh.edge_local_idx[dir_edges, 0]
-            normals = mesh.facet_outward_normals[dir_edges]
-            lengths = mesh.edge_lengths[dir_edges]
-            h_e = inradii[cp] if inradii is not None else lengths
-            pen = self.penalty / h_e
-            w_ds = lengths[:, None] * w1d[None, :]
+            chord_normals = mesh.facet_outward_normals[dir_edges]
+            chord_lengths = mesh.edge_lengths[dir_edges]
 
             for le in range(3):
                 m = lep == le
@@ -200,12 +228,15 @@ class DGPoissonSIPGForm:
                 ref_s = ref_cell.edge_map(le, s)
                 geom_b = space.geometry_map.evaluate(mesh, ref_s, c_sub)
                 tab_b = el.tabulate(ref_s, max_deriv=1)
-                bb = el.pushforward(tab_b, geom_b, mesh, c_sub, is_affine=space.geometry_map.is_affine)
+                bb = el.pushforward(tab_b, geom_b, mesh, c_sub, is_affine=is_affine, geometry_map=space.geometry_map)
+                n_sub, wm, arc_sub = _facet_geometry_2d(
+                    geom_b, le, ref_cell, chord_normals[m], chord_lengths[m], w1d, is_affine
+                )
+                hm = inradii[c_sub] if inradii is not None else arc_sub
+                pm = self.penalty / hm
 
                 vb = bb.values
-                dnb = np.einsum("eqia,ea->eqi", bb.grads, normals[m])
-                wm = w_ds[m]
-                pm = pen[m]
+                dnb = np.einsum("eqia,eqa->eqi", bb.grads, n_sub)
 
                 K_dir = (
                     -np.einsum("eqi,eqj,eq->eij", dnb, vb, wm)
@@ -233,8 +264,8 @@ class DGPoissonSIPGForm:
         if len(neu_edges) > 0:
             cp = mesh.edge_to_cells[neu_edges, 0]
             lep = mesh.edge_local_idx[neu_edges, 0]
-            lengths = mesh.edge_lengths[neu_edges]
-            w_ds = lengths[:, None] * w1d[None, :]
+            chord_normals = mesh.facet_outward_normals[neu_edges]
+            chord_lengths = mesh.edge_lengths[neu_edges]
             for le in range(3):
                 m = lep == le
                 if not np.any(m):
@@ -243,9 +274,10 @@ class DGPoissonSIPGForm:
                 ref_s = ref_cell.edge_map(le, s)
                 geom_b = space.geometry_map.evaluate(mesh, ref_s, c_sub)
                 tab_b = el.tabulate(ref_s, max_deriv=0)
-                bb = el.pushforward(tab_b, geom_b, mesh, c_sub, is_affine=space.geometry_map.is_affine)
+                bb = el.pushforward(tab_b, geom_b, mesh, c_sub, is_affine=is_affine, geometry_map=space.geometry_map)
+                _, wm, _ = _facet_geometry_2d(geom_b, le, ref_cell, chord_normals[m], chord_lengths[m], w1d, is_affine)
                 gn_vals = eval_scalar_field(self.g_neumann, geom_b.phys_pts)
-                b_neu = np.einsum("eq,eqi,eq->ei", gn_vals, bb.values, w_ds[m])
+                b_neu = np.einsum("eq,eqi,eq->ei", gn_vals, bb.values, wm)
                 np.add.at(b, cdofs[c_sub].ravel(), b_neu.ravel())
 
         A = csc_matrix(

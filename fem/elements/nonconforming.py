@@ -39,6 +39,7 @@ class MorleyP2(SympyPolynomialElement):
     default_quad_order = 4
     max_supported_deriv = 2
     is_nonconforming = True
+    uses_geometry_map_in_transform = True
     dof_layout = DofLayout(vertex_dofs=("u",), edge_dofs=("dn",))
 
     def _build_monomial_coeffs(self):
@@ -61,5 +62,5 @@ class MorleyP2(SympyPolynomialElement):
         C = solve_vandermonde_2d(exps, eval_dofs)
         return exps, C
 
-    def transform_matrix(self, mesh, cell_indices: np.ndarray) -> np.ndarray:
-        return kirby_morley_M(mesh, cell_indices)
+    def transform_matrix(self, mesh, cell_indices: np.ndarray, geometry_map=None) -> np.ndarray:
+        return kirby_morley_M(mesh, cell_indices, geometry_map=geometry_map)

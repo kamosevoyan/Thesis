@@ -61,7 +61,32 @@ def assemble_system(
 ) -> tuple[csc_matrix, np.ndarray]:
     """Assemble global `(A, b)` linear system in float64."""
     if isinstance(bilinear_form, DGPoissonSIPGForm):
-        return bilinear_form.assemble(space, quad_order=quad_order)
+        A, b = bilinear_form.assemble(space, quad_order=quad_order)
+        if linear_form is not None:
+            forms = list(linear_form) if isinstance(linear_form, (list, tuple)) else [linear_form]
+            q_used = quad_order if quad_order is not None else max(2 * space.element.degree + 1, 4)
+            for lf in forms:
+                if isinstance(lf, SourceLinearForm):
+                    mesh = space.mesh
+                    el = space.element
+                    q_vol = get_quadrature(el.reference_cell.name, q_used, macro=el.is_macro)
+                    cell_idx = np.arange(mesh.n_cells, dtype=np.int64)
+                    geom = space.geometry_map.evaluate(mesh, q_vol.points, cell_idx)
+                    tab = el.tabulate(q_vol.points, max_deriv=0, subcell_ids=q_vol.subcell_ids)
+                    basis = el.pushforward(
+                        tab,
+                        geom,
+                        mesh,
+                        cell_idx,
+                        is_affine=space.geometry_map.is_affine,
+                        geometry_map=space.geometry_map,
+                    )
+                    w_det = geom.abs_det_J * q_vol.weights[None, :]
+                    b_elem = lf.element_vectors(basis, geom.phys_pts, w_det)
+                    np.add.at(b, space.cell_dofs.ravel(), b_elem.ravel())
+                else:
+                    lf.assemble(space, b, quad_order=q_used)
+        return A, b
 
     mesh = space.mesh
     aff_map = AffineMap()

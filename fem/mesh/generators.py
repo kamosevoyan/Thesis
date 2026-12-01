@@ -227,8 +227,7 @@ def gmsh_disk(
     transfinite_n: int | None = None,
     boundary_split: dict[str, list[int]] | None = None,
     embed_points: list[tuple[float, float, float]] | None = None,
-    recombine: bool = False,
-    to_quads: bool = False,
+    to_quads: bool | str = False,
 ) -> Mesh:
     """Generate a triangular (or recombined quad) disk mesh centered at origin using Gmsh.
 
@@ -288,7 +287,9 @@ def gmsh_disk(
                 gmsh.model.mesh.setSize([(0, pt_tag)], h_loc)
             gmsh.model.mesh.embed(0, [pt for pt, _ in embed_entries], 2, plane)
 
-        if recombine:
+        use_recombine = to_quads is True or to_quads == "recombine"
+        use_split = to_quads == "split"
+        if use_recombine:
             gmsh.model.mesh.setRecombine(2, plane)
             gmsh.option.setNumber("Mesh.RecombinationAlgorithm", 1)
 
@@ -305,8 +306,14 @@ def gmsh_disk(
             gmsh.model.mesh.setOrder(order)
             gmsh.model.mesh.optimize("HighOrder")
 
-        mesh = _extract_gmsh_2d_mesh(curve_groups, surf_group, order=order, recombine=recombine)
-        return mesh.to_quads() if to_quads else mesh
+        mesh = _extract_gmsh_2d_mesh(curve_groups, surf_group, order=order, recombine=use_recombine)
+        if use_split:
+            mesh = mesh.to_quads()
+            # Project newly inserted chord midpoints onto exact circle of radius `radius`
+            bv = mesh.boundary_vertices("outer")
+            norms = np.linalg.norm(mesh.points[bv], axis=1, keepdims=True)
+            mesh.points[bv] = mesh.points[bv] * (radius / np.where(norms > 0, norms, 1.0))
+        return mesh
     finally:
         gmsh.finalize()
 
@@ -535,7 +542,15 @@ def gmsh_rectangle(
 
         gmsh.model.mesh.generate(2)
         mesh = _extract_gmsh_2d_mesh(curve_groups, surf_group, order=1, recombine=recombine)
-        return mesh.to_quads() if to_quads else mesh
+        if to_quads:
+            mesh = mesh.to_quads()
+            # Project newly inserted chord midpoints onto exact ellipse (x/rx)^2 + (y/ry)^2 = 1
+            bv = mesh.boundary_vertices("outer")
+            bx, by = mesh.points[bv, 0], mesh.points[bv, 1]
+            scale = 1.0 / np.sqrt((bx / rx) ** 2 + (by / ry) ** 2)
+            mesh.points[bv, 0] = bx * scale
+            mesh.points[bv, 1] = by * scale
+        return mesh
     finally:
         gmsh.finalize()
 
@@ -555,7 +570,9 @@ def gmsh_lshape(mesh_size: float = 0.15, recombine: bool = False, to_quads: bool
         plane = gmsh.model.geo.addPlaneSurface([loop])
         gmsh.model.geo.synchronize()
 
-        if recombine:
+        use_recombine = to_quads is True or to_quads == "recombine"
+        use_split = to_quads == "split"
+        if use_recombine:
             gmsh.model.mesh.setRecombine(2, plane)
             gmsh.option.setNumber("Mesh.RecombinationAlgorithm", 1)
 
@@ -563,7 +580,15 @@ def gmsh_lshape(mesh_size: float = 0.15, recombine: bool = False, to_quads: bool
         surf_group = gmsh.model.addPhysicalGroup(2, [plane], name="surface")
         gmsh.model.mesh.generate(2)
         mesh = _extract_gmsh_2d_mesh(curve_groups, surf_group, order=1, recombine=recombine)
-        return mesh.to_quads() if to_quads else mesh
+        if to_quads:
+            mesh = mesh.to_quads()
+            # Project newly inserted chord midpoints onto exact ellipse (x/rx)^2 + (y/ry)^2 = 1
+            bv = mesh.boundary_vertices("outer")
+            bx, by = mesh.points[bv, 0], mesh.points[bv, 1]
+            scale = 1.0 / np.sqrt((bx / rx) ** 2 + (by / ry) ** 2)
+            mesh.points[bv, 0] = bx * scale
+            mesh.points[bv, 1] = by * scale
+        return mesh
     finally:
         gmsh.finalize()
 
@@ -649,8 +674,7 @@ def gmsh_ellipse(
     mesh_size: float = 0.25,
     transfinite_n: int | None = None,
     embed_points: list[tuple[float, float, float]] | None = None,
-    recombine: bool = False,
-    to_quads: bool = False,
+    to_quads: bool | str = False,
 ) -> Mesh:
     """Generate a triangular (or quad) ellipse mesh `(x/rx)^2 + (y/ry)^2 <= 1` using Gmsh."""
     import gmsh
@@ -696,15 +720,25 @@ def gmsh_ellipse(
                 gmsh.model.mesh.setSize([(0, pt_tag)], h_loc)
             gmsh.model.mesh.embed(0, [pt for pt, _ in embed_entries], 2, plane)
 
-        if recombine:
+        use_recombine = to_quads is True or to_quads == "recombine"
+        use_split = to_quads == "split"
+        if use_recombine:
             gmsh.model.mesh.setRecombine(2, plane)
             gmsh.option.setNumber("Mesh.RecombinationAlgorithm", 1)
 
         curve_groups = {"outer": gmsh.model.addPhysicalGroup(1, arcs, name="outer")}
         surf_group = gmsh.model.addPhysicalGroup(2, [plane], name="surface")
         gmsh.model.mesh.generate(2)
-        mesh = _extract_gmsh_2d_mesh(curve_groups, surf_group, order=1, recombine=recombine)
-        return mesh.to_quads() if to_quads else mesh
+        mesh = _extract_gmsh_2d_mesh(curve_groups, surf_group, order=1, recombine=use_recombine)
+        if use_split:
+            mesh = mesh.to_quads()
+            # Project newly inserted chord midpoints onto exact ellipse (x/rx)^2 + (y/ry)^2 = 1
+            bv = mesh.boundary_vertices("outer")
+            bx, by = mesh.points[bv, 0], mesh.points[bv, 1]
+            scale = 1.0 / np.sqrt((bx / rx) ** 2 + (by / ry) ** 2)
+            mesh.points[bv, 0] = bx * scale
+            mesh.points[bv, 1] = by * scale
+        return mesh
     finally:
         gmsh.finalize()
 

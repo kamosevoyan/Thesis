@@ -49,7 +49,7 @@ class SourceLinearForm(LinearForm):
         for grp in space.cell_groups():
             el = grp.element
             q_order = quad_order if quad_order is not None else max(grp.default_quad_order, el.degree + 3)
-            qrule = get_quadrature(el.reference_cell.name, q_order, macro=el.is_macro)
+            qrule = get_quadrature(el.reference_cell.name, q_order, macro=el.is_macro, macro_mode=el.macro_mode)
             geom = (
                 aff_map.evaluate(mesh, qrule.points, grp.cell_ids)
                 if grp.is_affine

@@ -3,6 +3,7 @@
 from fem.elements.base import DofLayout, FiniteElement, PhysicalBasis, Tabulation
 from fem.elements.c1_curved import CurvedArgyrisP3, CurvedArgyrisP5, CurvedBellP3, CurvedBellP5, FullHepticP7
 from fem.elements.c1_elements import ArgyrisP5, BellP5, HCTMacroCubic, ReducedHCTMacroCubic
+from fem.elements.c1_quad import BrennerSungQ3, BrennerSungQ4, BrennerSungQ5, FVSQuad, WuXingLiuCQ24, WuXingLiuCQ28
 from fem.elements.hermite import BicubicHermiteQuad, CubicHermiteTriangle, CubicHermiteTriangleFull
 from fem.elements.lagrange import DiscontinuousLagrangeP1, LagrangeP1, LagrangeP1_3D, LagrangeP2, LagrangeP3, LagrangeQ1
 from fem.elements.nonconforming import CrouzeixRaviartP1, MorleyP2
@@ -33,6 +34,12 @@ __all__ = [
     "CurvedArgyrisP5",
     "CurvedBellP3",
     "CurvedBellP5",
+    "BrennerSungQ5",
+    "BrennerSungQ4",
+    "BrennerSungQ3",
+    "WuXingLiuCQ24",
+    "WuXingLiuCQ28",
+    "FVSQuad",
     "ELEMENTS",
     "create_element",
     "list_elements",

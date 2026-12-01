@@ -42,7 +42,7 @@ def _eval_poly_dofs_2d(poly_expr, vars_xy, space):
     for d in range(space.n_dofs):
         px, py = space.dof_coords[d]
         dt = space.dof_types[d]
-        if dt in ("u", "u_1/3", "u_2/3", "u_center", "u0", "u1", "u2"):
+        if dt in ("u", "u_1/3", "u_2/3", "u_center", "u0", "u1", "u2") or str(dt).startswith("u_"):
             u[d] = float(f(px, py))
         elif dt == "ux":
             u[d] = float(fx(px, py))
@@ -193,22 +193,22 @@ def test_quad_and_3d_polynomial_reproduction():
 @pytest.mark.parametrize("name", list_elements())
 def test_element_stiffness_and_mass_symmetry_and_psd(name):
     """Verify symmetry, PSD, and CW orientation invariance for every element (fixes M1, M2, M7)."""
-    if name == "P1_3D":
+    el = create_element(name)
+    if el.reference_cell.name == "tetra":
         mesh = structured_box_tet(1, 1, 1)
-    elif name in ("Q1", "BicubicHermite"):
-        mesh = structured_rectangle_quad(1, 1)
+    elif el.reference_cell.name == "quad":
+        mesh = structured_rectangle_quad(1, 1) if name == "BicubicHermite" else _skewed_quad_mesh()
     else:
         mesh = _skewed_two_tri_mesh(cw_second=True)
 
-    el = create_element(name)
     V = FunctionSpace(mesh, el)
-    qr = None
 
     from fem.reference.quadrature import get_quadrature
 
-    qrule = get_quadrature(el.reference_cell.name, el.default_quad_order, macro=el.is_macro)
+    qrule = get_quadrature(el.reference_cell.name, el.default_quad_order, macro=el.is_macro, macro_mode=el.macro_mode)
     cidx = np.arange(mesh.n_cells)
-    geom = V.geometry_map.evaluate(mesh, qrule.points, cidx)
+    need_hess = el.max_supported_deriv >= 2 and not V.geometry_map.is_affine
+    geom = V.geometry_map.evaluate(mesh, qrule.points, cidx, compute_hess=need_hess)
     tab = el.tabulate(qrule.points, max_deriv=el.max_supported_deriv, subcell_ids=qrule.subcell_ids)
     basis = el.pushforward(tab, geom, mesh, cidx, is_affine=V.geometry_map.is_affine)
     w_det = geom.abs_det_J * qrule.weights[None, :]
@@ -221,7 +221,20 @@ def test_element_stiffness_and_mass_symmetry_and_psd(name):
             eigs = np.linalg.eigvalsh(mat)
             assert eigs.min() > -1e-10
 
-    if name in ("Morley", "HCT", "rHCT", "Bell", "Argyris", "BicubicHermite"):
+    if name in (
+        "Morley",
+        "HCT",
+        "rHCT",
+        "Bell",
+        "Argyris",
+        "BicubicHermite",
+        "BSQ5",
+        "BSQ4",
+        "BSQ3",
+        "CQ24",
+        "CQ28",
+        "FVS",
+    ):
         for variant in ("hessian", "laplacian"):
             B_elem = BiharmonicForm(variant=variant).element_matrices(basis, w_det)
             for mat in B_elem:

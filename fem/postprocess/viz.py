@@ -40,7 +40,7 @@ def _subdivide_triangle_grid(subdivisions: int) -> tuple[np.ndarray, np.ndarray]
 
 
 def _subdivide_ref_cell(
-    cell_type: str, subdivisions: int, macro: bool = False
+    cell_type: str, subdivisions: int, macro: bool = False, macro_mode: str | None = None
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray | None]:
     """Build sub-triangulated visualization sampling points and local triangle indices."""
     s = max(1, int(subdivisions))
@@ -70,6 +70,58 @@ def _subdivide_ref_cell(
         return (np.concatenate(all_pts, axis=0), np.concatenate(all_tris, axis=0), np.concatenate(all_ids, axis=0))
 
     if cell_type == "quad":
+        if macro_mode == "quad_diag":
+            s_sub = max(2, s // 2)
+            base_pts, base_tris = _subdivide_triangle_grid(s_sub)
+            center = np.array([0.5, 0.5], dtype=np.float64)
+            verts = np.array([[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]], dtype=np.float64)
+            subtris = [
+                (verts[0], verts[1], center),
+                (verts[1], verts[2], center),
+                (verts[2], verts[3], center),
+                (verts[3], verts[0], center),
+            ]
+            u = base_pts[:, 0:1]
+            v = base_pts[:, 1:2]
+            l0 = 1.0 - u - v
+            n_pts_sub = len(base_pts)
+            all_pts, all_tris, all_ids = [], [], []
+            for sid, (p0, p1, p2) in enumerate(subtris):
+                all_pts.append(l0 * p0[None, :] + u * p1[None, :] + v * p2[None, :])
+                all_tris.append(base_tris + sid * n_pts_sub)
+                all_ids.append(np.full(n_pts_sub, sid, dtype=np.int64))
+            return (np.concatenate(all_pts, axis=0), np.concatenate(all_tris, axis=0), np.concatenate(all_ids, axis=0))
+
+        if macro_mode in ("quad_grid_2", "quad_grid_3"):
+            k = 2 if macro_mode == "quad_grid_2" else 3
+            s_sub = max(2, math.ceil(s / k))
+            t_loc = np.linspace(0.0, 1.0, s_sub + 1)
+            gx, gy = np.meshgrid(t_loc, t_loc, indexing="ij")
+            base_pts = np.stack([gx.ravel(), gy.ravel()], axis=1)
+            stride = s_sub + 1
+            base_tris = []
+            for ii in range(s_sub):
+                for jj in range(s_sub):
+                    v00 = ii * stride + jj
+                    v10 = (ii + 1) * stride + jj
+                    v11 = (ii + 1) * stride + jj + 1
+                    v01 = ii * stride + jj + 1
+                    base_tris.append((v00, v10, v11))
+                    base_tris.append((v00, v11, v01))
+            base_tris_arr = np.asarray(base_tris, dtype=np.int64)
+            n_pts_sub = len(base_pts)
+            all_pts, all_tris, all_ids = [], [], []
+            for ix in range(k):
+                for iy in range(k):
+                    sid = ix * k + iy
+                    pts_s = np.empty_like(base_pts)
+                    pts_s[:, 0] = (ix + base_pts[:, 0]) / k
+                    pts_s[:, 1] = (iy + base_pts[:, 1]) / k
+                    all_pts.append(pts_s)
+                    all_tris.append(base_tris_arr + sid * n_pts_sub)
+                    all_ids.append(np.full(n_pts_sub, sid, dtype=np.int64))
+            return (np.concatenate(all_pts, axis=0), np.concatenate(all_tris, axis=0), np.concatenate(all_ids, axis=0))
+
         t = np.linspace(0.0, 1.0, s + 1)
         gx, gy = np.meshgrid(t, t, indexing="ij")
         pts = np.stack([gx.ravel(), gy.ravel()], axis=1)
@@ -133,20 +185,66 @@ def _weld_surface_mesh(
     return px[keep_idx], py[keep_idx], inv[tris], vals_w
 
 
+_SOLUTION_COMPONENT_LABELS: dict[str, tuple[int, str]] = {
+    "value": (0, "u_h"),
+    "dx": (1, "du_h/dx"),
+    "dy": (1, "du_h/dy"),
+    "grad_norm": (1, "|grad u_h|"),
+    "dxx": (2, "d2u_h/dx2"),
+    "dxy": (2, "d2u_h/dxdy"),
+    "dyy": (2, "d2u_h/dy2"),
+    "laplacian": (2, "Delta u_h"),
+}
+
+
+def _extract_solution_component(
+    space, u_h: np.ndarray, ref_pts: np.ndarray, subcell_ids: np.ndarray | None, component: str
+) -> tuple[np.ndarray, np.ndarray, str]:
+    """Evaluate `u_h` or a requested derivative component on all cells."""
+    if component not in _SOLUTION_COMPONENT_LABELS:
+        raise ValueError(f"Unknown component '{component}'. Expected one of {tuple(_SOLUTION_COMPONENT_LABELS)}.")
+    max_deriv, label = _SOLUTION_COMPONENT_LABELS[component]
+    if space.element.max_supported_deriv < max_deriv:
+        raise ValueError(
+            f"Element '{space.element.name}' supports up to derivative order {space.element.max_supported_deriv}, "
+            f"cannot plot component '{component}' (requires order {max_deriv})."
+        )
+    ev = evaluate_solution(space, u_h, ref_pts, max_deriv=max_deriv, subcell_ids=subcell_ids)
+    if component == "value":
+        vals = ev["values"]
+    elif component == "dx":
+        vals = ev["grads"][..., 0]
+    elif component == "dy":
+        vals = ev["grads"][..., 1]
+    elif component == "grad_norm":
+        vals = np.linalg.norm(ev["grads"], axis=-1)
+    elif component == "dxx":
+        vals = ev["hess"][..., 0, 0]
+    elif component == "dxy":
+        vals = ev["hess"][..., 0, 1]
+    elif component == "dyy":
+        vals = ev["hess"][..., 1, 1]
+    else:  # laplacian
+        vals = ev["hess"][..., 0, 0] + ev["hess"][..., 1, 1]
+    return ev["phys_pts"], vals, label
+
+
 def _triangulate_solution(
-    space, u_h: np.ndarray, subdivisions: int, weld: bool | None = None
+    space, u_h: np.ndarray, subdivisions: int, weld: bool | None = None, component: str = "value"
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-    """Evaluate u_h on per-cell sub-triangulation (preserves concave domains, curved boundaries, and DG jumps)."""
+    """Evaluate u_h (or derivative component) on per-cell sub-triangulation."""
     if space.mesh.dim != 2:
         raise ValueError("Solution surface visualization only supports 2D meshes.")
 
     mesh = space.mesh
     el = space.element
-    ref_pts, local_tris, subcell_ids = _subdivide_ref_cell(mesh.cell_type, subdivisions, macro=el.is_macro)
-    ev = evaluate_solution(space, u_h, ref_pts, max_deriv=0, subcell_ids=subcell_ids)
-    px = ev["phys_pts"][..., 0].ravel()
-    py = ev["phys_pts"][..., 1].ravel()
-    pz = ev["values"].ravel()
+    ref_pts, local_tris, subcell_ids = _subdivide_ref_cell(
+        mesh.cell_type, subdivisions, macro=el.is_macro, macro_mode=el.macro_mode
+    )
+    phys_pts, vals, _ = _extract_solution_component(space, u_h, ref_pts, subcell_ids, component)
+    px = phys_pts[..., 0].ravel()
+    py = phys_pts[..., 1].ravel()
+    pz = vals.ravel()
 
     n_pts_cell = ref_pts.shape[0]
     offsets = (np.arange(mesh.n_cells, dtype=np.int64) * n_pts_cell)[:, None, None]
@@ -277,7 +375,9 @@ def _build_basis_plot_data(
     space = FunctionSpace(mesh, el)
     grp, loc = space.cell_group_for(cell_index)
     el_c = grp.element
-    ref_pts, local_tris, subcell_ids = _subdivide_ref_cell(mesh.cell_type, subdivisions, macro=el_c.is_macro)
+    ref_pts, local_tris, subcell_ids = _subdivide_ref_cell(
+        mesh.cell_type, subdivisions, macro=el_c.is_macro, macro_mode=el_c.macro_mode
+    )
     max_deriv = 0 if component == "value" else 1
     c_arr = np.array([cell_index], dtype=np.int64)
     geom = space.geometry_map.evaluate(mesh, ref_pts, c_arr)
@@ -303,17 +403,35 @@ def _build_basis_plot_data(
         assert basis.grads is not None
         fields = np.linalg.norm(basis.grads[0], axis=-1)
 
-    if el.is_macro:
-        # Weld internal subtriangle vertices for smooth C1 basis lighting
+    if el_c.is_macro:
+        # Weld internal macro-cell vertices for smooth C1 basis lighting
         px, py, local_tris, fields = _weld_surface_mesh(px, py, local_tris, fields)
 
     wire_x, wire_y = _cell_wireframe_coords(space, cell_index)
 
     macro_rays = []
-    if el.is_macro:
-        bary = mesh.points[mesh.cells[cell_index]].mean(axis=0)
-        for v_pt in mesh.points[mesh.cells[cell_index]]:
-            macro_rays.append((np.array([v_pt[0], bary[0]]), np.array([v_pt[1], bary[1]])))
+    if el_c.is_macro:
+        if mesh.cell_type == "triangle":
+            bary = mesh.points[mesh.cells[cell_index]].mean(axis=0)
+            for v_pt in mesh.points[mesh.cells[cell_index]]:
+                macro_rays.append((np.array([v_pt[0], bary[0]]), np.array([v_pt[1], bary[1]])))
+        elif el_c.macro_mode == "quad_diag":
+            from fem.transforms.geometry import quad_diagonal_intersections
+
+            O_pt = quad_diagonal_intersections(mesh.points, mesh.cells[c_arr])[0][0]
+            for v_pt in mesh.points[mesh.cells[cell_index]]:
+                macro_rays.append((np.array([v_pt[0], O_pt[0]]), np.array([v_pt[1], O_pt[1]])))
+        elif el_c.macro_mode in ("quad_grid_2", "quad_grid_3"):
+            k = 2 if el_c.macro_mode == "quad_grid_2" else 3
+            s_line = np.linspace(0.0, 1.0, 16)
+            for m in range(1, k):
+                pos = m / k
+                r_x = np.stack([np.full_like(s_line, pos), s_line], axis=1)
+                r_y = np.stack([s_line, np.full_like(s_line, pos)], axis=1)
+                p_x = space.geometry_map.evaluate(mesh, r_x, c_arr).phys_pts[0]
+                p_y = space.geometry_map.evaluate(mesh, r_y, c_arr).phys_pts[0]
+                macro_rays.append((p_x[:, 0], p_x[:, 1]))
+                macro_rays.append((p_y[:, 0], p_y[:, 1]))
 
     return {
         "element": el,
@@ -339,6 +457,8 @@ def plot_solution_plotly(
     element_colors: Iterable[str] | None = None,
     element_shrink: float = 0.0,
     show_element_edges: bool = False,
+    component: str = "value",
+    aspect: str | dict[str, float] = "auto",
 ):
     """Create an interactive Plotly 3D Mesh3d surface using exact per-cell sub-triangulation.
 
@@ -367,11 +487,18 @@ def plot_solution_plotly(
     show_element_edges : bool
         If True (and ``separate_elements=True``), overlays each element's 3D boundary
         curves on the solution surface. Default False.
+    component : str
+        Field or derivative to plot: ``"value"`` (default), ``"dx"``, ``"dy"``,
+        ``"grad_norm"``, ``"dxx"``, ``"dxy"``, ``"dyy"``, or ``"laplacian"``.
     """
     import plotly.graph_objects as go
 
+    if component not in _SOLUTION_COMPONENT_LABELS:
+        raise ValueError(f"Unknown component '{component}'. Expected one of {tuple(_SOLUTION_COMPONENT_LABELS)}.")
+    comp_label = _SOLUTION_COMPONENT_LABELS[component][1]
+
     if not separate_elements:
-        px, py, pz, tris = _triangulate_solution(space, u_h, subdivisions)
+        px, py, pz, tris = _triangulate_solution(space, u_h, subdivisions, component=component)
         traces = [
             go.Mesh3d(
                 x=px,
@@ -384,7 +511,7 @@ def plot_solution_plotly(
                 colorscale=colorscale,
                 flatshading=False,
                 lighting=dict(ambient=0.55, diffuse=0.75, specular=0.2, roughness=0.6),
-                colorbar=dict(title="u_h"),
+                colorbar=dict(title=comp_label),
             )
         ]
     else:
@@ -395,10 +522,10 @@ def plot_solution_plotly(
 
         mesh = space.mesh
         el = space.element
-        ref_pts, local_tris, subcell_ids = _subdivide_ref_cell(mesh.cell_type, subdivisions, macro=el.is_macro)
-        ev = evaluate_solution(space, u_h, ref_pts, max_deriv=0, subcell_ids=subcell_ids)
-        phys_pts = ev["phys_pts"]  # (n_cells, n_pts_cell, 2)
-        vals = ev["values"]  # (n_cells, n_pts_cell)
+        ref_pts, local_tris, subcell_ids = _subdivide_ref_cell(
+            mesh.cell_type, subdivisions, macro=el.is_macro, macro_mode=el.macro_mode
+        )
+        phys_pts, vals, comp_label = _extract_solution_component(space, u_h, ref_pts, subcell_ids, component)
 
         colors = _distinct_element_colors(mesh.n_cells, element_colors)
         show_leg = mesh.n_cells <= 30
@@ -425,7 +552,7 @@ def plot_solution_plotly(
                     color=colors[cid],
                     name=f"Element {cid}",
                     hovertemplate=(
-                        f"Element {cid}<br>x: %{{x:.4g}}<br>y: %{{y:.4g}}<br>u_h: %{{z:.4g}}<extra></extra>"
+                        f"Element {cid}<br>x: %{{x:.4g}}<br>y: %{{y:.4g}}<br>{comp_label}: %{{z:.4g}}<extra></extra>"
                     ),
                     flatshading=False,
                     lighting=dict(ambient=0.55, diffuse=0.75, specular=0.2, roughness=0.6),
@@ -445,12 +572,12 @@ def plot_solution_plotly(
                 seg = (1.0 - s_edge[:, None]) * va[None, :] + s_edge[:, None] * vb[None, :]
                 edge_ref_list.append(seg if iv == 0 else seg[1:])
             border_ref = np.concatenate(edge_ref_list, axis=0)
-            ev_edge = evaluate_solution(space, u_h, border_ref, max_deriv=0)
+            edge_phys, edge_vals, _ = _extract_solution_component(space, u_h, border_ref, None, component)
             ex_all, ey_all, ez_all = [], [], []
             for cid in range(mesh.n_cells):
-                ex = ev_edge["phys_pts"][cid, :, 0].copy()
-                ey = ev_edge["phys_pts"][cid, :, 1].copy()
-                ez = ev_edge["values"][cid]
+                ex = edge_phys[cid, :, 0].copy()
+                ey = edge_phys[cid, :, 1].copy()
+                ez = edge_vals[cid]
                 if element_shrink > 0.0:
                     cx = float(phys_pts[cid, :, 0].mean())
                     cy = float(phys_pts[cid, :, 1].mean())
@@ -474,12 +601,14 @@ def plot_solution_plotly(
                 )
             )
 
+    scene_cfg: dict = dict(xaxis_title="x", yaxis_title="y", zaxis_title=comp_label)
+    if isinstance(aspect, dict):
+        scene_cfg["aspectmode"] = "manual"
+        scene_cfg["aspectratio"] = dict(aspect)
+    else:
+        scene_cfg["aspectmode"] = aspect
     fig = go.Figure(data=traces)
-    fig.update_layout(
-        title=title,
-        scene=dict(xaxis_title="x", yaxis_title="y", zaxis_title="u_h", aspectmode="auto"),
-        margin=dict(l=10, r=10, b=10, t=45),
-    )
+    fig.update_layout(title=title, scene=scene_cfg, margin=dict(l=10, r=10, b=10, t=45))
     return fig
 
 

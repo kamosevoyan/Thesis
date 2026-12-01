@@ -5,6 +5,16 @@ from __future__ import annotations
 from fem.elements.base import FiniteElement
 from fem.elements.c1_curved import CurvedArgyrisP3, CurvedArgyrisP5, CurvedBellP3, CurvedBellP5, FullHepticP7
 from fem.elements.c1_elements import ArgyrisP5, BellP5, HCTMacroCubic, ReducedHCTMacroCubic
+from fem.elements.c1_quad import (
+    BrennerSungQ3,
+    BrennerSungQ4,
+    BrennerSungQ5,
+    CurvedCQ24,
+    CurvedCQ28,
+    FVSQuad,
+    WuXingLiuCQ24,
+    WuXingLiuCQ28,
+)
 from fem.elements.hermite import BicubicHermiteQuad, CubicHermiteTriangle, CubicHermiteTriangleFull
 from fem.elements.lagrange import DiscontinuousLagrangeP1, LagrangeP1, LagrangeP1_3D, LagrangeP2, LagrangeP3, LagrangeQ1
 from fem.elements.nonconforming import CrouzeixRaviartP1, MorleyP2
@@ -30,7 +40,17 @@ ELEMENTS: dict[str, type[FiniteElement]] = {
     "CurvedArgyrisP5": CurvedArgyrisP5,
     "CurvedBellP3": CurvedBellP3,
     "CurvedBellP5": CurvedBellP5,
+    "BSQ5": BrennerSungQ5,
+    "BSQ4": BrennerSungQ4,
+    "BSQ3": BrennerSungQ3,
+    "CQ24": WuXingLiuCQ24,
+    "CQ28": WuXingLiuCQ28,
+    "CurvedCQ24": CurvedCQ24,
+    "CurvedCQ28": CurvedCQ28,
+    "FVS": FVSQuad,
 }
+
+_ELEMENT_ALIASES: dict[str, str] = {"BrennerSung": "BSQ5", "Veubeke": "FVS"}
 
 
 def create_element(name: str, **kwargs) -> FiniteElement:
@@ -41,9 +61,10 @@ def create_element(name: str, **kwargs) -> FiniteElement:
             raise ValueError(f"Curved C1 element `geo_degree` must be 3 or 5, got {geo_degree}.")
         cls_name = f"{name}P{geo_degree}"
         return ELEMENTS[cls_name](**kwargs)
-    if name not in ELEMENTS:
+    canonical = _ELEMENT_ALIASES.get(name, name)
+    if canonical not in ELEMENTS:
         raise KeyError(f"Unknown finite element '{name}'. Available: {list_elements()}")
-    return ELEMENTS[name](**kwargs)
+    return ELEMENTS[canonical](**kwargs)
 
 
 def list_elements() -> list[str]:

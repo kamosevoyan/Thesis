@@ -100,6 +100,64 @@ def quad_quadrature(order: int) -> QuadratureRule:
 
 
 @lru_cache(maxsize=64)
+def macro_quad_grid_quadrature(order: int, n_split: int = 2) -> QuadratureRule:
+    """Composite tensor-product quadrature on an n_split x n_split grid of [0, 1]^2."""
+    k = int(n_split)
+    base = quad_quadrature(order)
+    all_pts = []
+    all_wts = []
+    all_ids = []
+    scale = 1.0 / k
+    w_scale = scale * scale
+    for i in range(k):
+        for j in range(k):
+            sid = i * k + j
+            pts = np.empty_like(base.points)
+            pts[:, 0] = (i + base.points[:, 0]) * scale
+            pts[:, 1] = (j + base.points[:, 1]) * scale
+            all_pts.append(pts)
+            all_wts.append(base.weights * w_scale)
+            all_ids.append(np.full(len(base.weights), sid, dtype=np.int64))
+    return QuadratureRule(
+        points=np.concatenate(all_pts, axis=0),
+        weights=np.concatenate(all_wts, axis=0),
+        subcell_ids=np.concatenate(all_ids, axis=0),
+    )
+
+
+@lru_cache(maxsize=64)
+def macro_quad_diag_quadrature(order: int) -> QuadratureRule:
+    """Composite quadrature rule for 4-subtriangle diagonal-split macro-quads (FVS)."""
+    base = triangle_quadrature(order)
+    center = np.array([0.5, 0.5], dtype=np.float64)
+    verts = np.array([[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]], dtype=np.float64)
+    subtris = [
+        (verts[0], verts[1], center),
+        (verts[1], verts[2], center),
+        (verts[2], verts[3], center),
+        (verts[3], verts[0], center),
+    ]
+    all_pts = []
+    all_wts = []
+    all_ids = []
+    u = base.points[:, 0:1]
+    v = base.points[:, 1:2]
+    l0 = 1.0 - u - v
+    for sid, (p0, p1, p2) in enumerate(subtris):
+        pts = l0 * p0[None, :] + u * p1[None, :] + v * p2[None, :]
+        # Each subtriangle has area 1/4 vs reference triangle area 1/2 -> scale = 1/2
+        wts = base.weights * 0.5
+        all_pts.append(pts)
+        all_wts.append(wts)
+        all_ids.append(np.full(len(wts), sid, dtype=np.int64))
+    return QuadratureRule(
+        points=np.concatenate(all_pts, axis=0),
+        weights=np.concatenate(all_wts, axis=0),
+        subcell_ids=np.concatenate(all_ids, axis=0),
+    )
+
+
+@lru_cache(maxsize=64)
 def tet_quadrature(order: int) -> QuadratureRule:
     """Duffy-transformed Gauss-Legendre rule on reference tetrahedron, exact for degree <= order."""
     n = max(1, math.ceil((order + 3) / 2))
@@ -116,11 +174,19 @@ def tet_quadrature(order: int) -> QuadratureRule:
     return QuadratureRule(points=pts.astype(np.float64), weights=wt.astype(np.float64))
 
 
-def get_quadrature(cell_name: str, order: int, macro: bool = False) -> QuadratureRule:
-    """Dispatch quadrature rule by reference cell name."""
+def get_quadrature(cell_name: str, order: int, macro: bool = False, macro_mode: str | None = None) -> QuadratureRule:
+    """Dispatch quadrature rule by reference cell name and optional macro mode."""
     if cell_name == "triangle":
-        return macro_triangle_quadrature(order) if macro else triangle_quadrature(order)
+        return macro_triangle_quadrature(order) if (macro or macro_mode == "tri_bary") else triangle_quadrature(order)
     if cell_name == "quad":
+        if macro_mode == "quad_grid_2":
+            return macro_quad_grid_quadrature(order, 2)
+        if macro_mode == "quad_grid_3":
+            return macro_quad_grid_quadrature(order, 3)
+        if macro_mode == "quad_diag":
+            return macro_quad_diag_quadrature(order)
+        if macro:
+            return macro_quad_grid_quadrature(order, 2)
         return quad_quadrature(order)
     if cell_name == "tetra":
         return tet_quadrature(order)

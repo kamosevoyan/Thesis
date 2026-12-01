@@ -9,10 +9,14 @@ description = "Unified Finite Element Method framework for 2D/3D PDEs (Lagrange,
 readme = "README"
 requires-python = ">=3.9"
 dependencies = [
+    "gmsh>=4.15.2",
     "ipykernel>=6.31.0",
     "matplotlib>=3.9.4",
+    "nbformat>=5.10.4",
     "numpy>=1.21",
+    "plotly>=7.1.0",
     "pypardiso>=0.4.7",
+    "pytest-xdist>=3.8.0",
     "ruff>=0.17.6",
     "scipy>=1.7",
     "sympy>=1.10",

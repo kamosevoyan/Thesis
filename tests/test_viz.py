@@ -100,7 +100,8 @@ def test_basis_plot_data_all_2d_elements(name):
     assert data["fields"].shape[1] == el.n_dofs
     assert len(data["labels"]) == el.n_dofs
     if el.is_macro:
-        assert len(data["macro_rays"]) == 3
+        expected_rays = {"tri_bary": 3, "quad_diag": 4, "quad_grid_2": 2, "quad_grid_3": 4}.get(el.macro_mode, 3)
+        assert len(data["macro_rays"]) == expected_rays
 
 
 def test_plot_basis_matplotlib_and_plotly_features():
@@ -183,3 +184,25 @@ def test_plot_solution_plotly_separate_elements(el_name):
         V, u_h, subdivisions=3, separate_elements=True, element_shrink=0.05, show_element_edges=True
     )
     assert len(fig_edges.data) == mesh.n_cells + 1
+
+
+@pytest.mark.parametrize("component", ["value", "dx", "dy", "grad_norm", "dxx", "dxy", "dyy", "laplacian"])
+def test_plot_solution_plotly_derivative_components(component):
+    from fem.postprocess.viz import _extract_solution_component
+
+    mesh = structured_rectangle_tri(2, 2)
+    V = FunctionSpace(mesh, create_element("P2"))
+    u_h = V.dof_coords[:, 0] ** 2 + 2.0 * V.dof_coords[:, 1] ** 2
+    px, py, pz, tris = _triangulate_solution(V, u_h, subdivisions=3, component=component)
+    assert len(px) == len(pz) and len(tris) > 0
+    if component == "dx":
+        assert np.allclose(pz, 2.0 * px, atol=1e-12)
+    elif component == "dy":
+        assert np.allclose(pz, 4.0 * py, atol=1e-12)
+    elif component == "laplacian":
+        assert np.allclose(pz, 6.0, atol=1e-12)
+
+    pts, vals, label = _extract_solution_component(V, u_h, np.array([[0.25, 0.25]]), None, component)
+    assert pts.shape == (mesh.n_cells, 1, 2)
+    assert vals.shape == (mesh.n_cells, 1)
+    assert isinstance(label, str) and len(label) > 0

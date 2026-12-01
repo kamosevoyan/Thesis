@@ -248,7 +248,7 @@ def test_gmsh_disk_quad_unstructured_and_structured():
     assert "outer" in m_str.boundary_facets
 
     # 3. gmsh_disk with recombine=True
-    m_rec = gmsh_disk(radius=1.0, mesh_size=0.25, recombine=True)
+    m_rec = gmsh_disk(radius=1.0, mesh_size=0.25, to_quads=True)
     assert m_rec.cell_type == "quad"
 
     # 4. Center offset and custom boundary split

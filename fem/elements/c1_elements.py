@@ -245,6 +245,7 @@ def _classify_subtriangles(pts: np.ndarray) -> np.ndarray:
 class _BaseHCT(FiniteElement):
     reference_cell = REFERENCE_TRIANGLE
     is_macro = True
+    macro_mode = "tri_bary"
     max_supported_deriv = 2
 
     def __init__(self, reduced: bool) -> None:

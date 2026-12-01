@@ -9,7 +9,14 @@ import numpy as np
 from fem.elements.base import FiniteElement
 from fem.elements.lagrange import LagrangeP2, LagrangeP3, LagrangeQ1
 from fem.mesh.mesh import Mesh
-from fem.transforms.geometry import AffineMap, BernadouCurvedMap, GeometryMap, IsoparametricMap
+from fem.transforms.geometry import (
+    AffineMap,
+    BernadouCurvedMap,
+    FVSDiagonalMap,
+    GeometryMap,
+    IsoparametricMap,
+    quad_diagonal_intersections,
+)
 
 
 @dataclass(frozen=True)
@@ -34,12 +41,14 @@ class FunctionSpace:
             )
         self.mesh = mesh
         self.element = element
-        self.geometry_map = geometry_map or self._default_geometry_map(mesh)
+        self.geometry_map = geometry_map or self._default_geometry_map(mesh, element)
         self._build_dofmap()
 
     @staticmethod
-    def _default_geometry_map(mesh: Mesh) -> GeometryMap:
+    def _default_geometry_map(mesh: Mesh, element: FiniteElement | None = None) -> GeometryMap:
         if mesh.cell_type == "quad":
+            if element is not None and getattr(element, "macro_mode", None) == "quad_diag":
+                return FVSDiagonalMap()
             return IsoparametricMap(LagrangeQ1(), use_geo_cells=False)
         if mesh.geo_cells is not None and mesh.geo_order == 2:
             return IsoparametricMap(LagrangeP2(), use_geo_cells=True)
@@ -216,28 +225,32 @@ class FunctionSpace:
         if is_mixed_curved:
             assert curved_ids is not None and straight_ids is not None
             n_curved = len(curved_ids)
-            ref_c = np.asarray(layout.cell_dof_ref_coords, dtype=np.float64)
-            c_phys = self.geometry_map.evaluate(mesh, ref_c, curved_ids).phys_pts  # (n_curved, k_c, dim)
-            for d, dtype_name in enumerate(layout.cell_dofs):
-                idx = c_base + np.arange(n_curved, dtype=np.int64) * k_c + d
-                self.dof_types[idx] = dtype_name
-                self.dof_coords[idx] = c_phys[:, d, :]
-                self.dof_entity_kind[idx] = "cell"
-                self.dof_entity_id[idx] = curved_ids
-            curved_c_dofs = c_base + np.arange(n_curved, dtype=np.int64)[:, None] * k_c + np.arange(k_c)[None, :]
+            if k_c > 0:
+                ref_c = np.asarray(layout.cell_dof_ref_coords, dtype=np.float64)
+                c_phys = self.geometry_map.evaluate(mesh, ref_c, curved_ids).phys_pts  # (n_curved, k_c, dim)
+                for d, dtype_name in enumerate(layout.cell_dofs):
+                    idx = c_base + np.arange(n_curved, dtype=np.int64) * k_c + d
+                    self.dof_types[idx] = dtype_name
+                    self.dof_coords[idx] = c_phys[:, d, :]
+                    self.dof_entity_kind[idx] = "cell"
+                    self.dof_entity_id[idx] = curved_ids
+                curved_c_dofs = c_base + np.arange(n_curved, dtype=np.int64)[:, None] * k_c + np.arange(k_c)[None, :]
+                curved_dofs = np.concatenate([ve_cell_dofs[curved_ids], curved_c_dofs], axis=1)
+            else:
+                curved_dofs = ve_cell_dofs[curved_ids]
 
             companion = self.element.straight_companion()
             grp_straight = CellGroup(
                 cell_ids=straight_ids,
                 element=companion,
                 cell_dofs=ve_cell_dofs[straight_ids],
-                is_affine=True,
+                is_affine=(mesh.cell_type != "quad"),
                 default_quad_order=companion.default_quad_order,
             )
             grp_curved = CellGroup(
                 cell_ids=curved_ids,
                 element=self.element,
-                cell_dofs=np.concatenate([ve_cell_dofs[curved_ids], curved_c_dofs], axis=1),
+                cell_dofs=curved_dofs,
                 is_affine=False,
                 default_quad_order=self.element.default_quad_order,
             )
@@ -388,6 +401,32 @@ class FunctionSpace:
             )[0]
             for cid in inside:
                 matches.append((int(cid), self._clamp_ref_point("tetra", ref_all[cid])))
+            return matches
+
+        if mesh.cell_type == "quad" and isinstance(self.geometry_map, FVSDiagonalMap):
+            X = mesh.points[mesh.cells]  # (N_c, 4, 2)
+            O, _, _ = quad_diagonal_intersections(mesh.points, mesh.cells)
+            ref_verts = mesh.ref_cell.vertices
+            ref_center = np.array([0.5, 0.5], dtype=np.float64)
+            found_cells: set[int] = set()
+            for m in range(4):
+                va = X[:, m]
+                vb = X[:, (m + 1) % 4]
+                e1 = vb - va
+                e2 = O - va
+                rhs = x_pt[None, :] - va
+                det = e1[:, 0] * e2[:, 1] - e1[:, 1] * e2[:, 0]
+                l1 = (rhs[:, 0] * e2[:, 1] - rhs[:, 1] * e2[:, 0]) / det
+                l2 = (e1[:, 0] * rhs[:, 1] - e1[:, 1] * rhs[:, 0]) / det
+                l0 = 1.0 - l1 - l2
+                inside = np.where((l0 >= -tol) & (l1 >= -tol) & (l2 >= -tol))[0]
+                for cid in inside:
+                    cid_i = int(cid)
+                    if cid_i in found_cells:
+                        continue
+                    found_cells.add(cid_i)
+                    ref = l0[cid] * ref_verts[m] + l1[cid] * ref_verts[(m + 1) % 4] + l2[cid] * ref_center
+                    matches.append((cid_i, self._clamp_ref_point("quad", ref)))
             return matches
 
         if mesh.geo_cells is not None:

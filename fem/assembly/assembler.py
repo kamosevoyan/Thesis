@@ -22,7 +22,7 @@ def assemble_matrix(space, bilinear_form: BilinearForm, quad_order: int | None =
     for grp in space.cell_groups():
         el = grp.element
         q_order = quad_order if quad_order is not None else grp.default_quad_order
-        qrule = get_quadrature(el.reference_cell.name, q_order, macro=el.is_macro)
+        qrule = get_quadrature(el.reference_cell.name, q_order, macro=el.is_macro, macro_mode=el.macro_mode)
         geom = (
             aff_map.evaluate(mesh, qrule.points, grp.cell_ids)
             if grp.is_affine
@@ -69,7 +69,7 @@ def assemble_system(
                 if isinstance(lf, SourceLinearForm):
                     mesh = space.mesh
                     el = space.element
-                    q_vol = get_quadrature(el.reference_cell.name, q_used, macro=el.is_macro)
+                    q_vol = get_quadrature(el.reference_cell.name, q_used, macro=el.is_macro, macro_mode=el.macro_mode)
                     cell_idx = np.arange(mesh.n_cells, dtype=np.int64)
                     geom = space.geometry_map.evaluate(mesh, q_vol.points, cell_idx)
                     tab = el.tabulate(q_vol.points, max_deriv=0, subcell_ids=q_vol.subcell_ids)
@@ -107,7 +107,7 @@ def assemble_system(
         el = grp.element
         q_order = quad_order if quad_order is not None else max(grp.default_quad_order, el.degree + 3)
         max_q_used = max(max_q_used, q_order)
-        qrule = get_quadrature(el.reference_cell.name, q_order, macro=el.is_macro)
+        qrule = get_quadrature(el.reference_cell.name, q_order, macro=el.is_macro, macro_mode=el.macro_mode)
         geom = (
             aff_map.evaluate(mesh, qrule.points, grp.cell_ids)
             if grp.is_affine

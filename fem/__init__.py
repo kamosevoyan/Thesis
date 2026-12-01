@@ -48,6 +48,7 @@ from fem.transforms import (
     BoundaryCurve,
     CircleBoundary,
     EllipseBoundary,
+    FVSDiagonalMap,
     ImplicitBoundary,
     ParametricBoundary,
 )
@@ -63,6 +64,7 @@ __all__ = [
     "ParametricBoundary",
     "ImplicitBoundary",
     "BernadouCurvedMap",
+    "FVSDiagonalMap",
     "assemble_matrix",
     "assemble_vector",
     "assemble_system",

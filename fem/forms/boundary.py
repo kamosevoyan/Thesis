@@ -65,8 +65,13 @@ def iter_boundary_facets(
             el = grp.element
             q_order_g = quad_order if quad_order is not None else max(2 * el.degree + 4, grp.default_quad_order, 4)
             q1d = gauss_legendre_1d(q_order_g)
-            s = q1d.points[:, 0]
-            w1d = q1d.weights
+            if el.macro_mode in ("quad_grid_2", "quad_grid_3"):
+                k_split = 2 if el.macro_mode == "quad_grid_2" else 3
+                s = np.concatenate([(q1d.points[:, 0] + m) / k_split for m in range(k_split)])
+                w1d = np.concatenate([q1d.weights / k_split for _ in range(k_split)])
+            else:
+                s = q1d.points[:, 0]
+                w1d = q1d.weights
 
             for le in range(mesh.ref_cell.n_edges):
                 mask = g_mask & (lep == le)
@@ -76,7 +81,12 @@ def iter_boundary_facets(
                 c_sub = cp[mask]
                 loc_sub = grp_loc[mask]
                 ref_s = mesh.ref_cell.edge_map(le, s)
-                sub_id = np.full(len(s), sub_map[le], dtype=np.int64) if el.is_macro else None
+                if mesh.cell_type == "triangle" and el.is_macro:
+                    sub_id = np.full(len(s), sub_map[le], dtype=np.int64)
+                elif el.macro_mode == "quad_diag":
+                    sub_id = np.full(len(s), le, dtype=np.int64)
+                else:
+                    sub_id = None
                 geom = (
                     aff_map.evaluate(mesh, ref_s, c_sub)
                     if grp.is_affine

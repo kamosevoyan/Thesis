@@ -558,12 +558,12 @@ def test_simply_supported_disk_eliminates_babuska_paradox():
     m_poly = split_double_boundary_cells(gmsh_disk(1.0, 0.25), tag="outer")
     V_poly = FunctionSpace(m_poly, create_element("Argyris"))
     A_p, b_p = assemble_system(V_poly, BiharmonicForm("kirchhoff", nu=nu), SourceLinearForm(64.0))
-    bc_conf = SimplySupportedBC(V_poly, 0.0, tag="outer", corner_angle_deg=1.0)
+    bc_conf = SimplySupportedBC(V_poly, 0.0, tag="outer", corner_angle_deg=1.0, method="strong")
     Ap_c, bp_c = bc_conf.apply(A_p, b_p)
     uh_conf = bc_conf.recover(solve_linear(Ap_c, bp_c))
     assert abs(evaluate_at_points(V_poly, uh_conf, [0.0, 0.0])["values"][0] - c_val) > 2.5
 
-    bc_smooth = SimplySupportedBC(V_poly, 0.0, tag="outer", corner_angle_deg=15.0)
+    bc_smooth = SimplySupportedBC(V_poly, 0.0, tag="outer", corner_angle_deg=15.0, method="strong")
     Ap_s, bp_s = bc_smooth.apply(A_p, b_p)
     uh_smooth = bc_smooth.recover(solve_linear(Ap_s, bp_s))
     assert compute_errors(V_poly, uh_smooth, u_ex)["L2"] > 5e-3
@@ -576,7 +576,7 @@ def test_simply_supported_disk_eliminates_babuska_paradox():
         gmap = BernadouCurvedMap(m, CircleBoundary(1.0), degree=5, tag="outer")
         V = FunctionSpace(m, create_element("CurvedArgyrisP5"), geometry_map=gmap)
         A, b = assemble_system(V, BiharmonicForm("kirchhoff", nu=nu), SourceLinearForm(64.0))
-        bc = SimplySupportedBC(V, 0.0, tag="outer")
+        bc = SimplySupportedBC(V, 0.0, tag="outer", method="strong")
         A_bc, b_bc = bc.apply(A, b)
         uh = bc.recover(solve_linear(A_bc, b_bc))
         return compute_errors(V, uh, u_ex, grad_exact=grad_ex, hess_exact=hess_ex)
@@ -589,7 +589,7 @@ def test_simply_supported_disk_eliminates_babuska_paradox():
     g_b5 = BernadouCurvedMap(m_poly, CircleBoundary(1.0), degree=5, tag="outer")
     V_b5 = FunctionSpace(m_poly, create_element("CurvedBellP5"), geometry_map=g_b5)
     Ab, bb = assemble_system(V_b5, BiharmonicForm("kirchhoff", nu=nu), SourceLinearForm(64.0))
-    bc_b = SimplySupportedBC(V_b5, 0.0, tag="outer")
+    bc_b = SimplySupportedBC(V_b5, 0.0, tag="outer", method="strong")
     Ab_bc, bb_bc = bc_b.apply(Ab, bb)
     uh_b5 = bc_b.recover(solve_linear(Ab_bc, bb_bc))
     errs_b5 = compute_errors(V_b5, uh_b5, u_ex)
@@ -600,7 +600,7 @@ def test_simply_supported_disk_eliminates_babuska_paradox():
     u_i, g_i, h_i, f_i = _sympy_biharmonic_rhs(u_inhom_expr, (x, y))
     V_c5 = FunctionSpace(m_poly, create_element("CurvedArgyrisP5"), geometry_map=g_b5)
     Ai, bi = assemble_system(V_c5, BiharmonicForm("kirchhoff", nu=nu), SourceLinearForm(f_i))
-    bc_i = SimplySupportedBC(V_c5, u_i, grad_val=g_i, hess_val=h_i, tag="outer")
+    bc_i = SimplySupportedBC(V_c5, u_i, grad_val=g_i, hess_val=h_i, tag="outer", method="strong")
     Ai_bc, bi_bc = bc_i.apply(Ai, bi)
     uh_i = bc_i.recover(solve_linear(Ai_bc, bi_bc))
     assert compute_errors(V_c5, uh_i, u_i)["L2"] < 2e-6
@@ -616,7 +616,7 @@ def test_simply_supported_disk_eliminates_babuska_paradox():
     Am, bm = assemble_system(
         V_c5, BiharmonicForm("kirchhoff", nu=nu), [SourceLinearForm(f_m), BendingMomentLinearForm(m_nn_fn, tag="outer")]
     )
-    bc_m = SimplySupportedBC(V_c5, u_m, grad_val=g_m, hess_val=h_m, tag="outer")
+    bc_m = SimplySupportedBC(V_c5, u_m, grad_val=g_m, hess_val=h_m, tag="outer", method="strong")
     Am_bc, bm_bc = bc_m.apply(Am, bm)
     uh_m = bc_m.recover(solve_linear(Am_bc, bm_bc))
     assert compute_errors(V_c5, uh_m, u_m)["L2"] < 2e-6
@@ -624,7 +624,10 @@ def test_simply_supported_disk_eliminates_babuska_paradox():
     # Weak Nitsche clamped on curved disk (CompositeBC of SimplySupported + NitscheNormalSlope)
     bc_n = CompositeBC(
         V_c5,
-        [SimplySupportedBC(V_c5, 0.0, tag="outer"), NitscheNormalSlopeBC(V_c5, 0.0, tag="outer", nu=0.0, penalty=30.0)],
+        [
+            SimplySupportedBC(V_c5, 0.0, tag="outer", method="strong"),
+            NitscheNormalSlopeBC(V_c5, 0.0, tag="outer", nu=0.0, penalty=30.0),
+        ],
     )
     An, bn = assemble_system(V_c5, BiharmonicForm("hessian"), SourceLinearForm(f_i))
     # Exact clamped biharmonic test with (1 - r2)^2

@@ -113,10 +113,14 @@ class FunctionSpace:
         if is_mixed_curved:
             curved_ids = self.geometry_map.curved_cell_ids
             straight_ids = self.geometry_map.straight_cell_ids
-            n_c_dofs = len(curved_ids) * k_c
+            companion = self.element.straight_companion()
+            k_c_straight = len(companion.dof_layout.cell_dofs)
+            n_c_dofs = len(curved_ids) * k_c + len(straight_ids) * k_c_straight
         else:
             curved_ids = None
             straight_ids = None
+            companion = None
+            k_c_straight = 0
             n_c_dofs = n_cells * k_c
 
         e_base = n_v_dofs
@@ -222,28 +226,38 @@ class FunctionSpace:
         self._cell_to_group = np.zeros((n_cells, 2), dtype=np.int64)
         self._cell_to_group[:, 1] = np.arange(n_cells, dtype=np.int64)
 
-        if is_mixed_curved:
-            assert curved_ids is not None and straight_ids is not None
-            n_curved = len(curved_ids)
-            if k_c > 0:
-                ref_c = np.asarray(layout.cell_dof_ref_coords, dtype=np.float64)
-                c_phys = self.geometry_map.evaluate(mesh, ref_c, curved_ids).phys_pts  # (n_curved, k_c, dim)
-                for d, dtype_name in enumerate(layout.cell_dofs):
-                    idx = c_base + np.arange(n_curved, dtype=np.int64) * k_c + d
-                    self.dof_types[idx] = dtype_name
-                    self.dof_coords[idx] = c_phys[:, d, :]
-                    self.dof_entity_kind[idx] = "cell"
-                    self.dof_entity_id[idx] = curved_ids
-                curved_c_dofs = c_base + np.arange(n_curved, dtype=np.int64)[:, None] * k_c + np.arange(k_c)[None, :]
-                curved_dofs = np.concatenate([ve_cell_dofs[curved_ids], curved_c_dofs], axis=1)
+        def _assign_group_cell_dofs(offset: int, c_ids: np.ndarray, grp_layout) -> np.ndarray:
+            k_grp = len(grp_layout.cell_dofs)
+            if k_grp == 0:
+                return ve_cell_dofs[c_ids]
+            if grp_layout.cell_dof_ref_coords is not None:
+                ref_c = np.asarray(grp_layout.cell_dof_ref_coords, dtype=np.float64)
+                c_phys = self.geometry_map.evaluate(mesh, ref_c, c_ids).phys_pts
+            elif (not self.geometry_map.is_affine) and (k_grp == 1):
+                c_ref = mesh.ref_cell.vertices.mean(axis=0, keepdims=True)
+                c_phys = self.geometry_map.evaluate(mesh, c_ref, c_ids).phys_pts
             else:
-                curved_dofs = ve_cell_dofs[curved_ids]
+                centroids = mesh.points[mesh.cells[c_ids]].mean(axis=1)
+                c_phys = np.broadcast_to(centroids[:, None, :], (len(c_ids), k_grp, dim))
+            local_idx = np.arange(len(c_ids), dtype=np.int64)
+            for d, dtype_name in enumerate(grp_layout.cell_dofs):
+                idx = offset + local_idx * k_grp + d
+                self.dof_types[idx] = dtype_name
+                self.dof_coords[idx] = c_phys[:, d, :]
+                self.dof_entity_kind[idx] = "cell"
+                self.dof_entity_id[idx] = c_ids
+            cell_c_dofs = offset + local_idx[:, None] * k_grp + np.arange(k_grp, dtype=np.int64)[None, :]
+            return np.concatenate([ve_cell_dofs[c_ids], cell_c_dofs], axis=1)
 
-            companion = self.element.straight_companion()
+        if is_mixed_curved:
+            assert curved_ids is not None and straight_ids is not None and companion is not None
+            curved_dofs = _assign_group_cell_dofs(c_base, curved_ids, layout)
+            straight_offset = c_base + len(curved_ids) * k_c
+            straight_dofs = _assign_group_cell_dofs(straight_offset, straight_ids, companion.dof_layout)
             grp_straight = CellGroup(
                 cell_ids=straight_ids,
                 element=companion,
-                cell_dofs=ve_cell_dofs[straight_ids],
+                cell_dofs=straight_dofs,
                 is_affine=(mesh.cell_type != "quad"),
                 default_quad_order=companion.default_quad_order,
             )
@@ -262,37 +276,12 @@ class FunctionSpace:
             self._cell_to_group[curved_ids, 0] = 1
             self._cell_to_group[curved_ids, 1] = np.arange(len(curved_ids), dtype=np.int64)
         else:
-            if k_c > 0:
-                c_ids = np.arange(n_cells, dtype=np.int64)
-                if layout.cell_dof_ref_coords is not None:
-                    ref_c = np.asarray(layout.cell_dof_ref_coords, dtype=np.float64)
-                    c_phys = self.geometry_map.evaluate(mesh, ref_c, c_ids).phys_pts  # (n_cells, k_c, dim)
-                    for d, dtype_name in enumerate(layout.cell_dofs):
-                        idx = c_base + c_ids * k_c + d
-                        self.dof_types[idx] = dtype_name
-                        self.dof_coords[idx] = c_phys[:, d, :]
-                        self.dof_entity_kind[idx] = "cell"
-                        self.dof_entity_id[idx] = c_ids
-                else:
-                    if (not self.geometry_map.is_affine) and (k_c == 1):
-                        c_ref = mesh.ref_cell.vertices.mean(axis=0, keepdims=True)
-                        c_centroids = self.geometry_map.evaluate(mesh, c_ref, c_ids).phys_pts[:, 0, :]
-                    else:
-                        c_centroids = mesh.points[mesh.cells].mean(axis=1)
-                    for d, dtype_name in enumerate(layout.cell_dofs):
-                        idx = c_base + c_ids * k_c + d
-                        self.dof_types[idx] = dtype_name
-                        self.dof_coords[idx] = c_centroids
-                        self.dof_entity_kind[idx] = "cell"
-                        self.dof_entity_id[idx] = c_ids
-                cell_c_dofs = c_base + c_ids[:, None] * k_c + np.arange(k_c)[None, :]
-                self.cell_dofs = np.concatenate([ve_cell_dofs, cell_c_dofs], axis=1)
-            else:
-                self.cell_dofs = ve_cell_dofs
+            c_ids = np.arange(n_cells, dtype=np.int64)
+            self.cell_dofs = _assign_group_cell_dofs(c_base, c_ids, layout)
             self.is_mixed = False
             self._cell_groups = [
                 CellGroup(
-                    cell_ids=np.arange(n_cells, dtype=np.int64),
+                    cell_ids=c_ids,
                     element=self.element,
                     cell_dofs=self.cell_dofs,
                     is_affine=self.geometry_map.is_affine,

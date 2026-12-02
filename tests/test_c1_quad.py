@@ -151,13 +151,20 @@ def test_c1_quad_registry_and_aliases():
     names = set(list_elements())
     for name in C1_QUAD_ELEMENTS:
         assert name in names
+    for name in ("CurvedCQ24", "CurvedCQ28", "CurvedBSQ5", "CurvedBSQ4", "CurvedBSQ3"):
+        assert name in names
     assert create_element("BrennerSung").name == "BSQ5"
     assert create_element("Veubeke").name == "FVS"
     assert create_element("BSQ5").n_dofs == 32
     assert create_element("BSQ4").n_dofs == 37
     assert create_element("BSQ3").n_dofs == 44
+    assert create_element("CurvedBSQ5").n_dofs == 32
+    assert create_element("CurvedBSQ4").n_dofs == 37
+    assert create_element("CurvedBSQ3").n_dofs == 44
     assert create_element("CQ24").n_dofs == 24
     assert create_element("CQ28").n_dofs == 28
+    assert create_element("CurvedCQ24").n_dofs == 24
+    assert create_element("CurvedCQ28").n_dofs == 28
     assert create_element("FVS").n_dofs == 16
 
 
@@ -488,14 +495,15 @@ def test_fvs_rejects_non_convex_quad():
         assemble_matrix(V, MassForm())
 
 
-@pytest.mark.parametrize("name", ("CurvedCQ24", "CurvedCQ28"))
+@pytest.mark.parametrize("name", ("CurvedCQ24", "CurvedCQ28", "CurvedBSQ5", "CurvedBSQ4", "CurvedBSQ3"))
 def test_curved_c1_quad_disk_continuity_and_biharmonic(name):
-    """Verify BernadouCurvedMap + CurvedCQ24/CurvedCQ28 on a curved recombined disk: exact C1 continuity & clamped Biharmonic."""
+    """Verify BernadouCurvedMap + curved C1 quads on a disk: exact C1 continuity & clamped Biharmonic."""
     from fem import BernadouCurvedMap, CircleBoundary, compute_domain_measure
 
     mesh = gmsh_disk(radius=1.0, mesh_size=0.45, to_quads=True)
     gmap = BernadouCurvedMap(mesh, CircleBoundary(1.0), degree=5, tag="outer")
     V = FunctionSpace(mesh, create_element(name), geometry_map=gmap)
+    assert V.is_mixed
 
     # 1. Domain area should match pi to < 1e-4
     area_err = abs(compute_domain_measure(V, quad_order=10) - np.pi)
@@ -536,3 +544,140 @@ def test_curved_c1_quad_disk_continuity_and_biharmonic(name):
     A_bc, b_bc = bc.apply(A, b)
     u_h = bc.recover(solve_linear(A_bc, b_bc))
     assert compute_errors(V, u_h, u_ex)["L2"] < 5e-4
+
+
+@pytest.mark.parametrize("name", ("CurvedBSQ5", "CurvedBSQ4", "CurvedBSQ3"))
+@pytest.mark.parametrize("geo_degree", (3, 5))
+def test_curved_bsq_kronecker_and_internal_macro_c1(name, geo_degree):
+    """Verify curved BSQ Kronecker duality (geo degree 3 & 5) and C1 continuity across internal macro grid lines."""
+    from fem import BernadouCurvedMap, CircleBoundary
+
+    mesh = gmsh_disk(radius=1.0, mesh_size=0.5, to_quads=True)
+    gmap = BernadouCurvedMap(mesh, CircleBoundary(1.0), degree=geo_degree, tag="outer")
+    cid = int(gmap.curved_cell_ids[0])
+    c_arr = np.array([cid], dtype=np.int64)
+    el = create_element(name)
+    layout = el.dof_layout
+    n_dofs = el.n_dofs
+
+    ref_verts = mesh.ref_cell.vertices
+    g_v = gmap.evaluate(mesh, ref_verts, c_arr, compute_hess=True)
+    b_v = el.pushforward(el.tabulate(ref_verts, max_deriv=2), g_v, mesh, c_arr, is_affine=False, geometry_map=gmap)
+
+    D = np.zeros((n_dofs, n_dofs), dtype=np.float64)
+    row = 0
+    for v in range(4):
+        for dt in layout.vertex_dofs:
+            if dt == "u":
+                D[row] = b_v.values[0, v]
+            elif dt == "ux":
+                D[row] = b_v.grads[0, v, :, 0]
+            elif dt == "uy":
+                D[row] = b_v.grads[0, v, :, 1]
+            elif dt == "uxx":
+                D[row] = b_v.hess[0, v, :, 0, 0]
+            elif dt == "uxy":
+                D[row] = b_v.hess[0, v, :, 0, 1]
+            elif dt == "uyy":
+                D[row] = b_v.hess[0, v, :, 1, 1]
+            row += 1
+
+    ref_mids = np.array([0.5 * (ref_verts[a] + ref_verts[b]) for a, b in mesh.ref_cell.local_edges], dtype=np.float64)
+    g_e = gmap.evaluate(mesh, ref_mids, c_arr, compute_hess=False)
+    b_e = el.pushforward(el.tabulate(ref_mids, max_deriv=1), g_e, mesh, c_arr, is_affine=False, geometry_map=gmap)
+    mid_normals = gmap.curved_edge_midpoint_normals(mesh.cell_to_edges[cid])
+    for e in range(4):
+        eid = int(mesh.cell_to_edges[cid, e])
+        n_e = mid_normals[e] if gmap.curved_edge_mask[eid] else mesh.edge_normals[eid]
+        D[row] = n_e[0] * b_e.grads[0, e, :, 0] + n_e[1] * b_e.grads[0, e, :, 1]
+        row += 1
+
+    ref_c = np.asarray(layout.cell_dof_ref_coords, dtype=np.float64)
+    g_c = gmap.evaluate(mesh, ref_c, c_arr, compute_hess=False)
+    b_c = el.pushforward(el.tabulate(ref_c, max_deriv=0), g_c, mesh, c_arr, is_affine=False, geometry_map=gmap)
+    for k in range(len(layout.cell_dofs)):
+        D[row] = b_c.values[0, k]
+        row += 1
+
+    assert row == n_dofs
+    assert np.max(np.abs(D - np.eye(n_dofs))) < 1e-11
+
+    if el.n_segs > 1:
+        ts = np.linspace(0.05, 0.95, 9)
+        sy = np.clip(np.floor(ts * el.n_segs).astype(np.int64), 0, el.n_segs - 1)
+        for m in range(1, el.n_segs):
+            pts_line = np.column_stack([np.full_like(ts, m / el.n_segs), ts])
+            geom_l = gmap.evaluate(mesh, pts_line, c_arr, compute_hess=False)
+            sl = (m - 1) * el.n_segs + sy
+            sr = m * el.n_segs + sy
+            bl = el.pushforward(
+                el.tabulate(pts_line, max_deriv=1, subcell_ids=sl),
+                geom_l,
+                mesh,
+                c_arr,
+                is_affine=False,
+                geometry_map=gmap,
+            )
+            br = el.pushforward(
+                el.tabulate(pts_line, max_deriv=1, subcell_ids=sr),
+                geom_l,
+                mesh,
+                c_arr,
+                is_affine=False,
+                geometry_map=gmap,
+            )
+            assert np.max(np.abs(bl.values - br.values)) < 1e-12
+            assert np.max(np.abs(bl.grads - br.grads)) < 1e-11
+
+
+@pytest.mark.parametrize(
+    "name,min_l2_rate,min_h1_rate,min_h2_rate",
+    [("CurvedBSQ5", 5.2, 4.3, 3.4), ("CurvedBSQ4", 4.5, 3.5, 2.5), ("CurvedBSQ3", 3.5, 2.5, 1.7)],
+)
+def test_curved_bsq_disk_biharmonic_convergence(name, min_l2_rate, min_h1_rate, min_h2_rate):
+    """Verify optimal curved disk Biharmonic convergence rates for CurvedBSQ5, CurvedBSQ4, and CurvedBSQ3."""
+    from fem import BernadouCurvedMap, CircleBoundary
+
+    x, y = sp.symbols("x y")
+    u_expr = (1 - x**2 - y**2) ** 2 * sp.cos(0.7 * x + 0.4 * y)
+    ux, uy = sp.diff(u_expr, x), sp.diff(u_expr, y)
+    uxx, uxy, uyy = sp.diff(ux, x), sp.diff(ux, y), sp.diff(uy, y)
+    lap = uxx + uyy
+    f_expr = sp.diff(lap, x, 2) + sp.diff(lap, y, 2)
+
+    u_fn = sp.lambdify((x, y), u_expr, "numpy")
+    grad_fn = lambda px, py: (sp.lambdify((x, y), ux, "numpy")(px, py), sp.lambdify((x, y), uy, "numpy")(px, py))
+    fxx_fn = sp.lambdify((x, y), uxx, "numpy")
+    fxy_fn = sp.lambdify((x, y), uxy, "numpy")
+    fyy_fn = sp.lambdify((x, y), uyy, "numpy")
+
+    def hess_fn(px, py):
+        a = np.broadcast_to(np.asarray(fxx_fn(px, py), dtype=np.float64), np.shape(px))
+        b = np.broadcast_to(np.asarray(fxy_fn(px, py), dtype=np.float64), np.shape(px))
+        c = np.broadcast_to(np.asarray(fyy_fn(px, py), dtype=np.float64), np.shape(px))
+        return np.stack([np.stack([a, b], axis=-1), np.stack([b, c], axis=-1)], axis=-2)
+
+    f_fn = sp.lambdify((x, y), f_expr, "numpy")
+    el = create_element(name)
+    errs = []
+    for h in (0.6, 0.3, 0.15):
+        mesh = gmsh_disk(radius=1.0, mesh_size=h, to_quads=True)
+        gmap = BernadouCurvedMap(mesh, CircleBoundary(1.0), degree=5, tag="outer")
+        V = FunctionSpace(mesh, el, geometry_map=gmap)
+        A, b = assemble_system(V, BiharmonicForm("hessian"), SourceLinearForm(f_fn))
+        bc = ClampedBC(V, u_val=0.0, tag="outer")
+        A_bc, b_bc = bc.apply(A, b)
+        u_h = bc.recover(solve_linear(A_bc, b_bc))
+        errs.append(compute_errors(V, u_h, u_fn, grad_exact=grad_fn, hess_exact=hess_fn, quad_order=16))
+
+    r_l2 = float(np.log2(errs[1]["L2"] / errs[2]["L2"]))
+    r_h1 = float(np.log2(errs[1]["H1_semi"] / errs[2]["H1_semi"]))
+    r_h2 = float(np.log2(errs[1]["H2_semi"] / errs[2]["H2_semi"]))
+    assert r_l2 > min_l2_rate, f"{name} L2 rate {r_l2:.2f} <= {min_l2_rate}"
+    assert r_h1 > min_h1_rate, f"{name} H1 rate {r_h1:.2f} <= {min_h1_rate}"
+    assert r_h2 > min_h2_rate, f"{name} H2 rate {r_h2:.2f} <= {min_h2_rate}"
+
+    # Verify evaluate_at_points across interior straight cell & curved boundary cell
+    pt_query = np.array([[0.05, 0.05], [0.85, 0.1]], dtype=np.float64)
+    ev = evaluate_at_points(V, u_h, pt_query, max_deriv=1)
+    assert np.max(np.abs(ev["values"] - u_fn(pt_query[:, 0], pt_query[:, 1]))) < 1e-5

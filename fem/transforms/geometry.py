@@ -343,28 +343,19 @@ class CubicHermiteBoundaryMap(GeometryMap):
         nrm = np.linalg.norm(t, axis=1, keepdims=True)
         return t / np.where(nrm > 0, nrm, 1.0)
 
-    def evaluate(
-        self, mesh, ref_pts: np.ndarray, cell_indices: np.ndarray | None = None, compute_hess: bool = False
-    ) -> GeometryData:
-        ref_pts = np.asarray(ref_pts, dtype=np.float64)
-        c_idx = np.arange(mesh.n_cells) if cell_indices is None else np.asarray(cell_indices)
+    def _cell_control_points(self, mesh, c_idx: np.ndarray) -> np.ndarray:
+        """Compute (N_c, 10, 2) cubic Hermite control points for `c_idx`."""
         cells = mesh.cells[c_idx]
         X = mesh.points[cells]  # (N_c, 3, 2)
-
-        N, dN, ddN = _eval_cubic_hermite_10_ref(ref_pts, compute_hess=compute_hess)
-
-        # Edge chords along reference local edges:
-        # e2: v0->v1, e1: v0->v2, e0: v1->v2
         v0, v1, v2 = X[:, 0], X[:, 1], X[:, 2]
-        v11 = v1 - v0  # at v0 along e2 (v0->v1)
-        v12 = v2 - v0  # at v0 along e1 (v0->v2)
-        v21 = v0 - v1  # at v1 along e2 (v1->v0)
-        v22 = v2 - v1  # at v1 along e0 (v1->v2)
-        v31 = v0 - v2  # at v2 along e1 (v2->v0)
-        v32 = v1 - v2  # at v2 along e0 (v2->v1)
+        v11 = v1 - v0
+        v12 = v2 - v0
+        v21 = v0 - v1
+        v22 = v2 - v1
+        v31 = v0 - v2
+        v32 = v1 - v2
         xc = (v0 + v1 + v2) / 3.0
 
-        # Replace tangents on boundary edges using exact boundary tangents
         bnd_edges = mesh.is_boundary_edge[mesh.cell_to_edges[c_idx]]  # (N_c, 3): [e0, e1, e2]
 
         def curve_pair(p_a, p_b, chord_ab, chord_ba, mask):
@@ -373,7 +364,6 @@ class CubicHermiteBoundaryMap(GeometryMap):
             ta = self._unit_tangents(p_a[mask])
             tb = self._unit_tangents(p_b[mask])
             L = np.linalg.norm(chord_ab[mask], axis=1, keepdims=True) * self.arc_scale
-            # Orient tangent at p_a toward p_b, and at p_b toward p_a
             sa = np.where(np.sum(ta * chord_ab[mask], axis=1, keepdims=True) >= 0, 1.0, -1.0)
             sb = np.where(np.sum(tb * chord_ba[mask], axis=1, keepdims=True) >= 0, 1.0, -1.0)
             out_ab = chord_ab.copy()
@@ -385,8 +375,15 @@ class CubicHermiteBoundaryMap(GeometryMap):
         v22, v32 = curve_pair(v1, v2, v22, v32, bnd_edges[:, 0])
         v12, v31 = curve_pair(v0, v2, v12, v31, bnd_edges[:, 1])
         v11, v21 = curve_pair(v0, v1, v11, v21, bnd_edges[:, 2])
+        return np.stack([v0, v1, v2, v11, v12, v21, v22, v31, v32, xc], axis=1)
 
-        ctrl = np.stack([v0, v1, v2, v11, v12, v21, v22, v31, v32, xc], axis=1)  # (N_c, 10, 2)
+    def evaluate(
+        self, mesh, ref_pts: np.ndarray, cell_indices: np.ndarray | None = None, compute_hess: bool = False
+    ) -> GeometryData:
+        ref_pts = np.asarray(ref_pts, dtype=np.float64)
+        c_idx = np.arange(mesh.n_cells) if cell_indices is None else np.asarray(cell_indices)
+        N, dN, ddN = _eval_cubic_hermite_10_ref(ref_pts, compute_hess=compute_hess)
+        ctrl = self._cell_control_points(mesh, c_idx)
         phys_pts = np.einsum("qi,cid->cqd", N, ctrl)
         J = np.einsum("cia,qib->cqab", ctrl, dN)
         J_inv = np.linalg.inv(J)

@@ -5,23 +5,45 @@ import pytest
 
 from fem import (
     BiharmonicForm,
+    CircleBoundary,
     ClampedBC,
+    DGPoissonSIPGForm,
     DirichletBC,
+    DirichletLinearForm,
     FunctionSpace,
+    LagrangeMultiplierDirichletBC,
+    NeumannBC,
+    NeumannLinearForm,
     NitscheDirichletBC,
+    PenaltyDirichletBC,
     PointSourceLinearForm,
     PoissonForm,
     PoissonHermiteBC,
     SimplySupportedBC,
+    SourceLinearForm,
     assemble_system,
+    assemble_vector,
     compute_errors,
     convergence_study,
     create_element,
     evaluate_at_points,
     solve_linear,
 )
-from fem.mesh import gmsh_disk, gmsh_sphere, structured_box_tet, structured_rectangle_quad, structured_rectangle_tri
+from fem.mesh import (
+    gmsh_disk,
+    gmsh_disk_quad,
+    gmsh_ellipse,
+    gmsh_lshape,
+    gmsh_rectangle,
+    gmsh_sphere,
+    split_double_boundary_cells,
+    structured_box_tet,
+    structured_rectangle_quad,
+    structured_rectangle_tri,
+)
 from fem.reference.quadrature import get_quadrature
+from fem.transforms.geometry import BernadouCurvedMap
+from fem.transforms.jets import physical_basis_taylor_jet
 
 
 def _greens_biharmonic_disk_clamped(x: np.ndarray, y: np.ndarray) -> np.ndarray:
@@ -245,3 +267,316 @@ def test_poisson_3d_point_source_unit_ball():
 
     assert ext_errs[1] < 0.03
     assert peaks[1] > 1.4 * peaks[0]
+
+
+def test_source_linear_form_nth_derivatives_and_assembler():
+    """Verify SourceLinearForm & PointSourceLinearForm up to 4th order across curved & distorted geometries."""
+    # Exact Taylor jet differential identity on curved & distorted bases: <(-1)^n D^alpha delta(x0), v>
+    # Check both SourceLinearForm(points=...) and PointSourceLinearForm(...) agree and match Taylor jet!
+    m_tri = structured_rectangle_tri(nx=2, ny=2)
+    V_arg = FunctionSpace(m_tri, create_element("Argyris"))
+    pt_int = np.array([0.37, 0.29])
+
+    for mi in ((0, 0), (1, 0), (0, 1), (2, 0), (1, 1), (3, 0), (2, 1), (4, 0), (2, 2)):
+        n = sum(mi)
+        b_slf = assemble_vector(V_arg, SourceLinearForm(points=pt_int, weights=2.5, multi_index=mi))
+        b_psf = assemble_vector(V_arg, PointSourceLinearForm(pt_int, weights=2.5, multi_index=mi))
+        assert np.allclose(b_slf, b_psf, atol=1e-13)
+
+        # Verify against analytical derivative of a known smooth finite element combination (arbitrary u_vec)
+        rng = np.random.default_rng(42 + n)
+        u_vec = rng.standard_normal(V_arg.n_dofs)
+        matches = V_arg.locate_point(pt_int)
+        assert len(matches) == 1
+        cid, ref_pt = matches[0]
+        grp, loc = V_arg.cell_group_for(cid)
+        C_phys, spec = physical_basis_taylor_jet(
+            grp.element, m_tri, cid, ref_pt, order=n, is_affine=grp.is_affine, geometry_map=V_arg.geometry_map
+        )
+        k = spec.exp_to_idx[mi]
+        ex = ((-1.0) ** n) * 2.5 * spec.fact[k] * float(np.dot(C_phys[:, k], u_vec[grp.cell_dofs[loc]]))
+        assert np.isclose(float(np.dot(b_slf, u_vec)), ex, rtol=1e-12, atol=1e-12)
+
+    # Check directional derivative + normalize_direction on curved triangles & curved quads & distorted BSQ5
+    m_disk = split_double_boundary_cells(gmsh_disk(radius=1.0, mesh_size=0.45))
+    bmap_t = BernadouCurvedMap(m_disk, CircleBoundary(radius=1.0), degree=5, tag="boundary")
+    V_ct = FunctionSpace(m_disk, create_element("CurvedArgyrisP5"), geometry_map=bmap_t)
+
+    m_dq = gmsh_disk_quad(radius=1.0, mesh_size=0.45)
+    bmap_q = BernadouCurvedMap(m_dq, CircleBoundary(radius=1.0), degree=5, tag="boundary")
+    V_cq = FunctionSpace(m_dq, create_element("CurvedBSQ5"), geometry_map=bmap_q)
+
+    m_q = structured_rectangle_quad(nx=2, ny=2)
+    pts_d = m_q.points.copy()
+    pts_d[4] += np.array([0.07, -0.05])
+    m_q.points = pts_d
+    V_bs = FunctionSpace(m_q, create_element("BSQ5"))
+
+    for V_cur, ref_test in ((V_ct, [0.22, 0.29]), (V_cq, [0.17, 0.13]), (V_bs, [0.17, 0.11])):
+        gmap_use = V_cur.geometry_map
+        cid = (
+            int(np.where(bmap_t.curved_local_edge >= 0)[0][0])
+            if V_cur is V_ct
+            else (int(np.where(bmap_q.curved_local_edge >= 0)[0][0]) if V_cur is V_cq else 0)
+        )
+        x_phys = gmap_use.evaluate(V_cur.mesh, np.array([ref_test]), np.array([cid])).phys_pts[0, 0]
+        # Verify directional linearity wrt vector scaling & binomial expansion (dx + 2 dy)^3
+        lf_comb = SourceLinearForm(points=x_phys, weights=1.0, deriv_order=3, direction=[1.0, 2.0])
+        lf_norm = SourceLinearForm(
+            points=x_phys,
+            weights=np.linalg.norm([1.0, 2.0]) ** 3,
+            deriv_order=3,
+            direction=[1.0, 2.0],
+            normalize_direction=True,
+        )
+        b_dir = assemble_vector(V_cur, lf_comb)
+        b_nrm = assemble_vector(V_cur, lf_norm)
+        assert np.allclose(b_dir, b_nrm, rtol=1e-12, atol=1e-12)
+
+        b_bin = (
+            assemble_vector(V_cur, PointSourceLinearForm(x_phys, weights=1.0, multi_index=(3, 0)))
+            + assemble_vector(V_cur, PointSourceLinearForm(x_phys, weights=6.0, multi_index=(2, 1)))
+            + assemble_vector(V_cur, PointSourceLinearForm(x_phys, weights=12.0, multi_index=(1, 2)))
+            + assemble_vector(V_cur, PointSourceLinearForm(x_phys, weights=8.0, multi_index=(0, 3)))
+        )
+        assert np.allclose(b_dir, b_bin, rtol=1e-11, atol=1e-11)
+
+    # Combined volume + point source AND PointSourceLinearForm wrapper AND DGPoissonSIPGForm compatibility
+    f_smooth = lambda x, y: np.sin(x) + np.cos(y)
+    lf_both = SourceLinearForm(f_smooth, points=pt_int, weights=1.7, deriv_order=2, direction=[0.6, 0.8])
+    A_p, b_both = assemble_system(V_arg, PoissonForm(), lf_both)
+    _, b_split = assemble_system(
+        V_arg,
+        PoissonForm(),
+        [SourceLinearForm(f_smooth), PointSourceLinearForm(pt_int, weights=1.7, deriv_order=2, direction=[0.6, 0.8])],
+    )
+    assert np.allclose(b_both, b_split, rtol=1e-13, atol=1e-13)
+    assert np.allclose(
+        assemble_vector(V_arg, SourceLinearForm(PointSourceLinearForm(pt_int, weights=1.7, multi_index=(1, 1)))),
+        assemble_vector(V_arg, PointSourceLinearForm(pt_int, weights=1.7, multi_index=(1, 1))),
+        atol=1e-13,
+    )
+
+    V_dg = FunctionSpace(m_tri, create_element("DG_P1"))
+    lf_dg = SourceLinearForm(points=pt_int, weights=-1.2, deriv_order=1, direction=[1.0, 0.0])
+    _, b_dg_s = assemble_system(V_dg, DGPoissonSIPGForm(), lf_dg)
+    _, b_dg_p = assemble_system(
+        V_dg, DGPoissonSIPGForm(), PointSourceLinearForm(pt_int, weights=-1.2, deriv_order=1, direction=[1.0, 0.0])
+    )
+    assert np.allclose(b_dg_s, b_dg_p, atol=1e-13)
+
+    # 3D tetrahedral checks
+    m_tet = structured_box_tet(nx=2, ny=2, nz=2)
+    V_3d = FunctionSpace(m_tet, create_element("P1_3D"))
+    b_3d = assemble_vector(V_3d, SourceLinearForm(points=[0.31, 0.42, 0.63], multi_index=(1, 0, 0)))
+    assert np.linalg.norm(b_3d) > 0.1
+    assert np.allclose(
+        assemble_vector(V_3d, SourceLinearForm(points=[0.31, 0.42, 0.63], multi_index=(1, 1, 0))), 0.0, atol=1e-13
+    )
+
+
+def test_poisson_dipole_disk_source_linear_form():
+    """Verify -Delta u = (d . grad) delta_0 on unit disk matches exact analytical dipole Green's function."""
+    d_vec = np.array([0.6, 0.8])
+    u_dipole_ex = lambda x, y: -(1.0 / (x**2 + y**2) - 1.0) * (d_vec[0] * x + d_vec[1] * y) / (2.0 * np.pi)
+
+    errs = []
+    for h_out, h_loc in ((0.35, 0.20), (0.16, 0.07)):
+        mesh = gmsh_disk(radius=1.0, mesh_size=h_out, embed_points=[(0.0, 0.0, h_loc)])
+        V = FunctionSpace(mesh, create_element("P2"))
+        lf = SourceLinearForm(points=(0.0, 0.0), weights=1.0, deriv_order=1, direction=d_vec)
+        A, b = assemble_system(V, PoissonForm(), lf)
+        u_h = solve_linear(*DirichletBC(V, 0.0).apply(A, b))
+        errs.append(_masked_l2_error(V, u_h, u_dipole_ex, [(0.0, 0.0)], r_min=0.35))
+
+    assert errs[1] < 2e-3
+    assert errs[1] < 0.35 * errs[0]
+
+
+def test_boundary_dirichlet_delta_and_derivatives_curved_disk():
+    """Verify Dirichlet boundary delta & tangential arc-length derivatives (n=0,1,2) against exact Poisson kernel."""
+    theta0 = 0.4
+    x0 = [float(np.cos(theta0)), float(np.sin(theta0))]
+
+    def u_dir_exact(x, y, order: int):
+        z = (x + 1j * y) * np.exp(-1j * theta0)
+        if order == 0:
+            return np.real((1.0 + z) / (1.0 - z)) / (2.0 * np.pi)
+        if order == 1:
+            return np.real(1j * z / (1.0 - z) ** 2) / np.pi
+        if order == 2:
+            return np.real(-z * (1.0 + z) / (1.0 - z) ** 3) / np.pi
+        raise ValueError(order)
+
+    sample_pts = np.array([[0.0, 0.0], [-0.2, 0.3], [-0.3, -0.4], [0.2, -0.2]])
+
+    # n=1,2 refinement convergence with Nitsche & DirichletBC(method='auto') on Bernadou deg-5 CurvedArgyrisP5
+    errs_n1, errs_n2 = [], []
+    for ms in (0.18, 0.09):
+        mesh = split_double_boundary_cells(gmsh_disk(radius=1.0, mesh_size=ms))
+        bmap = BernadouCurvedMap(mesh, CircleBoundary(radius=1.0), degree=5, tag="boundary")
+        V = FunctionSpace(mesh, create_element("CurvedArgyrisP5"), geometry_map=bmap)
+        A, b = assemble_system(V, PoissonForm())
+
+        for order, store in ((1, errs_n1), (2, errs_n2)):
+            bc = DirichletBC(V, points=x0, deriv_order=order, method="auto")
+            A_bc, b_bc = bc.apply(A, b)
+            u_h = bc.recover(solve_linear(A_bc, b_bc, preconditioner="jacobi"))
+            vals = evaluate_at_points(V, u_h, sample_pts)["values"]
+            ex = u_dir_exact(sample_pts[:, 0], sample_pts[:, 1], order)
+            store.append(float(np.max(np.abs(vals - ex))))
+
+        if ms == 0.18:
+            # Verify standalone DirichletLinearForm matches NitscheDirichletBC RHS bit-for-bit
+            bc_nit = NitscheDirichletBC(V, points=x0, deriv_order=1, penalty=20.0)
+            _, b_nit = bc_nit.build_boundary_terms()
+            b_lf = assemble_vector(V, DirichletLinearForm(points=x0, deriv_order=1, variant="nitsche", penalty=20.0))
+            assert np.allclose(b_nit, b_lf, atol=1e-13)
+
+            # Verify LagrangeMultiplierDirichletBC and PenaltyDirichletBC match Poisson kernel for n=0
+            ex0 = u_dir_exact(sample_pts[:, 0], sample_pts[:, 1], 0)
+            for bc0, pre in (
+                (NitscheDirichletBC(V, points=x0, penalty=20.0), "jacobi"),
+                (PenaltyDirichletBC(V, points=x0, penalty=1e7), "jacobi"),
+                (LagrangeMultiplierDirichletBC(V, points=x0, multiplier_order=1), None),
+            ):
+                A0, b0 = bc0.apply(A, b)
+                u0 = bc0.recover(solve_linear(A0, b0, preconditioner=pre))
+                v0 = evaluate_at_points(V, u0, sample_pts)["values"]
+                assert float(np.max(np.abs(v0 - ex0))) < 5e-3
+
+    assert errs_n1[1] < 1e-4 and errs_n1[1] < 0.05 * errs_n1[0]
+    assert errs_n2[1] < 5e-4 and errs_n2[1] < 0.05 * errs_n2[0]
+
+
+def test_boundary_neumann_delta_and_derivatives():
+    """Verify NeumannLinearForm & NeumannBC for n-th arc-length & Euclidean boundary delta derivatives."""
+    theta0 = 0.4
+    x0 = [float(np.cos(theta0)), float(np.sin(theta0))]
+
+    def u_neu_n1(x, y):
+        z = (x + 1j * y) * np.exp(-1j * theta0)
+        return np.real(1j * z / (1.0 - z)) / np.pi
+
+    sample_pts = np.array([[0.0, 0.0], [-0.2, 0.3], [-0.3, -0.4], [0.2, -0.2]])
+    ex = u_neu_n1(sample_pts[:, 0], sample_pts[:, 1])
+
+    errs = []
+    for ms in (0.20, 0.10):
+        mesh = split_double_boundary_cells(
+            gmsh_disk(radius=1.0, mesh_size=ms, boundary_split={"neu": [0], "dir": [1, 2, 3]})
+        )
+        bmap = BernadouCurvedMap(mesh, CircleBoundary(radius=1.0), degree=5, tag="boundary")
+        V = FunctionSpace(mesh, create_element("CurvedArgyrisP5"), geometry_map=bmap)
+
+        lf_neu = NeumannLinearForm(points=x0, tag="neu", deriv_order=1)
+        A, b = assemble_system(V, PoissonForm(), lf_neu)
+        bc_d = NitscheDirichletBC(V, value=u_neu_n1, tag="dir", penalty=20.0)
+        u_form = solve_linear(*bc_d.apply(A, b), preconditioner="jacobi")
+        errs.append(float(np.max(np.abs(evaluate_at_points(V, u_form, sample_pts)["values"] - ex))))
+
+        if ms == 0.20:
+            # NeumannBC must produce identical RHS and solution
+            A0, b0 = assemble_system(V, PoissonForm())
+            bc_n = NeumannBC(V, points=x0, tag="neu", deriv_order=1)
+            _, b_n = bc_n.build_boundary_terms()
+            assert np.allclose(b, b_n, atol=1e-13)
+            _, b_comb = bc_n.apply(*bc_d.apply(A0, b0))
+            assert np.allclose(b_comb, bc_d.apply(A, b)[1], atol=1e-13)
+
+    assert errs[1] < 2e-4 and errs[1] < 0.25 * errs[0]
+
+    # Straight boundary: check Euclidean 'normal' / multi_index vs Nitsche fixed-normal & 3D boundary delta
+    m_sq = structured_rectangle_tri(nx=3, ny=3)
+    V_sq = FunctionSpace(m_sq, create_element("Argyris"))
+    pt_bot = [0.45, 0.0]
+    b_nrm = assemble_vector(V_sq, NeumannLinearForm(points=pt_bot, tag="bottom", deriv_order=1, direction="normal"))
+    b_my = assemble_vector(V_sq, NeumannLinearForm(points=pt_bot, tag="bottom", weights=-1.0, multi_index=(0, 1)))
+    assert np.allclose(b_nrm, b_my, atol=1e-12)
+
+    m_tet = structured_box_tet(nx=2, ny=2, nz=2)
+    V_tet = FunctionSpace(m_tet, create_element("P1_3D"))
+    b_t3 = assemble_vector(
+        V_tet, NeumannLinearForm(points=[0.35, 0.45, 0.0], tag="boundary", deriv_order=1, direction="normal")
+    )
+    assert np.linalg.norm(b_t3) > 0.1
+    A_3, b_3 = (
+        DirichletLinearForm(points=[0.35, 0.45, 0.0], tag="boundary", variant="nitsche", multi_index=(1, 0, 0)),
+        V_tet,
+    )
+    assert np.linalg.norm(assemble_vector(V_tet, A_3)) > 0.1
+
+
+def test_delta_derivative_validation_errors():
+    """Verify clear error handling on invalid derivative/boundary/BC specifications."""
+    m = structured_rectangle_tri(nx=2, ny=2)
+    V = FunctionSpace(m, create_element("P2"))
+
+    with pytest.raises(ValueError, match="weak Dirichlet"):
+        DirichletBC(V, points=[0.5, 0.0], method="strong")
+    with pytest.raises(ValueError, match="weak Dirichlet"):
+        DirichletBC(V, points=[0.5, 0.0], method="nodal")
+    with pytest.raises(ValueError):
+        SourceLinearForm()
+    with pytest.raises(ValueError):
+        SourceLinearForm(1.0, deriv_order=1)
+    with pytest.raises(ValueError):
+        PointSourceLinearForm([0.5, 0.5], multi_index=(1, 0), direction=[1.0, 0.0]).assemble(V, np.zeros(V.n_dofs))
+    with pytest.raises(ValueError):
+        NeumannLinearForm(points=[0.5, 0.5], tag="bottom").assemble(V, np.zeros(V.n_dofs))
+
+    bc_lag_nrm = LagrangeMultiplierDirichletBC(V, points=[0.5, 0.0], deriv_order=1, direction="normal")
+    with pytest.raises(ValueError):
+        bc_lag_nrm.build_constraint_system()
+
+    m_3d = structured_box_tet(nx=1, ny=1, nz=1)
+    V_3d = FunctionSpace(m_3d, create_element("P1_3D"))
+    with pytest.raises(ValueError, match="3D surfaces"):
+        NeumannLinearForm(points=[0.4, 0.4, 0.0], tag="boundary", deriv_order=1).assemble(V_3d, np.zeros(V_3d.n_dofs))
+
+
+def test_gmsh_embed_points_on_boundary_vertices_and_curves():
+    """Verify gmsh_* generators embed interior, boundary-arc/edge, and corner/endpoint points without crashing."""
+    x_arc = (float(np.cos(0.4)), float(np.sin(0.4)))
+    m_tri = gmsh_disk(
+        radius=1.0,
+        mesh_size=0.18,
+        to_quads=False,
+        embed_points=[(1.0, 0.0, 0.03), (x_arc[0], x_arc[1], 0.03), (0.0, 0.0, 0.03)],
+    )
+    assert m_tri.cell_type == "triangle" and m_tri.n_cells > 0
+    for px, py in ((1.0, 0.0), x_arc, (0.0, 0.0)):
+        assert np.min(np.linalg.norm(m_tri.points - np.array([px, py]), axis=1)) < 1e-12
+
+    # High-order and split modes with boundary embeds & custom boundary_split
+    m_split = gmsh_disk(
+        radius=1.0,
+        mesh_size=0.2,
+        to_quads="split",
+        boundary_split={"neu": [0], "dir": [1, 2, 3]},
+        embed_points=[(x_arc[0], x_arc[1], 0.04)],
+    )
+    assert m_split.cell_type == "quad"
+    assert "neu" in m_split.facet_tags and "dir" in m_split.facet_tags
+
+    m_quad = gmsh_disk_quad(radius=1.0, mesh_size=0.2, embed_points=[(1.0, 0.0, 0.04), (x_arc[0], x_arc[1], 0.04)])
+    assert m_quad.cell_type == "quad" and m_quad.n_cells > 0
+
+    m_ell = gmsh_ellipse(
+        rx=1.5, ry=1.0, mesh_size=0.25, embed_points=[(1.5, 0.0, 0.04), (1.5 * np.cos(0.5), np.sin(0.5), 0.04)]
+    )
+    assert m_ell.n_cells > 0
+
+    m_rect = gmsh_rectangle(
+        mesh_size=0.25, embed_points=[(0.0, 0.0, 0.04), (0.5, 0.0, 0.04), (0.5, 0.5, 0.04)], to_quads="split"
+    )
+    assert m_rect.cell_type == "quad" and "bottom" in m_rect.facet_tags
+    assert np.min(np.linalg.norm(m_rect.points - np.array([0.5, 0.0]), axis=1)) < 1e-12
+
+    m_ls = gmsh_lshape(mesh_size=0.25, to_quads="split")
+    assert m_ls.cell_type == "quad" and m_ls.n_cells > 0
+
+    with pytest.raises(ValueError, match="outside"):
+        gmsh_disk(radius=1.0, mesh_size=0.2, embed_points=[(1.5, 0.0, 0.05)])
+    with pytest.raises(ValueError, match="transfinite_n"):
+        gmsh_disk(radius=1.0, mesh_size=0.2, transfinite_n=6, embed_points=[(x_arc[0], x_arc[1], 0.05)])

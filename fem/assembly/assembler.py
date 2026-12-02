@@ -67,23 +67,28 @@ def assemble_system(
             q_used = quad_order if quad_order is not None else max(2 * space.element.degree + 1, 4)
             for lf in forms:
                 if isinstance(lf, SourceLinearForm):
-                    mesh = space.mesh
-                    el = space.element
-                    q_vol = get_quadrature(el.reference_cell.name, q_used, macro=el.is_macro, macro_mode=el.macro_mode)
-                    cell_idx = np.arange(mesh.n_cells, dtype=np.int64)
-                    geom = space.geometry_map.evaluate(mesh, q_vol.points, cell_idx)
-                    tab = el.tabulate(q_vol.points, max_deriv=0, subcell_ids=q_vol.subcell_ids)
-                    basis = el.pushforward(
-                        tab,
-                        geom,
-                        mesh,
-                        cell_idx,
-                        is_affine=space.geometry_map.is_affine,
-                        geometry_map=space.geometry_map,
-                    )
-                    w_det = geom.abs_det_J * q_vol.weights[None, :]
-                    b_elem = lf.element_vectors(basis, geom.phys_pts, w_det)
-                    np.add.at(b, space.cell_dofs.ravel(), b_elem.ravel())
+                    if lf.has_volume:
+                        mesh = space.mesh
+                        el = space.element
+                        q_vol = get_quadrature(
+                            el.reference_cell.name, q_used, macro=el.is_macro, macro_mode=el.macro_mode
+                        )
+                        cell_idx = np.arange(mesh.n_cells, dtype=np.int64)
+                        geom = space.geometry_map.evaluate(mesh, q_vol.points, cell_idx)
+                        tab = el.tabulate(q_vol.points, max_deriv=0, subcell_ids=q_vol.subcell_ids)
+                        basis = el.pushforward(
+                            tab,
+                            geom,
+                            mesh,
+                            cell_idx,
+                            is_affine=space.geometry_map.is_affine,
+                            geometry_map=space.geometry_map,
+                        )
+                        w_det = geom.abs_det_J * q_vol.weights[None, :]
+                        b_elem = lf.element_vectors(basis, geom.phys_pts, w_det)
+                        np.add.at(b, space.cell_dofs.ravel(), b_elem.ravel())
+                    if lf.has_point_source:
+                        lf.assemble_point_sources(space, b, quad_order=q_used)
                 else:
                     lf.assemble(space, b, quad_order=q_used)
         return A, b
@@ -98,7 +103,7 @@ def assemble_system(
         if linear_form is not None
         else []
     )
-    source_forms = [lf for lf in forms if isinstance(lf, SourceLinearForm)]
+    source_forms = [lf for lf in forms if isinstance(lf, SourceLinearForm) and lf.has_volume]
     other_forms = [lf for lf in forms if not isinstance(lf, SourceLinearForm)]
 
     b = np.zeros(space.n_dofs, dtype=np.float64)
@@ -133,6 +138,11 @@ def assemble_system(
         shape=(space.n_dofs, space.n_dofs),
         dtype=np.float64,
     )
-    for lf in other_forms:
-        lf.assemble(space, b, quad_order=quad_order if quad_order is not None else max_q_used)
+    q_other = quad_order if quad_order is not None else max_q_used
+    for lf in forms:
+        if isinstance(lf, SourceLinearForm):
+            if lf.has_point_source:
+                lf.assemble_point_sources(space, b, quad_order=q_other)
+        else:
+            lf.assemble(space, b, quad_order=q_other)
     return A, b

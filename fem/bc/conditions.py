@@ -2,16 +2,38 @@
 
 from __future__ import annotations
 
-from typing import Callable, Union
+from typing import Callable, Sequence, Union
 
 import numpy as np
 from scipy.sparse import bmat, csc_matrix, diags, lil_matrix
 from scipy.spatial import cKDTree
 
 from fem.forms.boundary import iter_boundary_facets
-from fem.forms.linear import eval_scalar_field
+from fem.forms.linear import (
+    DirichletLinearForm,
+    NeumannLinearForm,
+    PointSourceLinearForm,
+    _unpack_boundary_delta_source,
+    assemble_boundary_delta,
+    eval_scalar_field,
+)
 
 ScalarOrFn = Union[float, int, Callable[..., np.ndarray]]
+
+
+def _bc_smooth_arg(
+    value: ScalarOrFn | PointSourceLinearForm | None, points
+) -> ScalarOrFn | PointSourceLinearForm | None:
+    """Drop default scalar 0.0 smooth field when distributional `points` are provided."""
+    if (
+        points is not None
+        and value is not None
+        and not callable(value)
+        and not isinstance(value, PointSourceLinearForm)
+    ):
+        if float(value) == 0.0:
+            return None
+    return value
 
 
 class BoundaryCondition:
@@ -397,7 +419,7 @@ class DirichletBC(BoundaryCondition):
     def __init__(
         self,
         space,
-        value: ScalarOrFn = 0.0,
+        value: ScalarOrFn | PointSourceLinearForm | None = 0.0,
         tag: str = "boundary",
         dof_types: tuple[str, ...] | list[str] | None = None,
         method: str = "auto",
@@ -407,6 +429,14 @@ class DirichletBC(BoundaryCondition):
         corner_angle_deg: float = 15.0,
         quad_order: int | None = None,
         multiplier_order: int | None = None,
+        *,
+        points: np.ndarray | Sequence[float] | Sequence[Sequence[float]] | None = None,
+        weights: float | int | Sequence[float] | np.ndarray = 1.0,
+        tol: float = 1e-9,
+        deriv_order: int | None = None,
+        multi_index: Sequence[int] | None = None,
+        direction: Sequence[float] | str | None = None,
+        normalize_direction: bool = False,
     ) -> None:
         if method not in self._VALID_METHODS:
             raise ValueError(f"Unknown DirichletBC method '{method}'. Use one of {self._VALID_METHODS}.")
@@ -417,12 +447,36 @@ class DirichletBC(BoundaryCondition):
         self.dof_types = self._DEFAULT_DOF_TYPES if dof_types is None else tuple(dof_types)
         self.bc_dofs = space.boundary_dofs(tag=tag, dof_types=self.dof_types)
 
+        has_delta = (points is not None) or isinstance(value, PointSourceLinearForm)
+        if not has_delta and (deriv_order is not None or multi_index is not None or direction is not None):
+            raise ValueError("`deriv_order`/`multi_index`/`direction` require `points` in DirichletBC.")
+
+        eff_method = method
+        if has_delta:
+            if eff_method in ("strong", "nodal"):
+                raise ValueError(
+                    "Distributional boundary data (`points` / PointSourceLinearForm) requires a weak "
+                    "Dirichlet method ('auto', 'nitsche', 'nitsche_unsymmetric', 'penalty', or 'lagrange')."
+                )
+            if eff_method == "auto":
+                eff_method = "nitsche" if space.element.max_supported_deriv >= 1 else "penalty"
+
         has_deriv_dofs = "ux" in space.element.dof_layout.vertex_dofs
         self._weak_impl = None
         self._strong_impl: PoissonHermiteBC | None = None
         self._saddle_impl: LagrangeMultiplierDirichletBC | None = None
 
-        if method == "nitsche":
+        delta_kw = dict(
+            points=points,
+            weights=weights,
+            tol=tol,
+            deriv_order=deriv_order,
+            multi_index=multi_index,
+            direction=direction,
+            normalize_direction=normalize_direction,
+        )
+
+        if eff_method == "nitsche":
             self._weak_impl = NitscheDirichletBC(
                 space,
                 value=value,
@@ -430,8 +484,9 @@ class DirichletBC(BoundaryCondition):
                 penalty=4.0 if penalty is None else penalty,
                 quad_order=quad_order,
                 symmetric=True,
+                **delta_kw,
             )
-        elif method == "nitsche_unsymmetric":
+        elif eff_method == "nitsche_unsymmetric":
             self._weak_impl = NitscheDirichletBC(
                 space,
                 value=value,
@@ -439,20 +494,26 @@ class DirichletBC(BoundaryCondition):
                 penalty=1.0 if penalty is None else penalty,
                 quad_order=quad_order,
                 symmetric=False,
+                **delta_kw,
             )
-        elif method == "penalty":
+        elif eff_method == "penalty":
             self._weak_impl = PenaltyDirichletBC(
-                space, value=value, tag=tag, penalty=1e6 if penalty is None else penalty, quad_order=quad_order
+                space,
+                value=value,
+                tag=tag,
+                penalty=1e6 if penalty is None else penalty,
+                quad_order=quad_order,
+                **delta_kw,
             )
-        elif method == "lagrange":
+        elif eff_method == "lagrange":
             self._saddle_impl = LagrangeMultiplierDirichletBC(
-                space, value=value, tag=tag, multiplier_order=multiplier_order, quad_order=quad_order
+                space, value=value, tag=tag, multiplier_order=multiplier_order, quad_order=quad_order, **delta_kw
             )
-        elif method == "strong" and dof_types is None and has_deriv_dofs:
+        elif eff_method == "strong" and dof_types is None and has_deriv_dofs:
             self._strong_impl = PoissonHermiteBC(
                 space, u_val=value, grad_val=grad_val, hess_val=hess_val, tag=tag, corner_angle_deg=corner_angle_deg
             )
-        elif method == "auto" and dof_types is None and has_deriv_dofs:
+        elif eff_method == "auto" and dof_types is None and has_deriv_dofs:
             if _can_use_strong_tangential(space, tag):
                 self._strong_impl = PoissonHermiteBC(
                     space, u_val=value, grad_val=grad_val, hess_val=hess_val, tag=tag, corner_angle_deg=corner_angle_deg
@@ -949,20 +1010,44 @@ class ClampedBC(BoundaryCondition):
 
 
 class NeumannBC(BoundaryCondition):
-    """Natural Neumann boundary flux BC: du/dn = value on `tag` (adds int_{Gamma_N} value * v ds to RHS)."""
+    """Natural Neumann boundary flux BC: du/dn = value on `tag` (including delta / n-th derivative data)."""
 
-    def __init__(self, space, value: ScalarOrFn = 0.0, tag: str = "neumann", quad_order: int | None = None) -> None:
+    def __init__(
+        self,
+        space,
+        value: ScalarOrFn | PointSourceLinearForm | None = 0.0,
+        tag: str = "neumann",
+        quad_order: int | None = None,
+        *,
+        points: np.ndarray | Sequence[float] | Sequence[Sequence[float]] | None = None,
+        weights: float | int | Sequence[float] | np.ndarray = 1.0,
+        tol: float = 1e-9,
+        deriv_order: int | None = None,
+        multi_index: Sequence[int] | None = None,
+        direction: Sequence[float] | str | None = None,
+        normalize_direction: bool = False,
+    ) -> None:
         self.space = space
         self.value = value
         self.tag = tag
         self.quad_order = quad_order
+        g_use = _bc_smooth_arg(value, points)
+        self._form = NeumannLinearForm(
+            g_use,
+            tag=tag,
+            points=points,
+            weights=weights,
+            tol=tol,
+            deriv_order=deriv_order,
+            multi_index=multi_index,
+            direction=direction,
+            normalize_direction=normalize_direction,
+        )
 
     def build_boundary_terms(self) -> tuple[csc_matrix, np.ndarray]:
-        from fem.forms.linear import NeumannLinearForm
-
         n = self.space.n_dofs
         b_n = np.zeros(n, dtype=np.float64)
-        NeumannLinearForm(self.value, tag=self.tag).assemble(self.space, b_n, quad_order=self.quad_order)
+        self._form.assemble(self.space, b_n, quad_order=self.quad_order)
         return csc_matrix((n, n), dtype=np.float64), b_n
 
     def apply(self, A: csc_matrix, b: np.ndarray) -> tuple[csc_matrix, np.ndarray]:
@@ -1060,19 +1145,24 @@ class RobinBC(BoundaryCondition):
 
 
 class NitscheDirichletBC(BoundaryCondition):
-    """Weak symmetric Nitsche Dirichlet BC u = g for 2nd-order Poisson on 2D & 3D meshes.
-
-    Avoids strong tangential nodal locking and chord-vs-circle edge bulging on Hermite / C1 elements.
-    """
+    """Weak symmetric/unsymmetric Nitsche Dirichlet BC u = g (including delta / n-th derivative data)."""
 
     def __init__(
         self,
         space,
-        value: ScalarOrFn = 0.0,
+        value: ScalarOrFn | PointSourceLinearForm | None = 0.0,
         tag: str = "boundary",
         penalty: float = 20.0,
         quad_order: int | None = None,
         symmetric: bool = True,
+        *,
+        points: np.ndarray | Sequence[float] | Sequence[Sequence[float]] | None = None,
+        weights: float | int | Sequence[float] | np.ndarray = 1.0,
+        tol: float = 1e-9,
+        deriv_order: int | None = None,
+        multi_index: Sequence[int] | None = None,
+        direction: Sequence[float] | str | None = None,
+        normalize_direction: bool = False,
     ) -> None:
         self.space = space
         self.value = value
@@ -1080,9 +1170,24 @@ class NitscheDirichletBC(BoundaryCondition):
         self.penalty = float(penalty)
         self.quad_order = quad_order
         self.symmetric = bool(symmetric)
+        g_use = _bc_smooth_arg(value, points)
+        self._rhs_form = DirichletLinearForm(
+            g_use,
+            tag=tag,
+            variant="nitsche" if self.symmetric else "nitsche_unsymmetric",
+            penalty=self.penalty,
+            penalty_scale_p2=True,
+            points=points,
+            weights=weights,
+            tol=tol,
+            deriv_order=deriv_order,
+            multi_index=multi_index,
+            direction=direction,
+            normalize_direction=normalize_direction,
+        )
 
     def build_boundary_terms(self) -> tuple[csc_matrix, np.ndarray]:
-        """Assemble symmetric Nitsche boundary matrix A_n and boundary RHS b_n."""
+        """Assemble Nitsche boundary matrix A_n and boundary RHS b_n."""
         space = self.space
         el = space.element
         if el.max_supported_deriv < 1:
@@ -1092,7 +1197,6 @@ class NitscheDirichletBC(BoundaryCondition):
         rows_list: list[np.ndarray] = []
         cols_list: list[np.ndarray] = []
         vals_list: list[np.ndarray] = []
-        b_n = np.zeros(space.n_dofs, dtype=np.float64)
 
         for batch in iter_boundary_facets(space, tag=self.tag, max_deriv=1, quad_order=self.quad_order):
             vb = batch.basis.values
@@ -1106,18 +1210,15 @@ class NitscheDirichletBC(BoundaryCondition):
                 - np.einsum("eqi,eqj,eq->eij", vb, dnb, wm)
                 + pm[:, None, None] * np.einsum("eqi,eqj,eq->eij", vb, vb, wm)
             )
-            g_vals = eval_scalar_field(self.value, batch.geom.phys_pts)
-            b_edge = sym_sign * np.einsum("eq,eqi,eq->ei", g_vals, dnb, wm) + pm[:, None] * np.einsum(
-                "eq,eqi,eq->ei", g_vals, vb, wm
-            )
 
             d_sub = batch.cell_dofs
             n_loc = d_sub.shape[1]
             rows_list.append(np.repeat(d_sub, n_loc, axis=1).ravel())
             cols_list.append(np.tile(d_sub, (1, n_loc)).ravel())
             vals_list.append(K_n.ravel())
-            np.add.at(b_n, d_sub.ravel(), b_edge.ravel())
 
+        b_n = np.zeros(space.n_dofs, dtype=np.float64)
+        self._rhs_form.assemble(space, b_n, quad_order=self.quad_order)
         return _assemble_facet_coo(space, rows_list, cols_list, vals_list), b_n
 
     build_nitsche_terms = build_boundary_terms
@@ -1135,39 +1236,65 @@ class NitscheDirichletBC(BoundaryCondition):
 
 
 class PenaltyDirichletBC(BoundaryCondition):
-    """Weak SPD penalty (Courant) Dirichlet BC: (penalty / h) * int (u - g) * v ds."""
+    """Weak SPD penalty (Courant) Dirichlet BC: (penalty / h) * int (u - g) * v ds (including delta data)."""
 
     def __init__(
-        self, space, value: ScalarOrFn = 0.0, tag: str = "boundary", penalty: float = 1e6, quad_order: int | None = None
+        self,
+        space,
+        value: ScalarOrFn | PointSourceLinearForm | None = 0.0,
+        tag: str = "boundary",
+        penalty: float = 1e6,
+        quad_order: int | None = None,
+        *,
+        points: np.ndarray | Sequence[float] | Sequence[Sequence[float]] | None = None,
+        weights: float | int | Sequence[float] | np.ndarray = 1.0,
+        tol: float = 1e-9,
+        deriv_order: int | None = None,
+        multi_index: Sequence[int] | None = None,
+        direction: Sequence[float] | str | None = None,
+        normalize_direction: bool = False,
     ) -> None:
         self.space = space
         self.value = value
         self.tag = tag
         self.penalty = float(penalty)
         self.quad_order = quad_order
+        g_use = _bc_smooth_arg(value, points)
+        self._rhs_form = DirichletLinearForm(
+            g_use,
+            tag=tag,
+            variant="penalty",
+            penalty=self.penalty,
+            penalty_scale_p2=False,
+            points=points,
+            weights=weights,
+            tol=tol,
+            deriv_order=deriv_order,
+            multi_index=multi_index,
+            direction=direction,
+            normalize_direction=normalize_direction,
+        )
 
     def build_boundary_terms(self) -> tuple[csc_matrix, np.ndarray]:
         space = self.space
         rows_list: list[np.ndarray] = []
         cols_list: list[np.ndarray] = []
         vals_list: list[np.ndarray] = []
-        b_p = np.zeros(space.n_dofs, dtype=np.float64)
 
         for batch in iter_boundary_facets(space, tag=self.tag, max_deriv=0, quad_order=self.quad_order):
             vb = batch.basis.values
             wm = batch.weights_dS
             pm = self.penalty / batch.h_facet
             K_p = pm[:, None, None] * np.einsum("eqi,eqj,eq->eij", vb, vb, wm)
-            g_vals = eval_scalar_field(self.value, batch.geom.phys_pts)
-            b_edge = pm[:, None] * np.einsum("eq,eqi,eq->ei", g_vals, vb, wm)
 
             d_sub = batch.cell_dofs
             n_loc = d_sub.shape[1]
             rows_list.append(np.repeat(d_sub, n_loc, axis=1).ravel())
             cols_list.append(np.tile(d_sub, (1, n_loc)).ravel())
             vals_list.append(K_p.ravel())
-            np.add.at(b_p, d_sub.ravel(), b_edge.ravel())
 
+        b_p = np.zeros(space.n_dofs, dtype=np.float64)
+        self._rhs_form.assemble(space, b_p, quad_order=self.quad_order)
         return _assemble_facet_coo(space, rows_list, cols_list, vals_list), b_p
 
     def apply(self, A: csc_matrix, b: np.ndarray) -> tuple[csc_matrix, np.ndarray]:
@@ -1186,17 +1313,25 @@ class LagrangeMultiplierDirichletBC(BoundaryCondition):
     """Saddle-point Lagrange multiplier (Babuska) Dirichlet BC on 2D boundary facets.
 
     Enforces int_{Gamma} mu * (u - g) ds = 0 using piecewise orthonormal Legendre
-    multipliers of degree `multiplier_order` on each boundary edge, avoiding both
-    penalty tuning and polygonal corner locking on C1/Hermite elements.
+    multipliers of degree `multiplier_order` on each boundary edge, supporting both
+    smooth data `value` and boundary delta / tangential arc-length derivative data.
     """
 
     def __init__(
         self,
         space,
-        value: ScalarOrFn = 0.0,
+        value: ScalarOrFn | PointSourceLinearForm | None = 0.0,
         tag: str = "boundary",
         multiplier_order: int | None = None,
         quad_order: int | None = None,
+        *,
+        points: np.ndarray | Sequence[float] | Sequence[Sequence[float]] | None = None,
+        weights: float | int | Sequence[float] | np.ndarray = 1.0,
+        tol: float = 1e-9,
+        deriv_order: int | None = None,
+        multi_index: Sequence[int] | None = None,
+        direction: Sequence[float] | str | None = None,
+        normalize_direction: bool = False,
     ) -> None:
         if space.mesh.dim != 2:
             raise NotImplementedError("LagrangeMultiplierDirichletBC currently supports 2D meshes.")
@@ -1209,6 +1344,20 @@ class LagrangeMultiplierDirichletBC(BoundaryCondition):
         if self.multiplier_order < 0:
             raise ValueError(f"multiplier_order must be >= 0, got {self.multiplier_order}.")
         self.quad_order = quad_order
+
+        g_use = _bc_smooth_arg(value, points)
+        (
+            self._g_smooth,
+            self._delta_points,
+            self._delta_weights,
+            self._delta_tol,
+            self._delta_deriv_order,
+            self._delta_multi_index,
+            self._delta_direction,
+            self._delta_normalize_direction,
+        ) = _unpack_boundary_delta_source(
+            g_use, points, weights, tol, deriv_order, multi_index, direction, normalize_direction
+        )
 
     def build_constraint_system(self) -> tuple[csc_matrix, np.ndarray]:
         """Build boundary coupling matrix B (n_lam, n_dofs) and RHS d (n_lam,)."""
@@ -1240,10 +1389,7 @@ class LagrangeMultiplierDirichletBC(BoundaryCondition):
 
             vb = batch.basis.values
             wm = batch.weights_dS
-            g_vals = eval_scalar_field(self.value, batch.geom.phys_pts)
-
             B_loc = -np.einsum("mq,eqj,eq->emj", mu, vb, wm)
-            d_loc = -np.einsum("mq,eq,eq->em", mu, g_vals, wm)
 
             slots = np.array([edge_to_slot[int(f)] for f in batch.facet_ids], dtype=np.int64)
             lam_ids = slots[:, None] * n_m + np.arange(n_m, dtype=np.int64)[None, :]
@@ -1253,7 +1399,31 @@ class LagrangeMultiplierDirichletBC(BoundaryCondition):
             rows_list.append(np.repeat(lam_ids, n_loc, axis=1).ravel())
             cols_list.append(np.tile(d_sub, (1, n_m)).ravel())
             vals_list.append(B_loc.ravel())
-            np.add.at(d_rhs, lam_ids.ravel(), d_loc.ravel())
+
+            if self._g_smooth is not None:
+                g_vals = eval_scalar_field(self._g_smooth, batch.geom.phys_pts)
+                d_loc = -np.einsum("mq,eq,eq->em", mu, g_vals, wm)
+                np.add.at(d_rhs, lam_ids.ravel(), d_loc.ravel())
+
+        if self._delta_points is not None and self._delta_weights is not None:
+            facet_dof_map = {
+                int(edge_id): slot * n_m + np.arange(n_m, dtype=np.int64) for edge_id, slot in edge_to_slot.items()
+            }
+            assemble_boundary_delta(
+                space,
+                d_rhs,
+                tag=self.tag,
+                points=self._delta_points,
+                weights=self._delta_weights,
+                tol=self._delta_tol,
+                deriv_order=self._delta_deriv_order,
+                multi_index=self._delta_multi_index,
+                direction=self._delta_direction,
+                normalize_direction=self._delta_normalize_direction,
+                mode="multiplier",
+                facet_dof_map=facet_dof_map,
+                multiplier_order=self.multiplier_order,
+            )
 
         B = csc_matrix(
             (np.concatenate(vals_list), (np.concatenate(rows_list), np.concatenate(cols_list))),

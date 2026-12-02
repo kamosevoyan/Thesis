@@ -5,6 +5,7 @@ from fem.forms.boundary import BoundaryFacetBatch, iter_boundary_facets
 from fem.forms.dg import DGPoissonSIPGForm
 from fem.forms.linear import (
     BendingMomentLinearForm,
+    DirichletLinearForm,
     LinearForm,
     NeumannLinearForm,
     PointSourceLinearForm,
@@ -21,6 +22,7 @@ __all__ = [
     "LinearForm",
     "SourceLinearForm",
     "NeumannLinearForm",
+    "DirichletLinearForm",
     "BendingMomentLinearForm",
     "PointSourceLinearForm",
     "DGPoissonSIPGForm",

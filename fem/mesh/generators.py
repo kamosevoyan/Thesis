@@ -220,6 +220,121 @@ def _extract_gmsh_2d_mesh(
     )
 
 
+def _dedup_embed_points(
+    embed_points: list[tuple[float, float, float]] | None, tol: float = 1e-11
+) -> list[tuple[float, float, float]]:
+    """Deduplicate (x, y, h_loc) entries keeping the tightest local mesh size."""
+    if not embed_points:
+        return []
+    merged: list[tuple[float, float, float]] = []
+    for raw in embed_points:
+        px, py, h_loc = float(raw[0]), float(raw[1]), float(raw[2])
+        if h_loc <= 0.0:
+            raise ValueError(f"Embedded point mesh size h_loc must be > 0, got {h_loc}.")
+        for idx, (ex, ey, eh) in enumerate(merged):
+            if np.hypot(px - ex, py - ey) <= tol:
+                merged[idx] = (ex, ey, min(eh, h_loc))
+                break
+        else:
+            merged.append((px, py, h_loc))
+    return merged
+
+
+def _build_conic_gmsh_surface(
+    gmsh,
+    xc: float,
+    yc: float,
+    rx: float,
+    ry: float,
+    mesh_size: float,
+    embed_points: list[tuple[float, float, float]] | None,
+) -> tuple[int, list[list[int]], list[int], dict[int, float]]:
+    """Build conic (circle/ellipse) Gmsh plane surface handling interior, vertex, and boundary embeds."""
+    scale = max(float(rx), float(ry), 1.0)
+    is_circle = abs(rx - ry) <= 1e-13 * scale
+    c_size = float(mesh_size)
+    corner_sizes = [float(mesh_size)] * 4
+    quad_splits: list[list[tuple[float, float, float, float]]] = [[] for _ in range(4)]
+    interior_coords: list[tuple[float, float, float]] = []
+    embed_center = False
+
+    for px, py, h_loc in _dedup_embed_points(embed_points, tol=1e-11 * scale):
+        dx = px - xc
+        dy = py - yc
+        if np.hypot(dx, dy) <= 1e-11 * scale:
+            c_size = min(c_size, h_loc)
+            embed_center = True
+            continue
+        rn = float(np.hypot(dx / rx, dy / ry))
+        if rn > 1.0 + 1e-8:
+            raise ValueError(f"Embedded point ({px}, {py}) lies outside conic boundary (r_norm={rn:.6f} > 1).")
+        if abs(rn - 1.0) <= 1e-8:
+            theta = float(np.arctan2(dy / ry, dx / rx) % (2.0 * np.pi))
+            if abs(theta - 2.0 * np.pi) <= 1e-9:
+                theta = 0.0
+            q_near = int(np.round(theta / (0.5 * np.pi))) % 4
+            ang_diff = abs(((theta - q_near * 0.5 * np.pi + np.pi) % (2.0 * np.pi)) - np.pi)
+            if ang_diff <= 1e-9:
+                corner_sizes[q_near] = min(corner_sizes[q_near], h_loc)
+            else:
+                q_arc = min(3, int(theta // (0.5 * np.pi)))
+                quad_splits[q_arc].append(
+                    (theta, float(xc + rx * np.cos(theta)), float(yc + ry * np.sin(theta)), h_loc)
+                )
+        else:
+            interior_coords.append((px, py, h_loc))
+
+    c = gmsh.model.geo.addPoint(xc, yc, 0.0, c_size)
+    p_base = [
+        gmsh.model.geo.addPoint(xc + rx, yc, 0.0, corner_sizes[0]),
+        gmsh.model.geo.addPoint(xc, yc + ry, 0.0, corner_sizes[1]),
+        gmsh.model.geo.addPoint(xc - rx, yc, 0.0, corner_sizes[2]),
+        gmsh.model.geo.addPoint(xc, yc - ry, 0.0, corner_sizes[3]),
+    ]
+    size_overrides: dict[int, float] = {}
+    if c_size != mesh_size:
+        size_overrides[c] = c_size
+    for q in range(4):
+        if corner_sizes[q] != mesh_size:
+            size_overrides[p_base[q]] = corner_sizes[q]
+
+    maj_pt = p_base[0] if rx >= ry else p_base[1]
+    arc_chains: list[list[int]] = []
+    for q in range(4):
+        pts_q = [p_base[q]]
+        for _, bx, by, bh in sorted(quad_splits[q], key=lambda item: item[0]):
+            bp = gmsh.model.geo.addPoint(bx, by, 0.0, bh)
+            size_overrides[bp] = bh
+            pts_q.append(bp)
+        pts_q.append(p_base[(q + 1) % 4])
+        chain: list[int] = []
+        for a_pt, b_pt in zip(pts_q[:-1], pts_q[1:]):
+            if is_circle:
+                chain.append(gmsh.model.geo.addCircleArc(a_pt, c, b_pt))
+            else:
+                chain.append(gmsh.model.geo.addEllipseArc(a_pt, c, maj_pt, b_pt))
+        arc_chains.append(chain)
+
+    loop = gmsh.model.geo.addCurveLoop([crv for ch in arc_chains for crv in ch])
+    plane = gmsh.model.geo.addPlaneSurface([loop])
+
+    interior_tags: list[int] = [c] if embed_center else []
+    for ix, iy, ih in interior_coords:
+        ipt = gmsh.model.geo.addPoint(ix, iy, 0.0, ih)
+        size_overrides[ipt] = ih
+        interior_tags.append(ipt)
+
+    return plane, arc_chains, interior_tags, size_overrides
+
+
+def _finalize_gmsh_embeds(gmsh, plane: int, interior_tags: list[int], size_overrides: dict[int, float]) -> None:
+    """Apply post-synchronize point sizes and surface-embed strictly interior points."""
+    for pt_tag, h_loc in size_overrides.items():
+        gmsh.model.mesh.setSize([(0, pt_tag)], h_loc)
+    if interior_tags:
+        gmsh.model.mesh.embed(0, interior_tags, 2, plane)
+
+
 def gmsh_disk(
     radius: float = 1.0,
     mesh_size: float = 0.2,
@@ -229,7 +344,7 @@ def gmsh_disk(
     embed_points: list[tuple[float, float, float]] | None = None,
     to_quads: bool | str = False,
 ) -> Mesh:
-    """Generate a triangular (or recombined quad) disk mesh centered at origin using Gmsh.
+    """Generate a triangular (or recombined/split quad) disk mesh centered at origin using Gmsh.
 
     Parameters
     ----------
@@ -237,9 +352,9 @@ def gmsh_disk(
         Map tag names to subsets of quarter-circle arc indices in {0, 1, 2, 3}.
         Default labels all 4 arcs as "outer".
     embed_points : list of (x, y, local_size), optional
-        Interior points embedded as mesh vertices with local target element size.
-    recombine : bool, optional
-        If True, recombines triangles into quadrilaterals (cell_type="quad"). Default False.
+        Points (interior, boundary arc points, or arc endpoints) with local target element size.
+    to_quads : bool or {"recombine", "split"}, optional
+        If True/"recombine", recombines into quads in Gmsh; if "split", splits triangles into quads.
     """
     import gmsh
 
@@ -251,41 +366,21 @@ def gmsh_disk(
         gmsh.option.setNumber("General.Terminal", 0)
         gmsh.model.add("disk")
 
-        c = gmsh.model.geo.addPoint(0.0, 0.0, 0.0, mesh_size)
-        p0 = gmsh.model.geo.addPoint(radius, 0.0, 0.0, mesh_size)
-        p1 = gmsh.model.geo.addPoint(0.0, radius, 0.0, mesh_size)
-        p2 = gmsh.model.geo.addPoint(-radius, 0.0, 0.0, mesh_size)
-        p3 = gmsh.model.geo.addPoint(0.0, -radius, 0.0, mesh_size)
-
-        arcs = [
-            gmsh.model.geo.addCircleArc(p0, c, p1),
-            gmsh.model.geo.addCircleArc(p1, c, p2),
-            gmsh.model.geo.addCircleArc(p2, c, p3),
-            gmsh.model.geo.addCircleArc(p3, c, p0),
-        ]
-        loop = gmsh.model.geo.addCurveLoop(arcs)
-        plane = gmsh.model.geo.addPlaneSurface([loop])
-
-        embed_entries: list[tuple[int, float]] = []
-        if embed_points is not None:
-            for px, py, h_loc in embed_points:
-                if np.hypot(px, py) < 1e-12:
-                    embed_entries.append((c, float(h_loc)))
-                else:
-                    pt_tag = gmsh.model.geo.addPoint(float(px), float(py), 0.0, float(h_loc))
-                    embed_entries.append((pt_tag, float(h_loc)))
+        plane, arc_chains, interior_tags, size_overrides = _build_conic_gmsh_surface(
+            gmsh, 0.0, 0.0, float(radius), float(radius), float(mesh_size), embed_points
+        )
+        all_arcs = [crv for ch in arc_chains for crv in ch]
+        if transfinite_n is not None and len(all_arcs) != 4:
+            raise ValueError("`transfinite_n` structured meshing is incompatible with boundary `embed_points`.")
 
         gmsh.model.geo.synchronize()
 
         if transfinite_n is not None:
-            for arc in arcs:
+            for arc in all_arcs:
                 gmsh.model.mesh.setTransfiniteCurve(arc, transfinite_n)
             gmsh.model.mesh.setTransfiniteSurface(plane)
 
-        if embed_entries:
-            for pt_tag, h_loc in embed_entries:
-                gmsh.model.mesh.setSize([(0, pt_tag)], h_loc)
-            gmsh.model.mesh.embed(0, [pt for pt, _ in embed_entries], 2, plane)
+        _finalize_gmsh_embeds(gmsh, plane, interior_tags, size_overrides)
 
         use_recombine = to_quads is True or to_quads == "recombine"
         use_split = to_quads == "split"
@@ -294,7 +389,7 @@ def gmsh_disk(
             gmsh.option.setNumber("Mesh.RecombinationAlgorithm", 1)
 
         curve_groups = {
-            name: gmsh.model.addPhysicalGroup(1, [arcs[i] for i in idxs], name=name)
+            name: gmsh.model.addPhysicalGroup(1, [crv for i in idxs for crv in arc_chains[i]], name=name)
             for name, idxs in boundary_split.items()
         }
         surf_group = gmsh.model.addPhysicalGroup(2, [plane], name="surface")
@@ -310,7 +405,7 @@ def gmsh_disk(
         if use_split:
             mesh = mesh.to_quads()
             # Project newly inserted chord midpoints onto exact circle of radius `radius`
-            bv = mesh.boundary_vertices("outer")
+            bv = mesh.boundary_vertices("boundary")
             norms = np.linalg.norm(mesh.points[bv], axis=1, keepdims=True)
             mesh.points[bv] = mesh.points[bv] * (radius / np.where(norms > 0, norms, 1.0))
         return mesh
@@ -429,46 +524,26 @@ def gmsh_disk_quad(
             }
             surf_group = gmsh.model.addPhysicalGroup(2, surfs, name="surface")
         else:
-            c = gmsh.model.geo.addPoint(xc, yc, 0.0, mesh_size)
-            p0 = gmsh.model.geo.addPoint(xc + radius, yc, 0.0, mesh_size)
-            p1 = gmsh.model.geo.addPoint(xc, yc + radius, 0.0, mesh_size)
-            p2 = gmsh.model.geo.addPoint(xc - radius, yc, 0.0, mesh_size)
-            p3 = gmsh.model.geo.addPoint(xc, yc - radius, 0.0, mesh_size)
-
-            arcs = [
-                gmsh.model.geo.addCircleArc(p0, c, p1),
-                gmsh.model.geo.addCircleArc(p1, c, p2),
-                gmsh.model.geo.addCircleArc(p2, c, p3),
-                gmsh.model.geo.addCircleArc(p3, c, p0),
-            ]
-            loop = gmsh.model.geo.addCurveLoop(arcs)
-            plane = gmsh.model.geo.addPlaneSurface([loop])
-
-            embed_entries: list[tuple[int, float]] = []
-            if embed_points is not None:
-                for px, py, h_loc in embed_points:
-                    if np.hypot(px - xc, py - yc) < 1e-12:
-                        embed_entries.append((c, float(h_loc)))
-                    else:
-                        pt_tag = gmsh.model.geo.addPoint(float(px), float(py), 0.0, float(h_loc))
-                        embed_entries.append((pt_tag, float(h_loc)))
+            plane, arc_chains, interior_tags, size_overrides = _build_conic_gmsh_surface(
+                gmsh, float(xc), float(yc), float(radius), float(radius), float(mesh_size), embed_points
+            )
+            all_arcs = [crv for ch in arc_chains for crv in ch]
+            if transfinite_n is not None and len(all_arcs) != 4:
+                raise ValueError("`transfinite_n` structured meshing is incompatible with boundary `embed_points`.")
 
             gmsh.model.geo.synchronize()
 
             if transfinite_n is not None:
-                for arc in arcs:
+                for arc in all_arcs:
                     gmsh.model.mesh.setTransfiniteCurve(arc, transfinite_n)
 
-            if embed_entries:
-                for pt_tag, h_loc in embed_entries:
-                    gmsh.model.mesh.setSize([(0, pt_tag)], h_loc)
-                gmsh.model.mesh.embed(0, [pt for pt, _ in embed_entries], 2, plane)
+            _finalize_gmsh_embeds(gmsh, plane, interior_tags, size_overrides)
 
             gmsh.model.mesh.setRecombine(2, plane)
             gmsh.option.setNumber("Mesh.RecombinationAlgorithm", recombination_algorithm)
 
             curve_groups = {
-                name: gmsh.model.addPhysicalGroup(1, [arcs[i] for i in idxs], name=name)
+                name: gmsh.model.addPhysicalGroup(1, [crv for i in idxs for crv in arc_chains[i]], name=name)
                 for name, idxs in boundary_split.items()
             }
             surf_group = gmsh.model.addPhysicalGroup(2, [plane], name="surface")
@@ -491,71 +566,96 @@ def gmsh_rectangle(
     mesh_size: float = 0.2,
     recombine: bool = False,
     embed_points: list[tuple[float, float, float]] | None = None,
-    to_quads: bool = False,
+    to_quads: bool | str = False,
 ) -> Mesh:
-    """Generate a 2D unstructured/recombined mesh on a rectangle using Gmsh."""
+    """Generate a 2D unstructured/recombined/split mesh on a rectangle using Gmsh."""
     import gmsh
 
-    x0, x1 = x_bounds
-    y0, y1 = y_bounds
+    x0, x1 = float(x_bounds[0]), float(x_bounds[1])
+    y0, y1 = float(y_bounds[0]), float(y_bounds[1])
+    dx_b, dy_b = x1 - x0, y1 - y0
+    tol = 1e-9 * max(abs(dx_b), abs(dy_b), 1.0)
+
+    corner_coords = [(x0, y0), (x1, y0), (x1, y1), (x0, y1)]
+    corner_sizes = [float(mesh_size)] * 4
+    edge_splits: list[list[tuple[float, float, float, float]]] = [[] for _ in range(4)]
+    interior_coords: list[tuple[float, float, float]] = []
+
+    for px, py, h_loc in _dedup_embed_points(embed_points, tol=1e-11 * max(dx_b, dy_b, 1.0)):
+        if px < x0 - tol or px > x1 + tol or py < y0 - tol or py > y1 + tol:
+            raise ValueError(f"Embedded point ({px}, {py}) lies outside rectangle [{x0}, {x1}] x [{y0}, {y1}].")
+        hit_corner = False
+        for ci, (cx, cy) in enumerate(corner_coords):
+            if np.hypot(px - cx, py - cy) <= tol:
+                corner_sizes[ci] = min(corner_sizes[ci], h_loc)
+                hit_corner = True
+                break
+        if hit_corner:
+            continue
+        if abs(py - y0) <= tol:
+            edge_splits[0].append(((px - x0) / dx_b, px, y0, h_loc))
+        elif abs(px - x1) <= tol:
+            edge_splits[1].append(((py - y0) / dy_b, x1, py, h_loc))
+        elif abs(py - y1) <= tol:
+            edge_splits[2].append(((x1 - px) / dx_b, px, y1, h_loc))
+        elif abs(px - x0) <= tol:
+            edge_splits[3].append(((y1 - py) / dy_b, x0, py, h_loc))
+        else:
+            interior_coords.append((px, py, h_loc))
+
     gmsh.initialize()
     try:
         gmsh.option.setNumber("General.Terminal", 0)
         gmsh.model.add("rectangle")
 
-        p0 = gmsh.model.geo.addPoint(x0, y0, 0.0, mesh_size)
-        p1 = gmsh.model.geo.addPoint(x1, y0, 0.0, mesh_size)
-        p2 = gmsh.model.geo.addPoint(x1, y1, 0.0, mesh_size)
-        p3 = gmsh.model.geo.addPoint(x0, y1, 0.0, mesh_size)
+        p_base = [gmsh.model.geo.addPoint(cx, cy, 0.0, corner_sizes[ci]) for ci, (cx, cy) in enumerate(corner_coords)]
+        size_overrides: dict[int, float] = {
+            p_base[ci]: corner_sizes[ci] for ci in range(4) if corner_sizes[ci] != mesh_size
+        }
+        edge_chains: list[list[int]] = []
+        for ei in range(4):
+            pts_e = [p_base[ei]]
+            for _, bx, by, bh in sorted(edge_splits[ei], key=lambda item: item[0]):
+                bp = gmsh.model.geo.addPoint(bx, by, 0.0, bh)
+                size_overrides[bp] = bh
+                pts_e.append(bp)
+            pts_e.append(p_base[(ei + 1) % 4])
+            edge_chains.append([gmsh.model.geo.addLine(a_pt, b_pt) for a_pt, b_pt in zip(pts_e[:-1], pts_e[1:])])
 
-        l_bot = gmsh.model.geo.addLine(p0, p1)
-        l_right = gmsh.model.geo.addLine(p1, p2)
-        l_top = gmsh.model.geo.addLine(p2, p3)
-        l_left = gmsh.model.geo.addLine(p3, p0)
-
-        loop = gmsh.model.geo.addCurveLoop([l_bot, l_right, l_top, l_left])
+        loop = gmsh.model.geo.addCurveLoop([ln for ch in edge_chains for ln in ch])
         plane = gmsh.model.geo.addPlaneSurface([loop])
 
-        embed_entries: list[tuple[int, float]] = []
-        if embed_points is not None:
-            for px, py, h_loc in embed_points:
-                pt_tag = gmsh.model.geo.addPoint(float(px), float(py), 0.0, float(h_loc))
-                embed_entries.append((pt_tag, float(h_loc)))
+        interior_tags: list[int] = []
+        for ix, iy, ih in interior_coords:
+            ipt = gmsh.model.geo.addPoint(ix, iy, 0.0, ih)
+            size_overrides[ipt] = ih
+            interior_tags.append(ipt)
 
         gmsh.model.geo.synchronize()
 
-        if recombine:
+        use_recombine = recombine or (to_quads is True) or (to_quads == "recombine")
+        use_split = to_quads == "split"
+        if use_recombine:
             gmsh.model.mesh.setRecombine(2, plane)
 
-        if embed_entries:
-            for pt_tag, h_loc in embed_entries:
-                gmsh.model.mesh.setSize([(0, pt_tag)], h_loc)
-            gmsh.model.mesh.embed(0, [pt for pt, _ in embed_entries], 2, plane)
+        _finalize_gmsh_embeds(gmsh, plane, interior_tags, size_overrides)
 
         curve_groups = {
-            "bottom": gmsh.model.addPhysicalGroup(1, [l_bot], name="bottom"),
-            "right": gmsh.model.addPhysicalGroup(1, [l_right], name="right"),
-            "top": gmsh.model.addPhysicalGroup(1, [l_top], name="top"),
-            "left": gmsh.model.addPhysicalGroup(1, [l_left], name="left"),
+            name: gmsh.model.addPhysicalGroup(1, edge_chains[idx], name=name)
+            for idx, name in enumerate(("bottom", "right", "top", "left"))
         }
         surf_group = gmsh.model.addPhysicalGroup(2, [plane], name="surface")
 
         gmsh.model.mesh.generate(2)
-        mesh = _extract_gmsh_2d_mesh(curve_groups, surf_group, order=1, recombine=recombine)
-        if to_quads:
+        mesh = _extract_gmsh_2d_mesh(curve_groups, surf_group, order=1, recombine=use_recombine)
+        if use_split:
             mesh = mesh.to_quads()
-            # Project newly inserted chord midpoints onto exact ellipse (x/rx)^2 + (y/ry)^2 = 1
-            bv = mesh.boundary_vertices("outer")
-            bx, by = mesh.points[bv, 0], mesh.points[bv, 1]
-            scale = 1.0 / np.sqrt((bx / rx) ** 2 + (by / ry) ** 2)
-            mesh.points[bv, 0] = bx * scale
-            mesh.points[bv, 1] = by * scale
         return mesh
     finally:
         gmsh.finalize()
 
 
-def gmsh_lshape(mesh_size: float = 0.15, recombine: bool = False, to_quads: bool = False) -> Mesh:
+def gmsh_lshape(mesh_size: float = 0.15, recombine: bool = False, to_quads: bool | str = False) -> Mesh:
     r"""Generate an L-shaped domain [0,2]^2 \ (1,2]^2 using Gmsh (optionally as quads)."""
     import gmsh
 
@@ -570,7 +670,7 @@ def gmsh_lshape(mesh_size: float = 0.15, recombine: bool = False, to_quads: bool
         plane = gmsh.model.geo.addPlaneSurface([loop])
         gmsh.model.geo.synchronize()
 
-        use_recombine = to_quads is True or to_quads == "recombine"
+        use_recombine = recombine or (to_quads is True) or (to_quads == "recombine")
         use_split = to_quads == "split"
         if use_recombine:
             gmsh.model.mesh.setRecombine(2, plane)
@@ -579,15 +679,9 @@ def gmsh_lshape(mesh_size: float = 0.15, recombine: bool = False, to_quads: bool
         curve_groups = {"outer": gmsh.model.addPhysicalGroup(1, lines, name="outer")}
         surf_group = gmsh.model.addPhysicalGroup(2, [plane], name="surface")
         gmsh.model.mesh.generate(2)
-        mesh = _extract_gmsh_2d_mesh(curve_groups, surf_group, order=1, recombine=recombine)
-        if to_quads:
+        mesh = _extract_gmsh_2d_mesh(curve_groups, surf_group, order=1, recombine=use_recombine)
+        if use_split:
             mesh = mesh.to_quads()
-            # Project newly inserted chord midpoints onto exact ellipse (x/rx)^2 + (y/ry)^2 = 1
-            bv = mesh.boundary_vertices("outer")
-            bx, by = mesh.points[bv, 0], mesh.points[bv, 1]
-            scale = 1.0 / np.sqrt((bx / rx) ** 2 + (by / ry) ** 2)
-            mesh.points[bv, 0] = bx * scale
-            mesh.points[bv, 1] = by * scale
         return mesh
     finally:
         gmsh.finalize()
@@ -684,41 +778,21 @@ def gmsh_ellipse(
         gmsh.option.setNumber("General.Terminal", 0)
         gmsh.model.add("ellipse")
 
-        c = gmsh.model.geo.addPoint(0.0, 0.0, 0.0, mesh_size)
-        p0 = gmsh.model.geo.addPoint(rx, 0.0, 0.0, mesh_size)
-        p1 = gmsh.model.geo.addPoint(0.0, ry, 0.0, mesh_size)
-        p2 = gmsh.model.geo.addPoint(-rx, 0.0, 0.0, mesh_size)
-        p3 = gmsh.model.geo.addPoint(0.0, -ry, 0.0, mesh_size)
-
-        arcs = [
-            gmsh.model.geo.addEllipseArc(p0, c, p0 if rx >= ry else p1, p1),
-            gmsh.model.geo.addEllipseArc(p1, c, p2 if rx >= ry else p1, p2),
-            gmsh.model.geo.addEllipseArc(p2, c, p2 if rx >= ry else p3, p3),
-            gmsh.model.geo.addEllipseArc(p3, c, p0 if rx >= ry else p3, p0),
-        ]
-        loop = gmsh.model.geo.addCurveLoop(arcs)
-        plane = gmsh.model.geo.addPlaneSurface([loop])
-
-        embed_entries: list[tuple[int, float]] = []
-        if embed_points is not None:
-            for px, py, h_loc in embed_points:
-                if np.hypot(px, py) < 1e-12:
-                    embed_entries.append((c, float(h_loc)))
-                else:
-                    pt_tag = gmsh.model.geo.addPoint(float(px), float(py), 0.0, float(h_loc))
-                    embed_entries.append((pt_tag, float(h_loc)))
+        plane, arc_chains, interior_tags, size_overrides = _build_conic_gmsh_surface(
+            gmsh, 0.0, 0.0, float(rx), float(ry), float(mesh_size), embed_points
+        )
+        all_arcs = [crv for ch in arc_chains for crv in ch]
+        if transfinite_n is not None and len(all_arcs) != 4:
+            raise ValueError("`transfinite_n` structured meshing is incompatible with boundary `embed_points`.")
 
         gmsh.model.geo.synchronize()
 
         if transfinite_n is not None:
-            for arc in arcs:
+            for arc in all_arcs:
                 gmsh.model.mesh.setTransfiniteCurve(arc, transfinite_n)
             gmsh.model.mesh.setTransfiniteSurface(plane)
 
-        if embed_entries:
-            for pt_tag, h_loc in embed_entries:
-                gmsh.model.mesh.setSize([(0, pt_tag)], h_loc)
-            gmsh.model.mesh.embed(0, [pt for pt, _ in embed_entries], 2, plane)
+        _finalize_gmsh_embeds(gmsh, plane, interior_tags, size_overrides)
 
         use_recombine = to_quads is True or to_quads == "recombine"
         use_split = to_quads == "split"
@@ -726,14 +800,14 @@ def gmsh_ellipse(
             gmsh.model.mesh.setRecombine(2, plane)
             gmsh.option.setNumber("Mesh.RecombinationAlgorithm", 1)
 
-        curve_groups = {"outer": gmsh.model.addPhysicalGroup(1, arcs, name="outer")}
+        curve_groups = {"outer": gmsh.model.addPhysicalGroup(1, all_arcs, name="outer")}
         surf_group = gmsh.model.addPhysicalGroup(2, [plane], name="surface")
         gmsh.model.mesh.generate(2)
         mesh = _extract_gmsh_2d_mesh(curve_groups, surf_group, order=1, recombine=use_recombine)
         if use_split:
             mesh = mesh.to_quads()
             # Project newly inserted chord midpoints onto exact ellipse (x/rx)^2 + (y/ry)^2 = 1
-            bv = mesh.boundary_vertices("outer")
+            bv = mesh.boundary_vertices("boundary")
             bx, by = mesh.points[bv, 0], mesh.points[bv, 1]
             scale = 1.0 / np.sqrt((bx / rx) ** 2 + (by / ry) ** 2)
             mesh.points[bv, 0] = bx * scale

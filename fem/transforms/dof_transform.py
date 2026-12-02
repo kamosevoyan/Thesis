@@ -507,6 +507,360 @@ def kirby_heptic_M(mesh, cell_indices: np.ndarray) -> np.ndarray:
     return np.swapaxes(V, -1, -2)
 
 
+def _jet_block_fwd(J: np.ndarray, order: int) -> np.ndarray:
+    """Return `(N_c, order+1, order+1)` matrix pushing physical order-`m` derivatives to reference ones.
+
+    Derivative ordering follows `dx^a dy^(order-a)` for `a = order, order-1, ..., 0`.
+    """
+    n_c = J.shape[0]
+    if order == 0:
+        return np.ones((n_c, 1, 1), dtype=np.float64)
+    p0 = np.stack([J[..., 0, 0], J[..., 1, 0]], axis=-1)
+    p1 = np.stack([J[..., 0, 1], J[..., 1, 1]], axis=-1)
+
+    def _mul(poly: np.ndarray, lin: np.ndarray) -> np.ndarray:
+        res = np.zeros((n_c, poly.shape[1] + 1), dtype=np.float64)
+        res[:, :-1] += poly * lin[:, 0:1]
+        res[:, 1:] += poly * lin[:, 1:2]
+        return res
+
+    pow0 = [np.ones((n_c, 1), dtype=np.float64)]
+    pow1 = [np.ones((n_c, 1), dtype=np.float64)]
+    for _ in range(order):
+        pow0.append(_mul(pow0[-1], p0))
+        pow1.append(_mul(pow1[-1], p1))
+
+    out = np.empty((n_c, order + 1, order + 1), dtype=np.float64)
+    for r in range(order + 1):
+        a = order - r
+        b = r
+        prod = np.zeros((n_c, order + 1), dtype=np.float64)
+        for i in range(a + 1):
+            prod[:, i : i + b + 1] += pow0[a][:, i : i + 1] * pow1[b]
+        out[:, r, :] = prod
+    return out
+
+
+def _dir_deriv_weights(vecs_a: np.ndarray, k_a: int, vecs_b: np.ndarray | None = None, k_b: int = 0) -> np.ndarray:
+    """Return `(N_c, k_a + k_b + 1)` weights for `D^(k_a+k_b)[a^k_a, b^k_b]` in `[x^m, ..., y^m]` order."""
+    n_c = vecs_a.shape[0]
+    poly = np.ones((n_c, 1), dtype=np.float64)
+    for vec, count in ((vecs_a, k_a), (vecs_b, k_b)):
+        if vec is None or count == 0:
+            continue
+        for _ in range(count):
+            nxt = np.zeros((n_c, poly.shape[1] + 1), dtype=np.float64)
+            nxt[:, :-1] += poly * vec[:, 0:1]
+            nxt[:, 1:] += poly * vec[:, 1:2]
+            poly = nxt
+    return poly
+
+
+def _eval_1d_poly_ders(C: np.ndarray, s_vals: np.ndarray, deriv: int) -> np.ndarray:
+    """Evaluate 1D derivative `deriv` of monomial basis coeff matrix `C (N_dof, deg+1)` at `s_vals`."""
+    s = np.asarray(s_vals, dtype=np.float64)
+    deg = C.shape[1] - 1
+    cols = []
+    for m in range(deg + 1):
+        if m < deriv:
+            cols.append(np.zeros_like(s))
+        else:
+            factor = 1.0
+            for j in range(deriv):
+                factor *= m - j
+            cols.append(factor * (s ** (m - deriv)))
+    B = np.stack(cols, axis=1)
+    return B @ C.T
+
+
+def _solve_1d_piecewise_spline(deg: int, s_mid: float, continuity: int, functionals) -> np.ndarray:
+    """Solve exact 2-piece 1D spline `[0, s_mid] U [s_mid, 1]` -> `(2, n_dof, deg+1)` float64."""
+    import sympy as sp
+
+    s = sp.Symbol("s")
+    n_p = deg + 1
+    n_tot = 2 * n_p
+    half = sp.Rational(1, 2) if abs(s_mid - 0.5) < 1e-14 else sp.nsimplify(s_mid)
+    V = sp.zeros(n_tot, n_tot)
+    # First `continuity + 1` columns enforce C^r continuity at `half`
+    for m in range(n_p):
+        p0 = s**m
+        for c in range(continuity + 1):
+            val = p0.diff(s, c).subs(s, half)
+            V[m, c] = val
+            V[n_p + m, c] = -val
+    n_cont = continuity + 1
+    for m in range(n_p):
+        p0 = s**m
+        vals0 = functionals(p0, s, 0)
+        vals1 = functionals(p0, s, 1)
+        for k, (v0, v1) in enumerate(zip(vals0, vals1)):
+            V[m, n_cont + k] = v0
+            V[n_p + m, n_cont + k] = v1
+    inv_V = np.array(V.inv().evalf(35).tolist(), dtype=np.float64)
+    # Rows `n_cont :` correspond to physical functionals; split columns into segment 0 & segment 1
+    C_dofs = inv_V[n_cont:, :]
+    return np.stack([C_dofs[:, :n_p], C_dofs[:, n_p:]], axis=0)
+
+
+_Z9_1D_F_C: np.ndarray | None = None
+_Z9_1D_G_C: np.ndarray | None = None
+_H7_1D_F_C: np.ndarray | None = None
+_H7_1D_G_C: np.ndarray | None = None
+_PS52_1D_F_C: np.ndarray | None = None
+_PS41_1D_G_C: np.ndarray | None = None
+
+
+def _build_c2_tri_edge_hermite_blocks(
+    n_c: int,
+    n_dofs: int,
+    v_stride: int,
+    v_order: int,
+    a: int,
+    b: int,
+    L: np.ndarray,
+    t_e: np.ndarray,
+    n_g: np.ndarray,
+    dn_edge_cols: tuple[tuple[int, int], ...],
+) -> tuple[np.ndarray, np.ndarray]:
+    """Assemble physical endpoint + edge DOFs rows `f_rows (n_c, n_f, n_dofs)` and `g_rows (n_c, n_g, n_dofs)`."""
+    n_f = 2 * (v_order + 1)
+    f_rows = np.zeros((n_c, n_f, n_dofs), dtype=np.float64)
+    for end_idx, v_idx in enumerate((a, b)):
+        slot_0 = end_idx * (v_order + 1)
+        f_rows[:, slot_0, v_idx * v_stride] = 1.0
+        for k in range(1, v_order + 1):
+            m_off = k * (k + 1) // 2
+            w_t = _dir_deriv_weights(t_e, k)
+            f_rows[:, slot_0 + k, v_idx * v_stride + m_off : v_idx * v_stride + m_off + k + 1] = (L**k)[:, None] * w_t
+
+    r_g = v_order - 1
+    n_g_end = r_g + 1
+    n_g_tot = 2 * n_g_end + len(dn_edge_cols)
+    g_rows = np.zeros((n_c, n_g_tot, n_dofs), dtype=np.float64)
+    # Endpoint derivatives of g = n_g . grad u, orders 0..r_g along t_e
+    for end_idx, v_idx in enumerate((a, b)):
+        slot_0 = end_idx * n_g_end
+        for k in range(r_g + 1):
+            tot_ord = k + 1
+            m_off = tot_ord * (tot_ord + 1) // 2
+            w_tn = _dir_deriv_weights(t_e, k, n_g, 1)
+            g_rows[:, slot_0 + k, v_idx * v_stride + m_off : v_idx * v_stride + m_off + tot_ord + 1] = (L**k)[
+                :, None
+            ] * w_tn
+    for slot, col in dn_edge_cols:
+        g_rows[:, slot, col] = 1.0
+    return f_rows, g_rows
+
+
+def _fill_c2_vertices_and_interior(V: np.ndarray, J: np.ndarray, v_stride: int, v_order: int, int_start: int) -> None:
+    """Fill vertex C^k jet blocks and identity interior blocks in `V (N_c, N_dofs, N_dofs)`."""
+    blocks = [_jet_block_fwd(J, m) for m in range(1, v_order + 1)]
+    for v in range(3):
+        s = v * v_stride
+        V[:, s, s] = 1.0
+        for m, blk in enumerate(blocks, start=1):
+            m_off = m * (m + 1) // 2
+            V[:, s + m_off : s + m_off + m + 1, s + m_off : s + m_off + m + 1] = blk
+    n_dofs = V.shape[1]
+    for i_idx in range(int_start, n_dofs):
+        V[:, i_idx, i_idx] = 1.0
+
+
+def kirby_zenisek_M(mesh, cell_indices: np.ndarray) -> np.ndarray:
+    """Return `(N_c, 55, 55)` Kirby transformation for quintic-like C2 Zenisek P9 element."""
+    global _Z9_1D_F_C, _Z9_1D_G_C
+    if _Z9_1D_F_C is None or _Z9_1D_G_C is None:
+        from sympy import Rational as R
+
+        _Z9_1D_F_C = _solve_1d_hermite_matrix(
+            9, lambda p, s: [p.diff(s, k).subs(s, 0) for k in range(5)] + [p.diff(s, k).subs(s, 1) for k in range(5)]
+        )
+        _Z9_1D_G_C = _solve_1d_hermite_matrix(
+            8,
+            lambda p, s: (
+                [p.diff(s, k).subs(s, 0) for k in range(4)]
+                + [p.diff(s, k).subs(s, 1) for k in range(4)]
+                + [p.subs(s, R(1, 2))]
+            ),
+        )
+
+    J = _affine_J(mesh, cell_indices)
+    n_c = J.shape[0]
+    ref_cell = mesh.ref_cell
+    lengths, n_global, t_local, _ = _edge_geometry_for_cells(mesh, cell_indices)
+    B = _edge_B_matrices(J, n_global, t_local, ref_cell.edge_normals, ref_cell.edge_tangents)
+
+    s_all = np.array([1.0 / 3.0, 0.5, 2.0 / 3.0], dtype=np.float64)
+    W_f1 = _eval_1d_poly_ders(_Z9_1D_F_C, s_all, 1)  # (3, 10)
+    W_f2 = _eval_1d_poly_ders(_Z9_1D_F_C, np.array([1.0 / 3.0, 2.0 / 3.0]), 2)  # (2, 10)
+    W_g0 = _eval_1d_poly_ders(_Z9_1D_G_C, np.array([0.5]), 0)  # (1, 9) -> [0,...,0,1]
+    W_g1 = _eval_1d_poly_ders(_Z9_1D_G_C, np.array([1.0 / 3.0, 2.0 / 3.0]), 1)  # (2, 9)
+
+    V = np.zeros((n_c, 55, 55), dtype=np.float64)
+    _fill_c2_vertices_and_interior(V, J, v_stride=15, v_order=4, int_start=54)
+
+    for e, (a, b) in enumerate(ref_cell.local_edges):
+        e_base = 45 + 3 * e
+        L = lengths[:, e]
+        f_rows, g_rows = _build_c2_tri_edge_hermite_blocks(
+            n_c, 55, 15, 4, a, b, L, t_local[:, e], n_global[:, e], dn_edge_cols=((8, e_base + 1),)
+        )
+        dt_vals = np.einsum("qk,ckj->cqj", W_f1, f_rows) / L[:, None, None]
+        dtt_vals = np.einsum("qk,ckj->cqj", W_f2, f_rows) / (L * L)[:, None, None]
+        dn_mid = np.einsum("qk,ckj->cqj", W_g0, g_rows)[:, 0, :]
+        dtn_vals = np.einsum("qk,ckj->cqj", W_g1, g_rows) / L[:, None, None]
+
+        an = B[:, e, 0, 0]
+        at = B[:, e, 0, 1]
+        # Ref edge DOFs: ("d2n_1/3", "dn", "d2n_2/3")
+        V[:, e_base + 1, :] = an[:, None] * dn_mid + at[:, None] * dt_vals[:, 1, :]
+        for q, col_d2n in ((0, e_base + 0), (1, e_base + 2)):
+            row_idx = e_base + (0 if q == 0 else 2)
+            V[:, row_idx, :] = (2.0 * an * at)[:, None] * dtn_vals[:, q, :] + (at * at)[:, None] * dtt_vals[:, q, :]
+            V[:, row_idx, col_d2n] += an * an
+
+    return np.swapaxes(V, -1, -2)
+
+
+def kirby_c2hct_M(mesh, cell_indices: np.ndarray) -> np.ndarray:
+    """Return `(N_c, 49, 49)` Kirby transformation for C2 Clough-Tocher septic macro element."""
+    global _H7_1D_F_C, _H7_1D_G_C
+    if _H7_1D_F_C is None or _H7_1D_G_C is None:
+        from sympy import Rational as R
+
+        _H7_1D_F_C = _solve_1d_hermite_matrix(
+            7, lambda p, s: [p.diff(s, k).subs(s, 0) for k in range(4)] + [p.diff(s, k).subs(s, 1) for k in range(4)]
+        )
+        _H7_1D_G_C = _solve_1d_hermite_matrix(
+            6,
+            lambda p, s: (
+                [p.diff(s, k).subs(s, 0) for k in range(3)]
+                + [p.diff(s, k).subs(s, 1) for k in range(3)]
+                + [p.subs(s, R(1, 2))]
+            ),
+        )
+
+    J = _affine_J(mesh, cell_indices)
+    n_c = J.shape[0]
+    ref_cell = mesh.ref_cell
+    lengths, n_global, t_local, _ = _edge_geometry_for_cells(mesh, cell_indices)
+    B = _edge_B_matrices(J, n_global, t_local, ref_cell.edge_normals, ref_cell.edge_tangents)
+
+    s_all = np.array([1.0 / 3.0, 0.5, 2.0 / 3.0], dtype=np.float64)
+    W_f1 = _eval_1d_poly_ders(_H7_1D_F_C, s_all, 1)  # (3, 8)
+    W_f2 = _eval_1d_poly_ders(_H7_1D_F_C, np.array([1.0 / 3.0, 2.0 / 3.0]), 2)  # (2, 8)
+    W_g0 = _eval_1d_poly_ders(_H7_1D_G_C, np.array([0.5]), 0)  # (1, 7)
+    W_g1 = _eval_1d_poly_ders(_H7_1D_G_C, np.array([1.0 / 3.0, 2.0 / 3.0]), 1)  # (2, 7)
+
+    V = np.zeros((n_c, 49, 49), dtype=np.float64)
+    _fill_c2_vertices_and_interior(V, J, v_stride=10, v_order=3, int_start=39)
+
+    for e, (a, b) in enumerate(ref_cell.local_edges):
+        e_base = 30 + 3 * e
+        L = lengths[:, e]
+        f_rows, g_rows = _build_c2_tri_edge_hermite_blocks(
+            n_c, 49, 10, 3, a, b, L, t_local[:, e], n_global[:, e], dn_edge_cols=((6, e_base + 1),)
+        )
+        dt_vals = np.einsum("qk,ckj->cqj", W_f1, f_rows) / L[:, None, None]
+        dtt_vals = np.einsum("qk,ckj->cqj", W_f2, f_rows) / (L * L)[:, None, None]
+        dn_mid = np.einsum("qk,ckj->cqj", W_g0, g_rows)[:, 0, :]
+        dtn_vals = np.einsum("qk,ckj->cqj", W_g1, g_rows) / L[:, None, None]
+
+        an = B[:, e, 0, 0]
+        at = B[:, e, 0, 1]
+        V[:, e_base + 1, :] = an[:, None] * dn_mid + at[:, None] * dt_vals[:, 1, :]
+        for q, col_d2n in ((0, e_base + 0), (1, e_base + 2)):
+            row_idx = e_base + (0 if q == 0 else 2)
+            V[:, row_idx, :] = (2.0 * an * at)[:, None] * dtn_vals[:, q, :] + (at * at)[:, None] * dtt_vals[:, q, :]
+            V[:, row_idx, col_d2n] += an * an
+
+    return np.swapaxes(V, -1, -2)
+
+
+def kirby_c2ps12_M(mesh, cell_indices: np.ndarray) -> np.ndarray:
+    """Return `(N_c, 58, 58)` Kirby transformation for C2 Powell-Sabin 12-split quintic element."""
+    global _PS52_1D_F_C, _PS41_1D_G_C
+    if _PS52_1D_F_C is None or _PS41_1D_G_C is None:
+        from sympy import Rational as R
+
+        def _f_funcs(p, s, side):
+            if side == 0:
+                return [p.diff(s, k).subs(s, 0) for k in range(4)] + [0, 0, 0, 0] + [p.subs(s, R(1, 2))]
+            return [0, 0, 0, 0] + [p.diff(s, k).subs(s, 1) for k in range(4)] + [0]
+
+        def _g_funcs(p, s, side):
+            if side == 0:
+                return [p.diff(s, k).subs(s, 0) for k in range(3)] + [0, 0, 0] + [p.subs(s, R(1, 4)), 0]
+            return [0, 0, 0] + [p.diff(s, k).subs(s, 1) for k in range(3)] + [0, p.subs(s, R(3, 4))]
+
+        _PS52_1D_F_C = _solve_1d_piecewise_spline(5, 0.5, 2, _f_funcs)
+        _PS41_1D_G_C = _solve_1d_piecewise_spline(4, 0.5, 1, _g_funcs)
+
+    J = _affine_J(mesh, cell_indices)
+    n_c = J.shape[0]
+    ref_cell = mesh.ref_cell
+    lengths, n_global, t_local, _ = _edge_geometry_for_cells(mesh, cell_indices)
+    B = _edge_B_matrices(J, n_global, t_local, ref_cell.edge_normals, ref_cell.edge_tangents)
+
+    # W_f1 on s=(0.25 [seg0], 0.75 [seg1]); W_f2 on s=(0.25 [seg0], 0.5 [seg0], 0.75 [seg1])
+    W_f1 = np.stack(
+        [
+            _eval_1d_poly_ders(_PS52_1D_F_C[0], np.array([0.25]), 1)[0],
+            _eval_1d_poly_ders(_PS52_1D_F_C[1], np.array([0.75]), 1)[0],
+        ],
+        axis=0,
+    )
+    W_f2 = np.stack(
+        [
+            _eval_1d_poly_ders(_PS52_1D_F_C[0], np.array([0.25]), 2)[0],
+            _eval_1d_poly_ders(_PS52_1D_F_C[0], np.array([0.5]), 2)[0],
+            _eval_1d_poly_ders(_PS52_1D_F_C[1], np.array([0.75]), 2)[0],
+        ],
+        axis=0,
+    )
+    W_g1 = np.stack(
+        [
+            _eval_1d_poly_ders(_PS41_1D_G_C[0], np.array([0.25]), 1)[0],
+            _eval_1d_poly_ders(_PS41_1D_G_C[0], np.array([0.5]), 1)[0],
+            _eval_1d_poly_ders(_PS41_1D_G_C[1], np.array([0.75]), 1)[0],
+        ],
+        axis=0,
+    )
+
+    V = np.zeros((n_c, 58, 58), dtype=np.float64)
+    _fill_c2_vertices_and_interior(V, J, v_stride=10, v_order=3, int_start=48)
+
+    for e, (a, b) in enumerate(ref_cell.local_edges):
+        e_base = 30 + 6 * e
+        L = lengths[:, e]
+        f_end_rows, g_rows = _build_c2_tri_edge_hermite_blocks(
+            n_c, 58, 10, 3, a, b, L, t_local[:, e], n_global[:, e], dn_edge_cols=((6, e_base + 1), (7, e_base + 4))
+        )
+        f_rows = np.zeros((n_c, 9, 58), dtype=np.float64)
+        f_rows[:, :8, :] = f_end_rows
+        f_rows[:, 8, e_base + 2] = 1.0  # u(1/2)
+
+        dt_14_34 = np.einsum("qk,ckj->cqj", W_f1, f_rows) / L[:, None, None]
+        dtt_vals = np.einsum("qk,ckj->cqj", W_f2, f_rows) / (L * L)[:, None, None]
+        dtn_vals = np.einsum("qk,ckj->cqj", W_g1, g_rows) / L[:, None, None]
+
+        an = B[:, e, 0, 0]
+        at = B[:, e, 0, 1]
+        # Edge DOF order: ("d2n_1/4", "dn_1/4", "u_1/2", "d2n_1/2", "dn_3/4", "d2n_3/4")
+        V[:, e_base + 2, e_base + 2] = 1.0
+        V[:, e_base + 1, :] = at[:, None] * dt_14_34[:, 0, :]
+        V[:, e_base + 1, e_base + 1] += an
+        V[:, e_base + 4, :] = at[:, None] * dt_14_34[:, 1, :]
+        V[:, e_base + 4, e_base + 4] += an
+
+        for q, slot_d2n in ((0, e_base + 0), (1, e_base + 3), (2, e_base + 5)):
+            V[:, slot_d2n, :] = (2.0 * an * at)[:, None] * dtn_vals[:, q, :] + (at * at)[:, None] * dtt_vals[:, q, :]
+            V[:, slot_d2n, slot_d2n] += an * an
+
+    return np.swapaxes(V, -1, -2)
+
+
 def _hermite_edge_f_rows_phys(t_vec: np.ndarray, a: int, b: int, n_c: int, n_phys: int) -> np.ndarray:
     """Build 6 linear functionals [f(0), f'(0), f''(0), f(1), f'(1), f''(1)] along t_vec = p_b - p_a."""
     tx, ty = t_vec[:, 0], t_vec[:, 1]
@@ -763,6 +1117,38 @@ def pushforward_scalar(
             hess = np.einsum("cqpa,cqrb,cqkpr->cqkab", geom.J_inv, geom.J_inv, H_corr)
 
     return val, grad, hess
+
+
+def pushforward_d3(
+    tab_d3: np.ndarray,
+    grad_phys: np.ndarray | None,
+    hess_phys: np.ndarray | None,
+    geom,
+    M: np.ndarray | None = None,
+    is_affine: bool = True,
+) -> np.ndarray:
+    """Push forward 3rd-order reference derivatives `(N_q, N_ref, d, d, d)` to physical cells."""
+    n_c = geom.phys_pts.shape[0]
+    if is_affine:
+        d3_ref = np.einsum("cqpa,cqrb,cqsd,qiprs->cqiabd", geom.J_inv, geom.J_inv, geom.J_inv, tab_d3)
+        return np.einsum("ckj,cqjabd->cqkabd", M, d3_ref) if M is not None else d3_ref
+
+    if geom.H_F is None or grad_phys is None or hess_phys is None:
+        raise ValueError("Non-affine 3rd-derivative pushforward requires geom.H_F, grad_phys, and hess_phys.")
+
+    if M is not None:
+        D3_ref = np.einsum("ckj,qjprs->cqkprs", M, tab_d3)
+    else:
+        D3_ref = np.broadcast_to(tab_d3[None, :, :, :, :, :], (n_c, *tab_d3.shape))
+
+    # Chain rule: d3/dxi_{p,r,s} = J^3 d3/dx + sum hess*(F_{a,pr} F_{b,s} + perms) + sum grad * D3_F
+    HJ = np.einsum("cqkab,cqapr,cqbs->cqkprs", hess_phys, geom.H_F, geom.J)
+    term_hess = HJ + np.swapaxes(HJ, -1, -2) + np.moveaxis(HJ, -3, -1)
+    D3_corr = D3_ref - term_hess
+    D3_F = getattr(geom, "D3_F", None)
+    if D3_F is not None:
+        D3_corr = D3_corr - np.einsum("cqka,cqaprs->cqkprs", grad_phys, D3_F)
+    return np.einsum("cqpa,cqrb,cqsd,cqkprs->cqkabd", geom.J_inv, geom.J_inv, geom.J_inv, D3_corr)
 
 
 def covariant_piola(ref_vals: np.ndarray, geom) -> np.ndarray:

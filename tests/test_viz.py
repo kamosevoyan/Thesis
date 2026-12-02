@@ -100,7 +100,9 @@ def test_basis_plot_data_all_2d_elements(name):
     assert data["fields"].shape[1] == el.n_dofs
     assert len(data["labels"]) == el.n_dofs
     if el.is_macro:
-        expected_rays = {"tri_bary": 3, "quad_diag": 4, "quad_grid_2": 2, "quad_grid_3": 4}.get(el.macro_mode, 3)
+        expected_rays = {"tri_bary": 3, "tri_ps12": 6, "quad_diag": 4, "quad_grid_2": 2, "quad_grid_3": 4}.get(
+            el.macro_mode, 3
+        )
         assert len(data["macro_rays"]) == expected_rays
 
 

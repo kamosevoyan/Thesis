@@ -498,6 +498,7 @@ def _reference_basis_phys_dof_jet(
         _bspline_piecewise_monomials,
         _tensor_monomial_basis,
     )
+    from fem.elements.c2_elements import _BaseC2Macro
 
     dim = mesh.dim
     spec = _poly_spec(dim, order)
@@ -513,6 +514,22 @@ def _reference_basis_phys_dof_jet(
         sid = int(subcell_id) if subcell_id is not None else int(_classify_subtriangles(ref_pt[None, :])[0])
         exps, C_sub = el._ensure_coeffs()
         ref_jet = C_sub[sid] @ _shift_monomials(exps, ref_pt, spec)
+        M = el.transform_matrix(mesh, c_arr)
+        return M[0] @ ref_jet, False
+
+    if isinstance(el, _BaseC2Macro):
+        sid = int(subcell_id) if subcell_id is not None else int(el._classify_subcells(ref_pt[None, :])[0])
+        exps, C_loc, v0_sub, J_inv_sub = el._ensure_local_data()
+        uv0 = J_inv_sub[sid] @ (ref_pt - v0_sub[sid])
+        # Shift monomials around uv0 in local subtriangle coords (u, v) and substitute d(uv) = J_inv * d(xi)
+        duv_polys = np.zeros((2, spec.n_terms), dtype=np.float64)
+        for p_loc in range(2):
+            for a_xi in range(2):
+                if order >= 1:
+                    e_a = (1, 0) if a_xi == 0 else (0, 1)
+                    duv_polys[p_loc, spec.exp_to_idx[e_a]] = float(J_inv_sub[sid, p_loc, a_xi])
+        T_sub = _monomial_powers_table(duv_polys, spec)
+        ref_jet = C_loc[:, sid, :] @ (_shift_monomials(exps, uv0, spec) @ T_sub)
         M = el.transform_matrix(mesh, c_arr)
         return M[0] @ ref_jet, False
 
@@ -924,7 +941,9 @@ def _boundary_facet_h_and_subcell(mesh, el, facet_id: int, cid: int, lf: int) ->
         else:
             h_facet = float(mesh.cell_measures[cid] / mesh.edge_lengths[facet_id])
         sub_map = (1, 2, 0)
-        if mesh.cell_type == "triangle" and el.is_macro:
+        if el.macro_mode == "tri_ps12":
+            sub_id = None
+        elif mesh.cell_type == "triangle" and el.is_macro:
             sub_id: int | None = sub_map[lf]
         elif el.macro_mode == "quad_diag":
             sub_id = lf

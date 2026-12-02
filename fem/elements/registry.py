@@ -18,6 +18,7 @@ from fem.elements.c1_quad import (
     WuXingLiuCQ24,
     WuXingLiuCQ28,
 )
+from fem.elements.c2_elements import C2HCTMacroSeptic, C2PS12Quintic, ZenisekP9
 from fem.elements.hermite import BicubicHermiteQuad, CubicHermiteTriangle, CubicHermiteTriangleFull
 from fem.elements.lagrange import DiscontinuousLagrangeP1, LagrangeP1, LagrangeP1_3D, LagrangeP2, LagrangeP3, LagrangeQ1
 from fem.elements.nonconforming import CrouzeixRaviartP1, MorleyP2
@@ -38,6 +39,9 @@ ELEMENTS: dict[str, type[FiniteElement]] = {
     "Bell": BellP5,
     "HCT": HCTMacroCubic,
     "rHCT": ReducedHCTMacroCubic,
+    "Zenisek": ZenisekP9,
+    "C2HCT": C2HCTMacroSeptic,
+    "C2PS12": C2PS12Quintic,
     "Heptic": FullHepticP7,
     "CurvedArgyrisP3": CurvedArgyrisP3,
     "CurvedArgyrisP5": CurvedArgyrisP5,

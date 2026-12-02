@@ -50,6 +50,73 @@ def triangle_quadrature(order: int) -> QuadratureRule:
     return QuadratureRule(points=pts.astype(np.float64), weights=w.astype(np.float64))
 
 
+@lru_cache(maxsize=8)
+def ps12_ref_subtriangles() -> tuple[np.ndarray, np.ndarray]:
+    """Return `(subtris, area_ratios)` for the 12-subtriangle Powell-Sabin reference split.
+
+    `subtris` has shape `(12, 3, 2)` and `area_ratios` gives each subtriangle's area
+    divided by the reference triangle area (`1/8` for the 6 outer, `1/24` for the 6 inner).
+    """
+    v0 = (0.0, 0.0)
+    v1 = (1.0, 0.0)
+    v2 = (0.0, 1.0)
+    m0 = (0.5, 0.5)
+    m1 = (0.0, 0.5)
+    m2 = (0.5, 0.0)
+    q0 = (0.25, 0.25)
+    q1 = (0.5, 0.25)
+    q2 = (0.25, 0.5)
+    b = (1.0 / 3.0, 1.0 / 3.0)
+    subtris = np.array(
+        [
+            # 6 outer subtriangles (area 1/16 -> ratio 1/8)
+            [v0, m2, q0],
+            [v1, q1, m2],
+            [v1, m0, q1],
+            [v2, q2, m0],
+            [v2, m1, q2],
+            [v0, q0, m1],
+            # 6 inner subtriangles inside medial triangle (area 1/48 -> ratio 1/24)
+            [q0, m2, b],
+            [m2, q1, b],
+            [q1, m0, b],
+            [m0, q2, b],
+            [q2, m1, b],
+            [m1, q0, b],
+        ],
+        dtype=np.float64,
+    )
+    ratios = np.array([1.0 / 8.0] * 6 + [1.0 / 24.0] * 6, dtype=np.float64)
+    return subtris, ratios
+
+
+@lru_cache(maxsize=64)
+def macro_ps12_quadrature(order: int) -> QuadratureRule:
+    """Composite quadrature rule for 12-subtriangle Powell-Sabin macro-triangles.
+
+    Applies triangle_quadrature(order) separately on each of the 12 subtriangles so
+    no quadrature point ever crosses internal C2 crease lines.
+    """
+    base = triangle_quadrature(order)
+    subtris, ratios = ps12_ref_subtriangles()
+    u = base.points[:, 0:1]
+    v = base.points[:, 1:2]
+    l0 = 1.0 - u - v
+    all_pts = []
+    all_wts = []
+    all_ids = []
+    for sid in range(12):
+        p0, p1, p2 = subtris[sid]
+        all_pts.append(l0 * p0[None, :] + u * p1[None, :] + v * p2[None, :])
+        all_wts.append(base.weights * ratios[sid])
+        all_ids.append(np.full(len(base.weights), sid, dtype=np.int64))
+    return QuadratureRule(
+        points=np.concatenate(all_pts, axis=0),
+        weights=np.concatenate(all_wts, axis=0),
+        subcell_ids=np.concatenate(all_ids, axis=0),
+    )
+
+
 @lru_cache(maxsize=64)
 def macro_triangle_quadrature(order: int) -> QuadratureRule:
     """Composite quadrature rule for HCT/rHCT barycentric macro-triangles.
@@ -177,6 +244,8 @@ def tet_quadrature(order: int) -> QuadratureRule:
 def get_quadrature(cell_name: str, order: int, macro: bool = False, macro_mode: str | None = None) -> QuadratureRule:
     """Dispatch quadrature rule by reference cell name and optional macro mode."""
     if cell_name == "triangle":
+        if macro_mode == "tri_ps12":
+            return macro_ps12_quadrature(order)
         return macro_triangle_quadrature(order) if (macro or macro_mode == "tri_bary") else triangle_quadrature(order)
     if cell_name == "quad":
         if macro_mode == "quad_grid_2":

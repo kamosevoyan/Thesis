@@ -199,7 +199,10 @@ class FunctionSpace:
             c2e = mesh.cell_to_edges  # (N_c, n_le)
             signs = mesh.cell_edge_signs  # (N_c, n_le)
             d_pos = np.arange(k_e, dtype=np.int64)[None, None, :]
-            d_neg = d_pos[:, :, ::-1]
+            if layout.edge_dof_flip_perm is not None:
+                d_neg = np.asarray(layout.edge_dof_flip_perm, dtype=np.int64)[None, None, :]
+            else:
+                d_neg = d_pos[:, :, ::-1]
             local_offsets = np.where(signs[:, :, None] > 0, d_pos, d_neg)
             cell_e_dofs = (e_base + c2e[:, :, None] * k_e + local_offsets).reshape(n_cells, -1)
             ve_cols.append(cell_e_dofs)

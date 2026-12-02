@@ -26,6 +26,7 @@ def evaluate_solution(
     values = np.empty((n_c, n_q), dtype=np.float64)
     grads = np.empty((n_c, n_q, dim), dtype=np.float64) if max_deriv >= 1 else None
     hess = np.empty((n_c, n_q, dim, dim), dtype=np.float64) if max_deriv >= 2 else None
+    d3 = np.empty((n_c, n_q, dim, dim, dim), dtype=np.float64) if max_deriv >= 3 else None
 
     for grp in space.cell_groups():
         el = grp.element
@@ -47,12 +48,18 @@ def evaluate_solution(
             hess[grp.cell_ids] = np.einsum("ci,cqiab->cqab", u_loc, basis.hess)
         elif max_deriv >= 2:
             hess = None
+        if d3 is not None and basis.d3 is not None:
+            d3[grp.cell_ids] = np.einsum("ci,cqiabd->cqabd", u_loc, basis.d3)
+        elif max_deriv >= 3:
+            d3 = None
 
     out = {"phys_pts": phys_pts, "values": values}
     if grads is not None:
         out["grads"] = grads
     if hess is not None:
         out["hess"] = hess
+    if d3 is not None:
+        out["d3"] = d3
     return out
 
 
@@ -77,10 +84,12 @@ def evaluate_at_points(
     n_pts = pts.shape[0]
     has_grads = max_deriv >= 1 and el.max_supported_deriv >= 1
     has_hess = max_deriv >= 2 and el.max_supported_deriv >= 2
+    has_d3 = max_deriv >= 3 and el.max_supported_deriv >= 3
     vals = np.empty(n_pts, dtype=np.float64)
     grads = np.empty((n_pts, mesh.dim), dtype=np.float64) if has_grads else None
     hess = np.empty((n_pts, mesh.dim, mesh.dim), dtype=np.float64) if has_hess else None
-    req_deriv = 2 if has_hess else (1 if has_grads else 0)
+    d3 = np.empty((n_pts, mesh.dim, mesh.dim, mesh.dim), dtype=np.float64) if has_d3 else None
+    req_deriv = 3 if has_d3 else (2 if has_hess else (1 if has_grads else 0))
 
     for i, pt in enumerate(pts):
         matches = space.locate_point(pt, tol=tol)
@@ -92,11 +101,14 @@ def evaluate_at_points(
                 grads[i] = fill_value
             if hess is not None:
                 hess[i] = fill_value
+            if d3 is not None:
+                d3[i] = fill_value
             continue
 
         val_acc = 0.0
         grad_acc = np.zeros(mesh.dim, dtype=np.float64) if grads is not None else None
         hess_acc = np.zeros((mesh.dim, mesh.dim), dtype=np.float64) if hess is not None else None
+        d3_acc = np.zeros((mesh.dim, mesh.dim, mesh.dim), dtype=np.float64) if d3 is not None else None
         for cid, ref_pt in matches:
             grp, loc = space.cell_group_for(cid)
             el_c = grp.element
@@ -114,6 +126,8 @@ def evaluate_at_points(
                 grad_acc += np.einsum("i,ia->a", u_loc, basis.grads[0, 0])
             if hess_acc is not None and basis.hess is not None:
                 hess_acc += np.einsum("i,iab->ab", u_loc, basis.hess[0, 0])
+            if d3_acc is not None and basis.d3 is not None:
+                d3_acc += np.einsum("i,iabd->abd", u_loc, basis.d3[0, 0])
 
         inv_m = 1.0 / len(matches)
         vals[i] = val_acc * inv_m
@@ -121,12 +135,16 @@ def evaluate_at_points(
             grads[i] = grad_acc * inv_m
         if hess is not None and hess_acc is not None:
             hess[i] = hess_acc * inv_m
+        if d3 is not None and d3_acc is not None:
+            d3[i] = d3_acc * inv_m
 
     out: dict[str, np.ndarray] = {"values": vals}
     if grads is not None:
         out["grads"] = grads
     if hess is not None:
         out["hess"] = hess
+    if d3 is not None:
+        out["d3"] = d3
     return out
 
 
@@ -136,10 +154,11 @@ def compute_errors(
     u_exact: Callable[..., np.ndarray],
     grad_exact: Callable[..., tuple | np.ndarray] | None = None,
     hess_exact: Callable[..., np.ndarray] | None = None,
+    d3_exact: Callable[..., tuple | np.ndarray] | None = None,
     quad_order: int | None = None,
 ) -> dict[str, float]:
-    """Compute exact L2, nodal Linf, and optional H1 / H2 errors via high-order quadrature."""
-    max_deriv = 2 if hess_exact is not None else (1 if grad_exact is not None else 0)
+    """Compute exact L2, nodal Linf, and optional H1 / H2 / H3_semi errors via high-order quadrature."""
+    max_deriv = 3 if d3_exact is not None else (2 if hess_exact is not None else (1 if grad_exact is not None else 0))
     mesh = space.mesh
     aff_map = AffineMap()
 
@@ -147,8 +166,10 @@ def compute_errors(
     linf_quad = 0.0
     h1_sq = 0.0
     h2_sq = 0.0
+    h3_sq = 0.0
     has_grads = grad_exact is not None
     has_hess = hess_exact is not None
+    has_d3 = d3_exact is not None
 
     for grp in space.cell_groups():
         el = grp.element
@@ -192,6 +213,27 @@ def compute_errors(
         else:
             has_hess = False
 
+        if has_d3 and basis.d3 is not None:
+            d3_num = np.einsum("ci,cqiabd->cqabd", u_loc, basis.d3)
+            d3_raw = d3_exact(*coords)
+            if isinstance(d3_raw, tuple) and len(d3_raw) == 4 and mesh.dim == 2:
+                # 4-tuple (uxxx, uxxy, uxyy, uyyy) -> symmetric (..., 2, 2, 2) tensor
+                c000, c001, c011, c111 = [
+                    np.broadcast_to(np.asarray(ci, dtype=np.float64), u_num.shape) for ci in d3_raw
+                ]
+                d3_ex = np.empty_like(d3_num)
+                d3_ex[..., 0, 0, 0] = c000
+                d3_ex[..., 0, 0, 1] = d3_ex[..., 0, 1, 0] = d3_ex[..., 1, 0, 0] = c001
+                d3_ex[..., 0, 1, 1] = d3_ex[..., 1, 0, 1] = d3_ex[..., 1, 1, 0] = c011
+                d3_ex[..., 1, 1, 1] = c111
+            else:
+                d3_ex = np.asarray(d3_raw, dtype=np.float64)
+                if d3_ex.shape != d3_num.shape:
+                    d3_ex = np.broadcast_to(d3_ex, d3_num.shape)
+            h3_sq += float(np.sum(np.sum((d3_num - d3_ex) ** 2, axis=(-3, -2, -1)) * w_det))
+        else:
+            has_d3 = False
+
     l2_err = float(np.sqrt(l2_sq))
 
     # Nodal Linf error on scalar 'u' DOFs
@@ -212,6 +254,9 @@ def compute_errors(
 
     if has_hess:
         errors["H2_semi"] = float(np.sqrt(h2_sq))
+
+    if has_d3:
+        errors["H3_semi"] = float(np.sqrt(h3_sq))
 
     return errors
 

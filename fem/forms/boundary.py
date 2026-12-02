@@ -69,10 +69,18 @@ def iter_boundary_facets(
                 k_split = 2 if el.macro_mode == "quad_grid_2" else 3
                 s = np.concatenate([(q1d.points[:, 0] + m) / k_split for m in range(k_split)])
                 w1d = np.concatenate([q1d.weights / k_split for _ in range(k_split)])
+                sub_s_ids = None
+            elif el.macro_mode == "tri_ps12":
+                # Each exterior PS-12 edge is split at s = 0.5 into two C2-smooth halves
+                s = np.concatenate([0.5 * q1d.points[:, 0], 0.5 + 0.5 * q1d.points[:, 0]])
+                w1d = np.concatenate([0.5 * q1d.weights, 0.5 * q1d.weights])
+                sub_s_ids = (len(q1d.points), len(q1d.points))
             else:
                 s = q1d.points[:, 0]
                 w1d = q1d.weights
+                sub_s_ids = None
 
+            ps12_edge_subs = ((2, 3), (5, 4), (0, 1))
             for le in range(mesh.ref_cell.n_edges):
                 mask = g_mask & (lep == le)
                 if not np.any(mask):
@@ -81,7 +89,13 @@ def iter_boundary_facets(
                 c_sub = cp[mask]
                 loc_sub = grp_loc[mask]
                 ref_s = mesh.ref_cell.edge_map(le, s)
-                if mesh.cell_type == "triangle" and el.is_macro:
+                if el.macro_mode == "tri_ps12":
+                    assert sub_s_ids is not None
+                    s0, s1 = ps12_edge_subs[le]
+                    sub_id = np.concatenate(
+                        [np.full(sub_s_ids[0], s0, dtype=np.int64), np.full(sub_s_ids[1], s1, dtype=np.int64)]
+                    )
+                elif mesh.cell_type == "triangle" and el.is_macro:
                     sub_id = np.full(len(s), sub_map[le], dtype=np.int64)
                 elif el.macro_mode == "quad_diag":
                     sub_id = np.full(len(s), le, dtype=np.int64)

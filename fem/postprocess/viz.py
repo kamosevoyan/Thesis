@@ -49,12 +49,17 @@ def _subdivide_ref_cell(
             pts, tris = _subdivide_triangle_grid(s)
             return pts, tris, None
 
-        # Subdivide each of the 3 HCT/rHCT macro-subtriangles independently
+        # Subdivide each macro-subtriangle independently (12 for PS-12, 3 for HCT/rHCT)
         s_sub = max(2, s // 2)
         base_pts, base_tris = _subdivide_triangle_grid(s_sub)
-        bary = np.array([1.0 / 3.0, 1.0 / 3.0], dtype=np.float64)
-        verts = np.array([[0.0, 0.0], [1.0, 0.0], [0.0, 1.0]], dtype=np.float64)
-        subtris = [(verts[0], verts[1], bary), (verts[1], verts[2], bary), (verts[2], verts[0], bary)]
+        if macro_mode == "tri_ps12":
+            from fem.reference.quadrature import ps12_ref_subtriangles
+
+            subtris, _ = ps12_ref_subtriangles()
+        else:
+            bary = np.array([1.0 / 3.0, 1.0 / 3.0], dtype=np.float64)
+            verts = np.array([[0.0, 0.0], [1.0, 0.0], [0.0, 1.0]], dtype=np.float64)
+            subtris = [(verts[0], verts[1], bary), (verts[1], verts[2], bary), (verts[2], verts[0], bary)]
         u = base_pts[:, 0:1]
         v = base_pts[:, 1:2]
         l0 = 1.0 - u - v
@@ -194,7 +199,58 @@ _SOLUTION_COMPONENT_LABELS: dict[str, tuple[int, str]] = {
     "dxy": (2, "d2u_h/dxdy"),
     "dyy": (2, "d2u_h/dy2"),
     "laplacian": (2, "Delta u_h"),
+    "dxxx": (3, "d3u_h/dx3"),
+    "dxxy": (3, "d3u_h/dx2dy"),
+    "dxyy": (3, "d3u_h/dxdy2"),
+    "dyyy": (3, "d3u_h/dy3"),
+    "d_lap_x": (3, "d(Delta u_h)/dx"),
+    "d_lap_y": (3, "d(Delta u_h)/dy"),
+    "grad_lap_norm": (3, "|grad(Delta u_h)|"),
 }
+
+
+def _extract_component_array(
+    component: str, values: np.ndarray, grads: np.ndarray | None, hess: np.ndarray | None, d3: np.ndarray | None
+) -> np.ndarray:
+    """Slice requested scalar/derivative component from leading-dims `(..., )` fields."""
+    if component == "value":
+        return values
+    if component == "dx":
+        assert grads is not None
+        return grads[..., 0]
+    if component == "dy":
+        assert grads is not None
+        return grads[..., 1]
+    if component == "grad_norm":
+        assert grads is not None
+        return np.linalg.norm(grads, axis=-1)
+    if component == "dxx":
+        assert hess is not None
+        return hess[..., 0, 0]
+    if component == "dxy":
+        assert hess is not None
+        return hess[..., 0, 1]
+    if component == "dyy":
+        assert hess is not None
+        return hess[..., 1, 1]
+    if component == "laplacian":
+        assert hess is not None
+        return hess[..., 0, 0] + hess[..., 1, 1]
+    assert d3 is not None
+    if component == "dxxx":
+        return d3[..., 0, 0, 0]
+    if component == "dxxy":
+        return d3[..., 0, 0, 1]
+    if component == "dxyy":
+        return d3[..., 0, 1, 1]
+    if component == "dyyy":
+        return d3[..., 1, 1, 1]
+    if component == "d_lap_x":
+        return d3[..., 0, 0, 0] + d3[..., 0, 1, 1]
+    if component == "d_lap_y":
+        return d3[..., 0, 0, 1] + d3[..., 1, 1, 1]
+    # grad_lap_norm
+    return np.hypot(d3[..., 0, 0, 0] + d3[..., 0, 1, 1], d3[..., 0, 0, 1] + d3[..., 1, 1, 1])
 
 
 def _extract_solution_component(
@@ -210,22 +266,7 @@ def _extract_solution_component(
             f"cannot plot component '{component}' (requires order {max_deriv})."
         )
     ev = evaluate_solution(space, u_h, ref_pts, max_deriv=max_deriv, subcell_ids=subcell_ids)
-    if component == "value":
-        vals = ev["values"]
-    elif component == "dx":
-        vals = ev["grads"][..., 0]
-    elif component == "dy":
-        vals = ev["grads"][..., 1]
-    elif component == "grad_norm":
-        vals = np.linalg.norm(ev["grads"], axis=-1)
-    elif component == "dxx":
-        vals = ev["hess"][..., 0, 0]
-    elif component == "dxy":
-        vals = ev["hess"][..., 0, 1]
-    elif component == "dyy":
-        vals = ev["hess"][..., 1, 1]
-    else:  # laplacian
-        vals = ev["hess"][..., 0, 0] + ev["hess"][..., 1, 1]
+    vals = _extract_component_array(component, ev["values"], ev.get("grads"), ev.get("hess"), ev.get("d3"))
     return ev["phys_pts"], vals, label
 
 
@@ -250,7 +291,8 @@ def _triangulate_solution(
     offsets = (np.arange(mesh.n_cells, dtype=np.int64) * n_pts_cell)[:, None, None]
     tris = (local_tris[None, :, :] + offsets).reshape(-1, 3)
 
-    is_continuous = (not el.dof_layout.discontinuous) and (not el.is_nonconforming)
+    comp_order = _SOLUTION_COMPONENT_LABELS[component][0]
+    is_continuous = (not el.dof_layout.discontinuous) and (not el.is_nonconforming) and (comp_order < 3)
     do_weld = is_continuous if weld is None else bool(weld)
     if do_weld:
         px, py, tris, pz = _weld_surface_mesh(px, py, tris, pz)
@@ -362,8 +404,8 @@ def _build_basis_plot_data(
     el = _resolve_element(element)
     if el.reference_cell.dim != 2:
         raise ValueError("Basis plotting only supports 2D elements.")
-    if component not in ("value", "dx", "dy", "grad_norm"):
-        raise ValueError(f"Unknown component '{component}'. Use 'value', 'dx', 'dy', or 'grad_norm'.")
+    if component not in _SOLUTION_COMPONENT_LABELS:
+        raise ValueError(f"Unknown component '{component}'. Expected one of {tuple(_SOLUTION_COMPONENT_LABELS)}.")
 
     if mesh is None:
         ref = el.reference_cell
@@ -378,11 +420,15 @@ def _build_basis_plot_data(
     ref_pts, local_tris, subcell_ids = _subdivide_ref_cell(
         mesh.cell_type, subdivisions, macro=el_c.is_macro, macro_mode=el_c.macro_mode
     )
-    max_deriv = 0 if component == "value" else 1
+    max_deriv = _SOLUTION_COMPONENT_LABELS[component][0]
     c_arr = np.array([cell_index], dtype=np.int64)
-    geom = space.geometry_map.evaluate(mesh, ref_pts, c_arr)
+    geom = space.geometry_map.evaluate(mesh, ref_pts, c_arr, compute_hess=(max_deriv >= 2 and not grp.is_affine))
     tab = el_c.tabulate(ref_pts, max_deriv=max_deriv, subcell_ids=subcell_ids)
     basis = el_c.pushforward(tab, geom, mesh, c_arr, is_affine=grp.is_affine, geometry_map=space.geometry_map)
+    if max_deriv >= 2 and basis.hess is None:
+        raise ValueError(f"Element '{el_c.name}' did not produce 2nd derivatives needed for '{component}'.")
+    if max_deriv >= 3 and basis.d3 is None:
+        raise ValueError(f"Element '{el_c.name}' did not produce 3rd derivatives needed for '{component}'.")
 
     px = geom.phys_pts[0, :, 0]
     py = geom.phys_pts[0, :, 1]
@@ -391,20 +437,16 @@ def _build_basis_plot_data(
     labels = _local_dof_labels(el_c)
     cell_dof_pts = space.dof_coords[grp.cell_dofs[loc]]
 
-    if component == "value":
-        fields = basis.values[0]  # (N_q, N_dofs)
-    elif component == "dx":
-        assert basis.grads is not None
-        fields = basis.grads[0, :, :, 0]
-    elif component == "dy":
-        assert basis.grads is not None
-        fields = basis.grads[0, :, :, 1]
-    else:
-        assert basis.grads is not None
-        fields = np.linalg.norm(basis.grads[0], axis=-1)
+    fields = _extract_component_array(
+        component,
+        basis.values[0],
+        basis.grads[0] if basis.grads is not None else None,
+        basis.hess[0] if basis.hess is not None else None,
+        basis.d3[0] if basis.d3 is not None else None,
+    )
 
-    if el_c.is_macro:
-        # Weld internal macro-cell vertices for smooth C1 basis lighting
+    if el_c.is_macro and max_deriv < 3:
+        # Weld internal macro-cell vertices for smooth lighting on continuous derivatives
         px, py, local_tris, fields = _weld_surface_mesh(px, py, local_tris, fields)
 
     wire_x, wire_y = _cell_wireframe_coords(space, cell_index)
@@ -412,9 +454,16 @@ def _build_basis_plot_data(
     macro_rays = []
     if el_c.is_macro:
         if mesh.cell_type == "triangle":
-            bary = mesh.points[mesh.cells[cell_index]].mean(axis=0)
-            for v_pt in mesh.points[mesh.cells[cell_index]]:
-                macro_rays.append((np.array([v_pt[0], bary[0]]), np.array([v_pt[1], bary[1]])))
+            verts_c = mesh.points[mesh.cells[cell_index]]
+            if el_c.macro_mode == "tri_ps12":
+                v0, v1, v2 = verts_c
+                m0, m1, m2 = 0.5 * (v1 + v2), 0.5 * (v2 + v0), 0.5 * (v0 + v1)
+                for p_a, p_b in ((v0, m0), (v1, m1), (v2, m2), (m0, m1), (m1, m2), (m2, m0)):
+                    macro_rays.append((np.array([p_a[0], p_b[0]]), np.array([p_a[1], p_b[1]])))
+            else:
+                bary = verts_c.mean(axis=0)
+                for v_pt in verts_c:
+                    macro_rays.append((np.array([v_pt[0], bary[0]]), np.array([v_pt[1], bary[1]])))
         elif el_c.macro_mode == "quad_diag":
             from fem.transforms.geometry import quad_diagonal_intersections
 
@@ -488,8 +537,10 @@ def plot_solution_plotly(
         If True (and ``separate_elements=True``), overlays each element's 3D boundary
         curves on the solution surface. Default False.
     component : str
-        Field or derivative to plot: ``"value"`` (default), ``"dx"``, ``"dy"``,
-        ``"grad_norm"``, ``"dxx"``, ``"dxy"``, ``"dyy"``, or ``"laplacian"``.
+        Field or derivative to plot (up to 3rd order for C2 elements):
+        ``"value"``, ``"dx"``, ``"dy"``, ``"grad_norm"``, ``"dxx"``, ``"dxy"``,
+        ``"dyy"``, ``"laplacian"``, ``"dxxx"``, ``"dxxy"``, ``"dxyy"``, ``"dyyy"``,
+        ``"d_lap_x"``, ``"d_lap_y"``, or ``"grad_lap_norm"``.
     """
     import plotly.graph_objects as go
 
@@ -620,6 +671,7 @@ def plot_solution_matplotlib(
     kind: str = "3d",
     cmap: str = "viridis",
     show_mesh: bool = False,
+    component: str = "value",
     ax=None,
 ):
     """Create a Matplotlib 3D trisurf or 2D tripcolor plot using exact per-cell sub-triangulation."""
@@ -628,8 +680,11 @@ def plot_solution_matplotlib(
 
     if kind not in ("3d", "2d"):
         raise ValueError(f"Unknown plot kind '{kind}'. Use '3d' or '2d'.")
+    if component not in _SOLUTION_COMPONENT_LABELS:
+        raise ValueError(f"Unknown component '{component}'. Expected one of {tuple(_SOLUTION_COMPONENT_LABELS)}.")
 
-    px, py, pz, tris = _triangulate_solution(space, u_h, subdivisions)
+    px, py, pz, tris = _triangulate_solution(space, u_h, subdivisions, component=component)
+    comp_label = _SOLUTION_COMPONENT_LABELS[component][1]
 
     created_fig = ax is None
     if created_fig:
@@ -642,7 +697,7 @@ def plot_solution_matplotlib(
         surf = ax.plot_trisurf(px, py, pz, triangles=tris, cmap=cmap, edgecolor="none", antialiased=True)
         ax.set_xlabel("x")
         ax.set_ylabel("y")
-        ax.set_zlabel("u_h")
+        ax.set_zlabel(comp_label)
         if created_fig:
             fig.colorbar(surf, ax=ax, shrink=0.65, pad=0.1)
     else:

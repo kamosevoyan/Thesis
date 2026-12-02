@@ -36,28 +36,31 @@ def _eval_poly_dofs_2d(poly_expr, vars_xy, space):
     fxx = sp.lambdify((x, y), poly_expr.diff(x, x), "numpy")
     fxy = sp.lambdify((x, y), poly_expr.diff(x, y), "numpy")
     fyy = sp.lambdify((x, y), poly_expr.diff(y, y), "numpy")
+    deriv_cache: dict[str, object] = {}
 
     mesh = space.mesh
     u = np.zeros(space.n_dofs, dtype=np.float64)
     for d in range(space.n_dofs):
         px, py = space.dof_coords[d]
-        dt = space.dof_types[d]
-        if dt in ("u", "u_1/3", "u_2/3", "u_center", "u0", "u1", "u2") or str(dt).startswith("u_"):
+        dt = str(space.dof_types[d])
+        if dt in ("u", "u_1/3", "u_2/3", "u_center", "u0", "u1", "u2") or dt.startswith("u_"):
             u[d] = float(f(px, py))
-        elif dt == "ux":
-            u[d] = float(fx(px, py))
-        elif dt == "uy":
-            u[d] = float(fy(px, py))
-        elif dt == "uxx":
-            u[d] = float(fxx(px, py))
-        elif dt == "uxy":
-            u[d] = float(fxy(px, py))
-        elif dt == "uyy":
-            u[d] = float(fyy(px, py))
-        elif dt == "dn":
+        elif dt.startswith("u") and set(dt[1:]) <= {"x", "y"}:
+            fn = deriv_cache.get(dt)
+            if fn is None:
+                nx_ord = dt[1:].count("x")
+                ny_ord = dt[1:].count("y")
+                fn = sp.lambdify((x, y), poly_expr.diff(x, nx_ord).diff(y, ny_ord), "numpy")
+                deriv_cache[dt] = fn
+            u[d] = float(fn(px, py))
+        elif dt == "dn" or dt.startswith("dn_"):
             eid = int(space.dof_entity_id[d])
             nx, ny = mesh.edge_normals[eid]
             u[d] = float(nx * fx(px, py) + ny * fy(px, py))
+        elif dt == "d2n" or dt.startswith("d2n_"):
+            eid = int(space.dof_entity_id[d])
+            nx, ny = mesh.edge_normals[eid]
+            u[d] = float(nx * nx * fxx(px, py) + 2.0 * nx * ny * fxy(px, py) + ny * ny * fyy(px, py))
         else:
             raise ValueError(f"Unhandled dof_type {dt}")
     return u
@@ -80,6 +83,9 @@ def test_registry_contains_all_elements():
         "Bell",
         "HCT",
         "rHCT",
+        "Zenisek",
+        "C2HCT",
+        "C2PS12",
     }
     assert expected.issubset(set(list_elements()))
 

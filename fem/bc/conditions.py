@@ -160,6 +160,47 @@ def _eval_hess_field(
     return np.stack([uxx, uxy, uyy], axis=1)
 
 
+def _fd_tangential_scalar(u_val: ScalarOrFn, pt: np.ndarray, t: np.ndarray, order: int) -> float:
+    """Evaluate 3rd or 4th tangential derivative along unit vector `t` at `pt` (`O(h^4)` stencil)."""
+    if not callable(u_val):
+        return 0.0
+    h = 2.5e-2
+    offsets = np.arange(-3, 4, dtype=np.float64)[:, None] * (h * t[None, :])
+    vals = eval_scalar_field(u_val, pt[None, :] + offsets)
+    if order == 3:
+        w = np.array([-1.0, 8.0, -13.0, 0.0, 13.0, -8.0, 1.0], dtype=np.float64) / (8.0 * h**3)
+    elif order == 4:
+        w = np.array([-1.0, 12.0, -39.0, 56.0, -39.0, 12.0, -1.0], dtype=np.float64) / (6.0 * h**4)
+    else:
+        raise ValueError(f"Unsupported tangential derivative order {order}.")
+    return float(np.dot(w, vals))
+
+
+def _fd_tangential_normal(
+    u_val: ScalarOrFn,
+    grad_val: Callable[..., tuple[np.ndarray, np.ndarray] | np.ndarray] | None,
+    pt: np.ndarray,
+    t: np.ndarray,
+    n: np.ndarray,
+    order_t: int,
+) -> float:
+    """Evaluate `d_t^{order_t} (n . grad u)` at `pt` using `grad_val` (with central-FD fallback)."""
+    if grad_val is None and not callable(u_val):
+        return 0.0
+    h = 2.5e-2 if grad_val is None else 1.5e-2
+    offsets = np.arange(-2, 3, dtype=np.float64)[:, None] * (h * t[None, :])
+    pts_s = pt[None, :] + offsets
+    g_s = _eval_grad_field(u_val, grad_val, pts_s, fd_if_missing=True)
+    gn = g_s @ n
+    if order_t == 2:
+        w = np.array([-1.0, 16.0, -30.0, 16.0, -1.0], dtype=np.float64) / (12.0 * h**2)
+    elif order_t == 3:
+        w = np.array([-1.0, 2.0, 0.0, -2.0, 1.0], dtype=np.float64) / (2.0 * h**3)
+    else:
+        raise ValueError(f"Unsupported tangential normal order {order_t}.")
+    return float(np.dot(w, gn))
+
+
 def _vertex_tag_tangents(mesh, tag: str, corner_angle_deg: float = 15.0) -> dict[int, list[np.ndarray]]:
     """Map each vertex on `tag` to 1 smoothed unit tangent (smooth/endpoint) or multiple tangents (corner)."""
     if tag not in mesh.facet_tags:
@@ -405,7 +446,7 @@ class DirichletBC(BoundaryCondition):
     ``"penalty"``, ``"lagrange"``, or ``"nodal"``.
     """
 
-    _DEFAULT_DOF_TYPES: tuple[str, ...] = ("u", "u_1/3", "u_2/3", "u_1/4", "u_3/4")
+    _DEFAULT_DOF_TYPES: tuple[str, ...] = ("u", "u_1/3", "u_1/2", "u_2/3", "u_1/4", "u_3/4")
     _VALID_METHODS: tuple[str, ...] = (
         "auto",
         "strong",
@@ -652,6 +693,8 @@ class PoissonHermiteBC(BoundaryCondition):
 
             has_grad = "ux" in d_types and "uy" in d_types
             has_hess = self.constrain_tangential_hessian and all(k in d_types for k in ("uxx", "uxy", "uyy"))
+            has_d3 = all(k in d_types for k in ("uxxx", "uxxy", "uxyy", "uyyy"))
+            has_d4 = all(k in d_types for k in ("uxxxx", "uxxxy", "uxxyy", "uxyyy", "uyyyy"))
             g_all = _eval_grad_field(self.u_val, self.grad_val, pts_v, fd_if_missing=True) if has_grad else None
             h_all = (
                 _eval_hess_field(self.u_val, self.grad_val, self.hess_val, pts_v, fd_from_u=True) if has_hess else None
@@ -704,6 +747,27 @@ class PoissonHermiteBC(BoundaryCondition):
                             tx, ty = float(t[0]), float(t[1])
                             r_tt = np.array([tx * tx, 2.0 * tx * ty, ty * ty], dtype=np.float64)
                             eqs3.append((r_tt, float(r_tt @ hk)))
+                    if has_d3:
+                        key4 = tuple(int(v_map[v_i, d_types.index(nm)]) for nm in ("uxxx", "uxxy", "uxyy", "uyyy"))
+                        eqs4 = blocks.setdefault(key4, [])
+                        pt_v = pts_v[k]
+                        for t in tangents:
+                            tx, ty = float(t[0]), float(t[1])
+                            r_ttt = np.array([tx**3, 3.0 * tx**2 * ty, 3.0 * tx * ty**2, ty**3], dtype=np.float64)
+                            eqs4.append((r_ttt, _fd_tangential_scalar(self.u_val, pt_v, t, order=3)))
+                    if has_d4:
+                        key5_d4 = tuple(
+                            int(v_map[v_i, d_types.index(nm)]) for nm in ("uxxxx", "uxxxy", "uxxyy", "uxyyy", "uyyyy")
+                        )
+                        eqs5_d4 = blocks.setdefault(key5_d4, [])
+                        pt_v = pts_v[k]
+                        for t in tangents:
+                            tx, ty = float(t[0]), float(t[1])
+                            r_tttt = np.array(
+                                [tx**4, 4.0 * tx**3 * ty, 6.0 * tx**2 * ty**2, 4.0 * tx * ty**3, ty**4],
+                                dtype=np.float64,
+                            )
+                            eqs5_d4.append((r_tttt, _fd_tangential_scalar(self.u_val, pt_v, t, order=4)))
 
         # Edge scalar u DOFs (e.g. FullHeptic u_1/4, u_3/4 on boundary edges)
         if len(layout.edge_dofs) > 0:
@@ -978,6 +1042,71 @@ class ClampedBC(BoundaryCondition):
                     r_nt = np.array([nx * tx, nx * ty + ny * tx, ny * ty], dtype=np.float64)
                     eqs.append((r_tt, float(r_tt @ hk)))
                     eqs.append((r_nt, float(r_nt @ hk)))
+
+            if all(nm in v_types for nm in ("uxxx", "uxxy", "uxyy", "uyyy")):
+                idx4 = tuple(v_types.index(nm) for nm in ("uxxx", "uxxy", "uxyy", "uyyy"))
+                for k, v in enumerate(bnd_verts):
+                    v_i = int(v)
+                    key4 = tuple(int(v_map[v_i, i]) for i in idx4)
+                    eqs4 = blocks.setdefault(key4, [])
+                    pt_v = pts_v[k]
+                    tangents = [curved_vgeom[v_i][0]] if v_i in curved_vgeom else vert_tangents[v_i]
+                    for t in tangents:
+                        tx, ty = float(t[0]), float(t[1])
+                        nx, ny = ty, -tx
+                        r_ttt = np.array([tx**3, 3.0 * tx**2 * ty, 3.0 * tx * ty**2, ty**3], dtype=np.float64)
+                        r_ttn = np.array(
+                            [
+                                tx * tx * nx,
+                                tx * tx * ny + 2.0 * tx * ty * nx,
+                                ty * ty * nx + 2.0 * tx * ty * ny,
+                                ty * ty * ny,
+                            ],
+                            dtype=np.float64,
+                        )
+                        eqs4.append((r_ttt, _fd_tangential_scalar(self.u_val, pt_v, t, order=3)))
+                        eqs4.append(
+                            (
+                                r_ttn,
+                                _fd_tangential_normal(
+                                    self.u_val, self.grad_val, pt_v, t, np.array([nx, ny]), order_t=2
+                                ),
+                            )
+                        )
+
+            if all(nm in v_types for nm in ("uxxxx", "uxxxy", "uxxyy", "uxyyy", "uyyyy")):
+                idx5 = tuple(v_types.index(nm) for nm in ("uxxxx", "uxxxy", "uxxyy", "uxyyy", "uyyyy"))
+                for k, v in enumerate(bnd_verts):
+                    v_i = int(v)
+                    key5 = tuple(int(v_map[v_i, i]) for i in idx5)
+                    eqs5 = blocks.setdefault(key5, [])
+                    pt_v = pts_v[k]
+                    tangents = [curved_vgeom[v_i][0]] if v_i in curved_vgeom else vert_tangents[v_i]
+                    for t in tangents:
+                        tx, ty = float(t[0]), float(t[1])
+                        nx, ny = ty, -tx
+                        r_tttt = np.array(
+                            [tx**4, 4.0 * tx**3 * ty, 6.0 * tx**2 * ty**2, 4.0 * tx * ty**3, ty**4], dtype=np.float64
+                        )
+                        r_tttn = np.array(
+                            [
+                                tx**3 * nx,
+                                tx**3 * ny + 3.0 * tx**2 * ty * nx,
+                                3.0 * tx * ty**2 * nx + 3.0 * tx**2 * ty * ny,
+                                ty**3 * nx + 3.0 * tx * ty**2 * ny,
+                                ty**3 * ny,
+                            ],
+                            dtype=np.float64,
+                        )
+                        eqs5.append((r_tttt, _fd_tangential_scalar(self.u_val, pt_v, t, order=4)))
+                        eqs5.append(
+                            (
+                                r_tttn,
+                                _fd_tangential_normal(
+                                    self.u_val, self.grad_val, pt_v, t, np.array([nx, ny]), order_t=3
+                                ),
+                            )
+                        )
 
         return scalars, blocks
 

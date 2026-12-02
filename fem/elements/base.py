@@ -21,6 +21,7 @@ class DofLayout:
     cell_dofs: tuple[str, ...] = ()
     discontinuous: bool = False
     edge_dof_s: tuple[float, ...] | None = None
+    edge_dof_flip_perm: tuple[int, ...] | None = None
     cell_dof_ref_coords: tuple[tuple[float, ...], ...] | None = None
 
     def total_dofs(self, ref_cell: ReferenceCell) -> int:
@@ -41,6 +42,7 @@ class Tabulation:
     values: np.ndarray  # (N_q, N_ref) or (N_q, N_ref, val_dim)
     grads: np.ndarray | None = None  # (N_q, N_ref, dim)
     hess: np.ndarray | None = None  # (N_q, N_ref, dim, dim)
+    d3: np.ndarray | None = None  # (N_q, N_ref, dim, dim, dim)
 
 
 @dataclass
@@ -50,6 +52,7 @@ class PhysicalBasis:
     values: np.ndarray  # (N_c, N_q, N_dofs) or (N_c, N_q, N_dofs, val_dim)
     grads: np.ndarray | None = None  # (N_c, N_q, N_dofs, dim)
     hess: np.ndarray | None = None  # (N_c, N_q, N_dofs, dim, dim)
+    d3: np.ndarray | None = None  # (N_c, N_q, N_dofs, dim, dim, dim)
 
 
 class FiniteElement(ABC):
@@ -84,14 +87,17 @@ class FiniteElement(ABC):
         self, tab: Tabulation, geom, mesh, cell_indices: np.ndarray, is_affine: bool = True, geometry_map=None
     ) -> PhysicalBasis:
         """Push forward reference tabulation onto physical cells."""
-        from fem.transforms.dof_transform import pushforward_scalar
+        from fem.transforms.dof_transform import pushforward_d3, pushforward_scalar
 
         if self.uses_geometry_map_in_transform:
             M = self.transform_matrix(mesh, cell_indices, geometry_map=geometry_map)
         else:
             M = self.transform_matrix(mesh, cell_indices)
         val, grad, hess = pushforward_scalar(tab.values, tab.grads, tab.hess, geom, M=M, is_affine=is_affine)
-        return PhysicalBasis(values=val, grads=grad, hess=hess)
+        d3 = None
+        if tab.d3 is not None:
+            d3 = pushforward_d3(tab.d3, grad, hess, geom, M=M, is_affine=is_affine)
+        return PhysicalBasis(values=val, grads=grad, hess=hess, d3=d3)
 
 
 def _eval_monomial_basis_2d(pts: np.ndarray, exps: list[tuple[int, int]], C: np.ndarray, max_deriv: int) -> Tabulation:
@@ -134,7 +140,24 @@ def _eval_monomial_basis_2d(pts: np.ndarray, exps: list[tuple[int, int]], C: np.
         hess[:, :, 1, 0] = Hxy
         hess[:, :, 1, 1] = Hyy
 
-    return Tabulation(values=values, grads=grads, hess=hess)
+    d3 = None
+    if max_deriv >= 3:
+        z = np.zeros(n_q, dtype=np.float64)
+        V_xxx = np.stack([p * (p - 1) * (p - 2) * xp[p - 3] * yp[q] if p > 2 else z for p, q in exps], axis=1)
+        V_xxy = np.stack([p * (p - 1) * q * xp[p - 2] * yp[q - 1] if (p > 1 and q > 0) else z for p, q in exps], axis=1)
+        V_xyy = np.stack([p * q * (q - 1) * xp[p - 1] * yp[q - 2] if (p > 0 and q > 1) else z for p, q in exps], axis=1)
+        V_yyy = np.stack([q * (q - 1) * (q - 2) * xp[p] * yp[q - 3] if q > 2 else z for p, q in exps], axis=1)
+        Dxxx = V_xxx @ C.T
+        Dxxy = V_xxy @ C.T
+        Dxyy = V_xyy @ C.T
+        Dyyy = V_yyy @ C.T
+        d3 = np.empty((n_q, C.shape[0], 2, 2, 2), dtype=np.float64)
+        d3[:, :, 0, 0, 0] = Dxxx
+        d3[:, :, 0, 0, 1] = d3[:, :, 0, 1, 0] = d3[:, :, 1, 0, 0] = Dxxy
+        d3[:, :, 0, 1, 1] = d3[:, :, 1, 0, 1] = d3[:, :, 1, 1, 0] = Dxyy
+        d3[:, :, 1, 1, 1] = Dyyy
+
+    return Tabulation(values=values, grads=grads, hess=hess, d3=d3)
 
 
 def _eval_monomial_basis_3d(

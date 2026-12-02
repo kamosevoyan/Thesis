@@ -39,6 +39,72 @@ def _subdivide_triangle_grid(subdivisions: int) -> tuple[np.ndarray, np.ndarray]
     return np.asarray(pts, dtype=np.float64), np.asarray(tris, dtype=np.int64)
 
 
+def _macro_subcell_polygons(cell_type: str, macro_mode: str | None) -> list[np.ndarray]:
+    """Return reference vertex polygons for each subcell of a 2D macro element."""
+    if cell_type == "triangle":
+        if macro_mode == "tri_ps12":
+            from fem.reference.quadrature import ps12_ref_subtriangles
+
+            subtris, _ = ps12_ref_subtriangles()
+            return [subtris[i] for i in range(subtris.shape[0])]
+        bary = np.array([1.0 / 3.0, 1.0 / 3.0], dtype=np.float64)
+        verts = np.array([[0.0, 0.0], [1.0, 0.0], [0.0, 1.0]], dtype=np.float64)
+        return [
+            np.stack([verts[0], verts[1], bary]),
+            np.stack([verts[1], verts[2], bary]),
+            np.stack([verts[2], verts[0], bary]),
+        ]
+    if cell_type == "quad":
+        if macro_mode == "quad_diag":
+            center = np.array([0.5, 0.5], dtype=np.float64)
+            verts = np.array([[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]], dtype=np.float64)
+            return [
+                np.stack([verts[0], verts[1], center]),
+                np.stack([verts[1], verts[2], center]),
+                np.stack([verts[2], verts[3], center]),
+                np.stack([verts[3], verts[0], center]),
+            ]
+        if macro_mode in ("quad_grid_2", "quad_grid_3"):
+            k = 2 if macro_mode == "quad_grid_2" else 3
+            polys = []
+            for ix in range(k):
+                for iy in range(k):
+                    x0, x1 = ix / k, (ix + 1) / k
+                    y0, y1 = iy / k, (iy + 1) / k
+                    polys.append(np.array([[x0, y0], [x1, y0], [x1, y1], [x0, y1]], dtype=np.float64))
+            return polys
+    raise ValueError(f"Unsupported macro cell layout ({cell_type!r}, {macro_mode!r}).")
+
+
+def _subdivide_ref_subtriangles(subtris: list[np.ndarray], s_sub: int) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Tile a reference triangle grid independently across each macro subtriangle."""
+    base_pts, base_tris = _subdivide_triangle_grid(s_sub)
+    u = base_pts[:, 0:1]
+    v = base_pts[:, 1:2]
+    l0 = 1.0 - u - v
+    n_pts_sub = len(base_pts)
+    all_pts, all_tris, all_ids = [], [], []
+    for sid, poly in enumerate(subtris):
+        p0, p1, p2 = poly[0], poly[1], poly[2]
+        all_pts.append(l0 * p0[None, :] + u * p1[None, :] + v * p2[None, :])
+        all_tris.append(base_tris + sid * n_pts_sub)
+        all_ids.append(np.full(n_pts_sub, sid, dtype=np.int64))
+    return (np.concatenate(all_pts, axis=0), np.concatenate(all_tris, axis=0), np.concatenate(all_ids, axis=0))
+
+
+def _closed_polygon_ref_samples(verts: np.ndarray, subdivisions: int) -> np.ndarray:
+    """Sample a closed reference polygon boundary for 3D edge overlay."""
+    s_edge = np.linspace(0.0, 1.0, max(2, int(subdivisions) + 1))
+    n_v = len(verts)
+    edge_ref_list = []
+    for iv in range(n_v):
+        va = verts[iv]
+        vb = verts[(iv + 1) % n_v]
+        seg = (1.0 - s_edge[:, None]) * va[None, :] + s_edge[:, None] * vb[None, :]
+        edge_ref_list.append(seg if iv == 0 else seg[1:])
+    return np.concatenate(edge_ref_list, axis=0)
+
+
 def _subdivide_ref_cell(
     cell_type: str, subdivisions: int, macro: bool = False, macro_mode: str | None = None
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray | None]:
@@ -49,53 +115,14 @@ def _subdivide_ref_cell(
             pts, tris = _subdivide_triangle_grid(s)
             return pts, tris, None
 
-        # Subdivide each macro-subtriangle independently (12 for PS-12, 3 for HCT/rHCT)
+        # Subdivide each macro-subtriangle independently (12 for PS-12, 3 for HCT/rHCT/C2HCT)
         s_sub = max(2, s // 2)
-        base_pts, base_tris = _subdivide_triangle_grid(s_sub)
-        if macro_mode == "tri_ps12":
-            from fem.reference.quadrature import ps12_ref_subtriangles
-
-            subtris, _ = ps12_ref_subtriangles()
-        else:
-            bary = np.array([1.0 / 3.0, 1.0 / 3.0], dtype=np.float64)
-            verts = np.array([[0.0, 0.0], [1.0, 0.0], [0.0, 1.0]], dtype=np.float64)
-            subtris = [(verts[0], verts[1], bary), (verts[1], verts[2], bary), (verts[2], verts[0], bary)]
-        u = base_pts[:, 0:1]
-        v = base_pts[:, 1:2]
-        l0 = 1.0 - u - v
-        n_pts_sub = len(base_pts)
-
-        all_pts = []
-        all_tris = []
-        all_ids = []
-        for sid, (p0, p1, p2) in enumerate(subtris):
-            all_pts.append(l0 * p0[None, :] + u * p1[None, :] + v * p2[None, :])
-            all_tris.append(base_tris + sid * n_pts_sub)
-            all_ids.append(np.full(n_pts_sub, sid, dtype=np.int64))
-        return (np.concatenate(all_pts, axis=0), np.concatenate(all_tris, axis=0), np.concatenate(all_ids, axis=0))
+        return _subdivide_ref_subtriangles(_macro_subcell_polygons("triangle", macro_mode), s_sub)
 
     if cell_type == "quad":
         if macro_mode == "quad_diag":
             s_sub = max(2, s // 2)
-            base_pts, base_tris = _subdivide_triangle_grid(s_sub)
-            center = np.array([0.5, 0.5], dtype=np.float64)
-            verts = np.array([[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]], dtype=np.float64)
-            subtris = [
-                (verts[0], verts[1], center),
-                (verts[1], verts[2], center),
-                (verts[2], verts[3], center),
-                (verts[3], verts[0], center),
-            ]
-            u = base_pts[:, 0:1]
-            v = base_pts[:, 1:2]
-            l0 = 1.0 - u - v
-            n_pts_sub = len(base_pts)
-            all_pts, all_tris, all_ids = [], [], []
-            for sid, (p0, p1, p2) in enumerate(subtris):
-                all_pts.append(l0 * p0[None, :] + u * p1[None, :] + v * p2[None, :])
-                all_tris.append(base_tris + sid * n_pts_sub)
-                all_ids.append(np.full(n_pts_sub, sid, dtype=np.int64))
-            return (np.concatenate(all_pts, axis=0), np.concatenate(all_tris, axis=0), np.concatenate(all_ids, axis=0))
+            return _subdivide_ref_subtriangles(_macro_subcell_polygons("quad", "quad_diag"), s_sub)
 
         if macro_mode in ("quad_grid_2", "quad_grid_3"):
             k = 2 if macro_mode == "quad_grid_2" else 3
@@ -503,8 +530,10 @@ def plot_solution_plotly(
     title: str = "FEM Solution",
     colorscale: str = "Viridis",
     separate_elements: bool = False,
+    separate_subtriangles: bool = False,
     element_colors: Iterable[str] | None = None,
     element_shrink: float = 0.0,
+    subtriangle_shrink: float = 0.0,
     show_element_edges: bool = False,
     component: str = "value",
     aspect: str | dict[str, float] = "auto",
@@ -522,20 +551,31 @@ def plot_solution_plotly(
     title : str
         Figure title.
     colorscale : str
-        Plotly colorscale used when ``separate_elements=False``.
+        Plotly colorscale used when ``separate_elements=False`` and
+        ``separate_subtriangles=False``.
     separate_elements : bool
         If True, plots each mesh element as an independent, un-glued ``go.Mesh3d``
         trace with its own distinct color so individual elements and inter-element
         jumps/boundaries are clearly visible. Default False.
+    separate_subtriangles : bool
+        If True (or when ``subtriangle_shrink > 0``), plots each macro subtriangle/subcell
+        separately as an independent colored ``go.Mesh3d`` trace (e.g. 3 subtriangles for
+        HCT/rHCT/C2HCT, 12 for C2PS12, 4 for FVS). For non-macro elements, behaves like
+        ``separate_elements=True``. Default False.
     element_colors : iterable of str, optional
-        Custom color sequence cycled across elements when ``separate_elements=True``.
+        Custom color sequence cycled across plotted pieces when separated plotting is active.
         If omitted, generates visually distinct colors automatically.
     element_shrink : float
-        Optional shrink factor in ``[0, 1)`` pulling each element's ``(x, y)``
-        coordinates toward its centroid when ``separate_elements=True``. Default 0.0.
+        Optional shrink factor in ``[0, 1)`` pulling each global element toward its
+        element centroid (automatically enables ``separate_elements`` when > 0). Default 0.0.
+    subtriangle_shrink : float
+        Optional shrink factor in ``[0, 1)`` pulling each macro subtriangle/subcell toward
+        its own subcell centroid before ``element_shrink`` is applied (automatically enables
+        ``separate_subtriangles`` when > 0). Combines hierarchically with ``element_shrink``
+        to control global inter-element and internal macro gaps independently. Default 0.0.
     show_element_edges : bool
-        If True (and ``separate_elements=True``), overlays each element's 3D boundary
-        curves on the solution surface. Default False.
+        If True (and ``separate_elements=True`` or ``separate_subtriangles=True``),
+        overlays each piece's 3D boundary curves on the solution surface. Default False.
     component : str
         Field or derivative to plot (up to 3rd order for C2 elements):
         ``"value"``, ``"dx"``, ``"dy"``, ``"grad_norm"``, ``"dxx"``, ``"dxy"``,
@@ -546,9 +586,15 @@ def plot_solution_plotly(
 
     if component not in _SOLUTION_COMPONENT_LABELS:
         raise ValueError(f"Unknown component '{component}'. Expected one of {tuple(_SOLUTION_COMPONENT_LABELS)}.")
+    if not (0.0 <= element_shrink < 1.0):
+        raise ValueError(f"element_shrink must satisfy 0 <= element_shrink < 1, got {element_shrink}.")
+    if not (0.0 <= subtriangle_shrink < 1.0):
+        raise ValueError(f"subtriangle_shrink must satisfy 0 <= subtriangle_shrink < 1, got {subtriangle_shrink}.")
     comp_label = _SOLUTION_COMPONENT_LABELS[component][1]
+    eff_sep_sub = bool(separate_subtriangles or subtriangle_shrink > 0.0)
+    eff_sep_el = bool(separate_elements or eff_sep_sub or element_shrink > 0.0)
 
-    if not separate_elements:
+    if not eff_sep_el:
         px, py, pz, tris = _triangulate_solution(space, u_h, subdivisions, component=component)
         traces = [
             go.Mesh3d(
@@ -568,8 +614,6 @@ def plot_solution_plotly(
     else:
         if space.mesh.dim != 2:
             raise ValueError("Solution surface visualization only supports 2D meshes.")
-        if not (0.0 <= element_shrink < 1.0):
-            raise ValueError(f"element_shrink must satisfy 0 <= element_shrink < 1, got {element_shrink}.")
 
         mesh = space.mesh
         el = space.element
@@ -578,68 +622,94 @@ def plot_solution_plotly(
         )
         phys_pts, vals, comp_label = _extract_solution_component(space, u_h, ref_pts, subcell_ids, component)
 
-        colors = _distinct_element_colors(mesh.n_cells, element_colors)
-        show_leg = mesh.n_cells <= 30
+        split_subcells = bool(eff_sep_sub and subcell_ids is not None)
+        if split_subcells:
+            assert subcell_ids is not None
+            n_sub = int(subcell_ids.max()) + 1
+            patch_specs = []
+            for sid in range(n_sub):
+                pt_mask = subcell_ids == sid
+                tri_mask = subcell_ids[local_tris[:, 0]] == sid
+                old_to_new = np.cumsum(pt_mask) - 1
+                tris_sub = old_to_new[local_tris[tri_mask]]
+                patch_specs.append((sid, pt_mask, tris_sub))
+        else:
+            patch_specs = [(None, slice(None), local_tris)]
+
+        n_patches = mesh.n_cells * len(patch_specs)
+        colors = _distinct_element_colors(n_patches, element_colors)
+        show_leg = n_patches <= 30
         traces = []
+        el_centroids = np.stack([phys_pts[:, :, 0].mean(axis=1), phys_pts[:, :, 1].mean(axis=1)], axis=1)
+        sub_centroids: dict[tuple[int, int | None], tuple[float, float]] = {}
+        eff_sub_shrink = subtriangle_shrink if split_subcells else 0.0
 
-        for cid in range(mesh.n_cells):
-            px_c = phys_pts[cid, :, 0].copy()
-            py_c = phys_pts[cid, :, 1].copy()
-            pz_c = vals[cid]
+        def _shrink_xy(x_arr: np.ndarray, y_arr: np.ndarray, cid: int, sid: int | None):
+            sx, sy = x_arr.copy(), y_arr.copy()
+            if eff_sub_shrink > 0.0:
+                scx, scy = sub_centroids[(cid, sid)]
+                sx = scx + (1.0 - eff_sub_shrink) * (sx - scx)
+                sy = scy + (1.0 - eff_sub_shrink) * (sy - scy)
             if element_shrink > 0.0:
-                cx = float(px_c.mean())
-                cy = float(py_c.mean())
-                px_c = cx + (1.0 - element_shrink) * (px_c - cx)
-                py_c = cy + (1.0 - element_shrink) * (py_c - cy)
+                ecx, ecy = float(el_centroids[cid, 0]), float(el_centroids[cid, 1])
+                sx = ecx + (1.0 - element_shrink) * (sx - ecx)
+                sy = ecy + (1.0 - element_shrink) * (sy - ecy)
+            return sx, sy
 
-            traces.append(
-                go.Mesh3d(
-                    x=px_c,
-                    y=py_c,
-                    z=pz_c,
-                    i=local_tris[:, 0],
-                    j=local_tris[:, 1],
-                    k=local_tris[:, 2],
-                    color=colors[cid],
-                    name=f"Element {cid}",
-                    hovertemplate=(
-                        f"Element {cid}<br>x: %{{x:.4g}}<br>y: %{{y:.4g}}<br>{comp_label}: %{{z:.4g}}<extra></extra>"
-                    ),
-                    flatshading=False,
-                    lighting=dict(ambient=0.55, diffuse=0.75, specular=0.2, roughness=0.6),
-                    showscale=False,
-                    showlegend=show_leg,
+        patch_idx = 0
+        for cid in range(mesh.n_cells):
+            for sid, pt_mask, tris_sub in patch_specs:
+                px_raw = phys_pts[cid, pt_mask, 0]
+                py_raw = phys_pts[cid, pt_mask, 1]
+                pz_c = vals[cid, pt_mask]
+                sub_centroids[(cid, sid)] = (float(px_raw.mean()), float(py_raw.mean()))
+                px_c, py_c = _shrink_xy(px_raw, py_raw, cid, sid)
+
+                label_c = f"Element {cid}.{sid}" if split_subcells else f"Element {cid}"
+                traces.append(
+                    go.Mesh3d(
+                        x=px_c,
+                        y=py_c,
+                        z=pz_c,
+                        i=tris_sub[:, 0],
+                        j=tris_sub[:, 1],
+                        k=tris_sub[:, 2],
+                        color=colors[patch_idx],
+                        name=label_c,
+                        hovertemplate=(
+                            f"{label_c}<br>x: %{{x:.4g}}<br>y: %{{y:.4g}}<br>{comp_label}: %{{z:.4g}}<extra></extra>"
+                        ),
+                        flatshading=False,
+                        lighting=dict(ambient=0.55, diffuse=0.75, specular=0.2, roughness=0.6),
+                        showscale=False,
+                        showlegend=show_leg,
+                    )
                 )
-            )
+                patch_idx += 1
 
         if show_element_edges:
-            s_edge = np.linspace(0.0, 1.0, max(2, int(subdivisions) + 1))
-            ref_verts = mesh.ref_cell.vertices
-            n_v = mesh.ref_cell.n_vertices
-            edge_ref_list = []
-            for iv in range(n_v):
-                va = ref_verts[iv]
-                vb = ref_verts[(iv + 1) % n_v]
-                seg = (1.0 - s_edge[:, None]) * va[None, :] + s_edge[:, None] * vb[None, :]
-                edge_ref_list.append(seg if iv == 0 else seg[1:])
-            border_ref = np.concatenate(edge_ref_list, axis=0)
-            edge_phys, edge_vals, _ = _extract_solution_component(space, u_h, border_ref, None, component)
+            if split_subcells:
+                sub_polys = _macro_subcell_polygons(mesh.cell_type, el.macro_mode)
+                border_specs = [
+                    (sid, _closed_polygon_ref_samples(poly, max(2, int(subdivisions) // 2)))
+                    for sid, poly in enumerate(sub_polys)
+                ]
+            else:
+                border_specs = [(None, _closed_polygon_ref_samples(mesh.ref_cell.vertices, subdivisions))]
+
             ex_all, ey_all, ez_all = [], [], []
-            for cid in range(mesh.n_cells):
-                ex = edge_phys[cid, :, 0].copy()
-                ey = edge_phys[cid, :, 1].copy()
-                ez = edge_vals[cid]
-                if element_shrink > 0.0:
-                    cx = float(phys_pts[cid, :, 0].mean())
-                    cy = float(phys_pts[cid, :, 1].mean())
-                    ex = cx + (1.0 - element_shrink) * (ex - cx)
-                    ey = cy + (1.0 - element_shrink) * (ey - cy)
-                ex_all.extend(ex.tolist())
-                ey_all.extend(ey.tolist())
-                ez_all.extend(ez.tolist())
-                ex_all.append(None)
-                ey_all.append(None)
-                ez_all.append(None)
+            for sid, border_ref in border_specs:
+                sub_arg = np.full(len(border_ref), sid, dtype=np.int64) if sid is not None else None
+                edge_phys, edge_vals, _ = _extract_solution_component(space, u_h, border_ref, sub_arg, component)
+                for cid in range(mesh.n_cells):
+                    ex, ey = _shrink_xy(edge_phys[cid, :, 0], edge_phys[cid, :, 1], cid, sid)
+                    ez = edge_vals[cid]
+                    ex_all.extend(ex.tolist())
+                    ey_all.extend(ey.tolist())
+                    ez_all.extend(ez.tolist())
+                    ex_all.append(None)
+                    ey_all.append(None)
+                    ez_all.append(None)
             traces.append(
                 go.Scatter3d(
                     x=ex_all,
@@ -647,7 +717,7 @@ def plot_solution_plotly(
                     z=ez_all,
                     mode="lines",
                     line=dict(color="black", width=2),
-                    name="Element edges",
+                    name="Subtriangle edges" if split_subcells else "Element edges",
                     showlegend=False,
                 )
             )

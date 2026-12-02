@@ -208,3 +208,66 @@ def test_plot_solution_plotly_derivative_components(component):
     assert pts.shape == (mesh.n_cells, 1, 2)
     assert vals.shape == (mesh.n_cells, 1)
     assert isinstance(label, str) and len(label) > 0
+
+
+@pytest.mark.parametrize(
+    "el_name,to_quads,expected_sub",
+    [("HCT", False, 3), ("C2PS12", False, 12), ("FVS", True, 4), ("BSQ3", True, 9), ("P2", False, 1)],
+)
+def test_plot_solution_plotly_separate_subtriangles(el_name, to_quads, expected_sub):
+    """Verify separate_subtriangles renders each macro subcell with distinct color, shrink, and edges."""
+    mesh = structured_rectangle_tri(1, 1, to_quads=to_quads)
+    V = FunctionSpace(mesh, create_element(el_name))
+    u_h = np.zeros(V.n_dofs, dtype=np.float64)
+    u_mask = np.array([dt == "u" or str(dt).startswith("u_") or dt in ("u0", "u1", "u2") for dt in V.dof_types])
+    u_h[u_mask] = np.sin(np.pi * V.dof_coords[u_mask, 0])
+
+    fig = plot_solution_plotly(V, u_h, subdivisions=4, separate_subtriangles=True)
+    n_expected = mesh.n_cells * expected_sub
+    assert len(fig.data) == n_expected
+    assert len({tr.color for tr in fig.data}) == n_expected
+
+    # 1. Global element_shrink alone shrinks subcells around their parent element centroid
+    fig_el_only = plot_solution_plotly(V, u_h, subdivisions=4, separate_subtriangles=True, element_shrink=0.2)
+    # 2. subtriangle_shrink alone shrinks each macro subcell around its own subcell centroid
+    fig_sub_only = plot_solution_plotly(V, u_h, subdivisions=4, separate_subtriangles=True, subtriangle_shrink=0.25)
+    # 3. Hierarchical combination applies subtriangle_shrink followed by element_shrink
+    fig_both = plot_solution_plotly(
+        V,
+        u_h,
+        subdivisions=4,
+        separate_elements=True,
+        separate_subtriangles=True,
+        element_shrink=0.2,
+        subtriangle_shrink=0.1,
+        show_element_edges=True,
+        component="dxxx" if el_name == "C2PS12" else "value",
+    )
+    assert len(fig_both.data) == n_expected + 1
+    assert fig_both.data[-1].type == "scatter3d"
+    assert fig_both.data[-1].name == ("Subtriangle edges" if expected_sub > 1 else "Element edges")
+    assert fig_both.data[-1].x.count(None) == n_expected
+
+    for cid in range(mesh.n_cells):
+        sl = slice(cid * expected_sub, (cid + 1) * expected_sub)
+        ecx = float(np.mean(np.concatenate([fig.data[i].x for i in range(*sl.indices(n_expected))])))
+        for sid in range(expected_sub):
+            idx = cid * expected_sub + sid
+            tr0 = fig.data[idx]
+            tr_el = fig_el_only.data[idx]
+            tr_sub = fig_sub_only.data[idx]
+            tr_both = fig_both.data[idx]
+            scx = float(np.mean(tr0.x))
+            assert np.allclose(tr_el.x - ecx, 0.8 * (tr0.x - ecx))
+            sub_scale = 0.75 if expected_sub > 1 else 1.0
+            assert np.allclose(tr_sub.x - scx, sub_scale * (tr0.x - scx))
+            sub_step = scx + (0.9 if expected_sub > 1 else 1.0) * (tr0.x - scx)
+            assert np.allclose(tr_both.x, ecx + 0.8 * (sub_step - ecx))
+            if el_name != "C2PS12":
+                assert np.allclose(tr_both.z, tr0.z)
+
+    if el_name == "HCT":
+        with pytest.raises(ValueError):
+            plot_solution_plotly(V, u_h, subtriangle_shrink=-0.1)
+        with pytest.raises(ValueError):
+            plot_solution_plotly(V, u_h, subtriangle_shrink=1.0)

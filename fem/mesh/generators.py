@@ -335,6 +335,86 @@ def _finalize_gmsh_embeds(gmsh, plane: int, interior_tags: list[int], size_overr
         gmsh.model.mesh.embed(0, interior_tags, 2, plane)
 
 
+def _build_conic_ogrid_gmsh_surfaces(
+    gmsh,
+    xc: float,
+    yc: float,
+    rx: float,
+    ry: float,
+    mesh_size: float,
+    transfinite_n: int,
+    transfinite_radial_n: int | None = None,
+    inner_ratio: float = 0.55,
+    arrangement: str = "Alternate",
+    recombine: bool = False,
+) -> tuple[list[int], list[int]]:
+    """Build a 5-patch O-grid transfinite conic (circle/ellipse) surface without 180-degree corner singularities."""
+    if transfinite_n < 2:
+        raise ValueError(f"transfinite_n must be >= 2, got {transfinite_n}.")
+    if not (0.15 < inner_ratio < 0.85):
+        raise ValueError(f"inner_ratio must lie in (0.15, 0.85), got {inner_ratio}.")
+
+    scale = max(float(rx), float(ry), 1.0)
+    is_circle = abs(rx - ry) <= 1e-13 * scale
+    r_in_x = inner_ratio * rx
+    r_in_y = inner_ratio * ry
+
+    if transfinite_radial_n is None:
+        avg_rad = 0.5 * ((rx - r_in_x) + (ry - r_in_y))
+        inner_side = float(np.hypot(r_in_x, r_in_y))
+        outer_arc = 0.25 * np.pi * (3.0 * (rx + ry) - np.sqrt((3.0 * rx + ry) * (rx + 3.0 * ry)))
+        avg_tan = 0.5 * (inner_side + outer_arc)
+        n_rad = max(2, int(round(1.0 + (transfinite_n - 1) * avg_rad / avg_tan)))
+    else:
+        if transfinite_radial_n < 2:
+            raise ValueError(f"transfinite_radial_n must be >= 2, got {transfinite_radial_n}.")
+        n_rad = int(transfinite_radial_n)
+
+    c = gmsh.model.geo.addPoint(xc, yc, 0.0, mesh_size)
+    p = [
+        gmsh.model.geo.addPoint(xc + rx, yc, 0.0, mesh_size),
+        gmsh.model.geo.addPoint(xc, yc + ry, 0.0, mesh_size),
+        gmsh.model.geo.addPoint(xc - rx, yc, 0.0, mesh_size),
+        gmsh.model.geo.addPoint(xc, yc - ry, 0.0, mesh_size),
+    ]
+    q = [
+        gmsh.model.geo.addPoint(xc + r_in_x, yc, 0.0, mesh_size),
+        gmsh.model.geo.addPoint(xc, yc + r_in_y, 0.0, mesh_size),
+        gmsh.model.geo.addPoint(xc - r_in_x, yc, 0.0, mesh_size),
+        gmsh.model.geo.addPoint(xc, yc - r_in_y, 0.0, mesh_size),
+    ]
+
+    l_c = [gmsh.model.geo.addLine(q[i], q[(i + 1) % 4]) for i in range(4)]
+    l_r = [gmsh.model.geo.addLine(q[i], p[i]) for i in range(4)]
+    maj_pt = p[0] if rx >= ry else p[1]
+    arcs = [
+        (
+            gmsh.model.geo.addCircleArc(p[i], c, p[(i + 1) % 4])
+            if is_circle
+            else gmsh.model.geo.addEllipseArc(p[i], c, maj_pt, p[(i + 1) % 4])
+        )
+        for i in range(4)
+    ]
+
+    s_center = gmsh.model.geo.addPlaneSurface([gmsh.model.geo.addCurveLoop(l_c)])
+    surfs = [s_center] + [
+        gmsh.model.geo.addPlaneSurface([gmsh.model.geo.addCurveLoop([l_r[i], arcs[i], -l_r[(i + 1) % 4], -l_c[i]])])
+        for i in range(4)
+    ]
+
+    gmsh.model.geo.synchronize()
+    for crv in l_c + arcs:
+        gmsh.model.mesh.setTransfiniteCurve(crv, transfinite_n)
+    for crv in l_r:
+        gmsh.model.mesh.setTransfiniteCurve(crv, n_rad)
+    for srf in surfs:
+        gmsh.model.mesh.setTransfiniteSurface(srf, arrangement=arrangement)
+        if recombine:
+            gmsh.model.mesh.setRecombine(2, srf)
+
+    return surfs, arcs
+
+
 def gmsh_disk(
     radius: float = 1.0,
     mesh_size: float = 0.2,
@@ -343,11 +423,16 @@ def gmsh_disk(
     boundary_split: dict[str, list[int]] | None = None,
     embed_points: list[tuple[float, float, float]] | None = None,
     to_quads: bool | str = False,
+    transfinite_radial_n: int | None = None,
+    transfinite_arrangement: str = "Alternate",
 ) -> Mesh:
     """Generate a triangular (or recombined/split quad) disk mesh centered at origin using Gmsh.
 
     Parameters
     ----------
+    transfinite_n : int, optional
+        If provided, generates a 5-patch O-grid transfinite mesh with `transfinite_n` nodes
+        along each quarter-circle arc and inner square edge (avoiding 180-degree corner slivers).
     boundary_split : dict[str, list[int]], optional
         Map tag names to subsets of quarter-circle arc indices in {0, 1, 2, 3}.
         Default labels all 4 arcs as "outer".
@@ -355,44 +440,60 @@ def gmsh_disk(
         Points (interior, boundary arc points, or arc endpoints) with local target element size.
     to_quads : bool or {"recombine", "split"}, optional
         If True/"recombine", recombines into quads in Gmsh; if "split", splits triangles into quads.
+    transfinite_radial_n : int, optional
+        Number of nodes along each O-grid radial spoke when `transfinite_n` is set.
+        Defaults to an aspect-ratio-matched count.
+    transfinite_arrangement : str, optional
+        Gmsh transfinite triangulation arrangement ("Alternate", "Left", or "Right"). Default "Alternate".
     """
     import gmsh
 
     if boundary_split is None:
         boundary_split = {"outer": [0, 1, 2, 3]}
 
+    use_recombine = to_quads is True or to_quads == "recombine"
+    use_split = to_quads == "split"
+
     gmsh.initialize()
     try:
         gmsh.option.setNumber("General.Terminal", 0)
         gmsh.model.add("disk")
 
-        plane, arc_chains, interior_tags, size_overrides = _build_conic_gmsh_surface(
-            gmsh, 0.0, 0.0, float(radius), float(radius), float(mesh_size), embed_points
-        )
-        all_arcs = [crv for ch in arc_chains for crv in ch]
-        if transfinite_n is not None and len(all_arcs) != 4:
-            raise ValueError("`transfinite_n` structured meshing is incompatible with boundary `embed_points`.")
-
-        gmsh.model.geo.synchronize()
-
         if transfinite_n is not None:
-            for arc in all_arcs:
-                gmsh.model.mesh.setTransfiniteCurve(arc, transfinite_n)
-            gmsh.model.mesh.setTransfiniteSurface(plane)
+            if embed_points:
+                raise ValueError("`transfinite_n` O-grid structured meshing is incompatible with `embed_points`.")
+            surfs, arcs = _build_conic_ogrid_gmsh_surfaces(
+                gmsh,
+                0.0,
+                0.0,
+                float(radius),
+                float(radius),
+                float(mesh_size),
+                int(transfinite_n),
+                transfinite_radial_n=transfinite_radial_n,
+                arrangement=transfinite_arrangement,
+                recombine=use_recombine,
+            )
+            curve_groups = {
+                name: gmsh.model.addPhysicalGroup(1, [arcs[i] for i in idxs], name=name)
+                for name, idxs in boundary_split.items()
+            }
+            surf_group = gmsh.model.addPhysicalGroup(2, surfs, name="surface")
+        else:
+            plane, arc_chains, interior_tags, size_overrides = _build_conic_gmsh_surface(
+                gmsh, 0.0, 0.0, float(radius), float(radius), float(mesh_size), embed_points
+            )
+            gmsh.model.geo.synchronize()
+            _finalize_gmsh_embeds(gmsh, plane, interior_tags, size_overrides)
+            if use_recombine:
+                gmsh.model.mesh.setRecombine(2, plane)
+                gmsh.option.setNumber("Mesh.RecombinationAlgorithm", 1)
 
-        _finalize_gmsh_embeds(gmsh, plane, interior_tags, size_overrides)
-
-        use_recombine = to_quads is True or to_quads == "recombine"
-        use_split = to_quads == "split"
-        if use_recombine:
-            gmsh.model.mesh.setRecombine(2, plane)
-            gmsh.option.setNumber("Mesh.RecombinationAlgorithm", 1)
-
-        curve_groups = {
-            name: gmsh.model.addPhysicalGroup(1, [crv for i in idxs for crv in arc_chains[i]], name=name)
-            for name, idxs in boundary_split.items()
-        }
-        surf_group = gmsh.model.addPhysicalGroup(2, [plane], name="surface")
+            curve_groups = {
+                name: gmsh.model.addPhysicalGroup(1, [crv for i in idxs for crv in arc_chains[i]], name=name)
+                for name, idxs in boundary_split.items()
+            }
+            surf_group = gmsh.model.addPhysicalGroup(2, [plane], name="surface")
 
         if order > 1:
             gmsh.option.setNumber("Mesh.SecondOrderLinear", 0)
@@ -423,6 +524,7 @@ def gmsh_disk_quad(
     embed_points: list[tuple[float, float, float]] | None = None,
     structured: bool = False,
     recombination_algorithm: int = 1,
+    transfinite_radial_n: int | None = None,
 ) -> Mesh:
     """Generate a quadrilateral mesh for a circular disk using Gmsh.
 
@@ -470,54 +572,24 @@ def gmsh_disk_quad(
         gmsh.model.add("disk_quad")
 
         if structured:
-            s = radius * 0.4
-            d = radius / np.sqrt(2.0)
-            n = transfinite_n if transfinite_n is not None else max(3, int(np.ceil((2.0 * s) / mesh_size)) + 1)
-
-            c = gmsh.model.geo.addPoint(xc, yc, 0.0, mesh_size)
-            q0 = gmsh.model.geo.addPoint(xc + s, yc - s, 0.0, mesh_size)
-            q1 = gmsh.model.geo.addPoint(xc + s, yc + s, 0.0, mesh_size)
-            q2 = gmsh.model.geo.addPoint(xc - s, yc + s, 0.0, mesh_size)
-            q3 = gmsh.model.geo.addPoint(xc - s, yc - s, 0.0, mesh_size)
-
-            p0 = gmsh.model.geo.addPoint(xc + d, yc - d, 0.0, mesh_size)
-            p1 = gmsh.model.geo.addPoint(xc + d, yc + d, 0.0, mesh_size)
-            p2 = gmsh.model.geo.addPoint(xc - d, yc + d, 0.0, mesh_size)
-            p3 = gmsh.model.geo.addPoint(xc - d, yc - d, 0.0, mesh_size)
-
-            l_c0 = gmsh.model.geo.addLine(q0, q1)
-            l_c1 = gmsh.model.geo.addLine(q1, q2)
-            l_c2 = gmsh.model.geo.addLine(q2, q3)
-            l_c3 = gmsh.model.geo.addLine(q3, q0)
-
-            l_r0 = gmsh.model.geo.addLine(q0, p0)
-            l_r1 = gmsh.model.geo.addLine(q1, p1)
-            l_r2 = gmsh.model.geo.addLine(q2, p2)
-            l_r3 = gmsh.model.geo.addLine(q3, p3)
-
-            arcs = [
-                gmsh.model.geo.addCircleArc(p0, c, p1),
-                gmsh.model.geo.addCircleArc(p1, c, p2),
-                gmsh.model.geo.addCircleArc(p2, c, p3),
-                gmsh.model.geo.addCircleArc(p3, c, p0),
-            ]
-
-            s_center = gmsh.model.geo.addPlaneSurface([gmsh.model.geo.addCurveLoop([l_c0, l_c1, l_c2, l_c3])])
-            s_right = gmsh.model.geo.addPlaneSurface([gmsh.model.geo.addCurveLoop([l_r0, arcs[0], -l_r1, -l_c0])])
-            s_top = gmsh.model.geo.addPlaneSurface([gmsh.model.geo.addCurveLoop([l_r1, arcs[1], -l_r2, -l_c1])])
-            s_left = gmsh.model.geo.addPlaneSurface([gmsh.model.geo.addCurveLoop([l_r2, arcs[2], -l_r3, -l_c2])])
-            s_bot = gmsh.model.geo.addPlaneSurface([gmsh.model.geo.addCurveLoop([l_r3, arcs[3], -l_r0, -l_c3])])
-
-            surfs = [s_center, s_right, s_top, s_left, s_bot]
-            all_curves = [l_c0, l_c1, l_c2, l_c3, l_r0, l_r1, l_r2, l_r3] + arcs
-
-            gmsh.model.geo.synchronize()
-            for crv in all_curves:
-                gmsh.model.mesh.setTransfiniteCurve(crv, n)
-            for srf in surfs:
-                gmsh.model.mesh.setTransfiniteSurface(srf)
-                gmsh.model.mesh.setRecombine(2, srf)
-
+            if embed_points:
+                raise ValueError("`structured=True` O-grid meshing is incompatible with `embed_points`.")
+            n = (
+                int(transfinite_n)
+                if transfinite_n is not None
+                else max(3, int(np.ceil((0.5 * np.pi * radius) / mesh_size)) + 1)
+            )
+            surfs, arcs = _build_conic_ogrid_gmsh_surfaces(
+                gmsh,
+                float(xc),
+                float(yc),
+                float(radius),
+                float(radius),
+                float(mesh_size),
+                n,
+                transfinite_radial_n=transfinite_radial_n,
+                recombine=True,
+            )
             curve_groups = {
                 name: gmsh.model.addPhysicalGroup(1, [arcs[i] for i in idxs], name=name)
                 for name, idxs in boundary_split.items()
@@ -769,39 +841,50 @@ def gmsh_ellipse(
     transfinite_n: int | None = None,
     embed_points: list[tuple[float, float, float]] | None = None,
     to_quads: bool | str = False,
+    transfinite_radial_n: int | None = None,
+    transfinite_arrangement: str = "Alternate",
 ) -> Mesh:
     """Generate a triangular (or quad) ellipse mesh `(x/rx)^2 + (y/ry)^2 <= 1` using Gmsh."""
     import gmsh
+
+    use_recombine = to_quads is True or to_quads == "recombine"
+    use_split = to_quads == "split"
 
     gmsh.initialize()
     try:
         gmsh.option.setNumber("General.Terminal", 0)
         gmsh.model.add("ellipse")
 
-        plane, arc_chains, interior_tags, size_overrides = _build_conic_gmsh_surface(
-            gmsh, 0.0, 0.0, float(rx), float(ry), float(mesh_size), embed_points
-        )
-        all_arcs = [crv for ch in arc_chains for crv in ch]
-        if transfinite_n is not None and len(all_arcs) != 4:
-            raise ValueError("`transfinite_n` structured meshing is incompatible with boundary `embed_points`.")
-
-        gmsh.model.geo.synchronize()
-
         if transfinite_n is not None:
-            for arc in all_arcs:
-                gmsh.model.mesh.setTransfiniteCurve(arc, transfinite_n)
-            gmsh.model.mesh.setTransfiniteSurface(plane)
+            if embed_points:
+                raise ValueError("`transfinite_n` O-grid structured meshing is incompatible with `embed_points`.")
+            surfs, arcs = _build_conic_ogrid_gmsh_surfaces(
+                gmsh,
+                0.0,
+                0.0,
+                float(rx),
+                float(ry),
+                float(mesh_size),
+                int(transfinite_n),
+                transfinite_radial_n=transfinite_radial_n,
+                arrangement=transfinite_arrangement,
+                recombine=use_recombine,
+            )
+            curve_groups = {"outer": gmsh.model.addPhysicalGroup(1, arcs, name="outer")}
+            surf_group = gmsh.model.addPhysicalGroup(2, surfs, name="surface")
+        else:
+            plane, arc_chains, interior_tags, size_overrides = _build_conic_gmsh_surface(
+                gmsh, 0.0, 0.0, float(rx), float(ry), float(mesh_size), embed_points
+            )
+            all_arcs = [crv for ch in arc_chains for crv in ch]
+            gmsh.model.geo.synchronize()
+            _finalize_gmsh_embeds(gmsh, plane, interior_tags, size_overrides)
+            if use_recombine:
+                gmsh.model.mesh.setRecombine(2, plane)
+                gmsh.option.setNumber("Mesh.RecombinationAlgorithm", 1)
 
-        _finalize_gmsh_embeds(gmsh, plane, interior_tags, size_overrides)
-
-        use_recombine = to_quads is True or to_quads == "recombine"
-        use_split = to_quads == "split"
-        if use_recombine:
-            gmsh.model.mesh.setRecombine(2, plane)
-            gmsh.option.setNumber("Mesh.RecombinationAlgorithm", 1)
-
-        curve_groups = {"outer": gmsh.model.addPhysicalGroup(1, all_arcs, name="outer")}
-        surf_group = gmsh.model.addPhysicalGroup(2, [plane], name="surface")
+            curve_groups = {"outer": gmsh.model.addPhysicalGroup(1, all_arcs, name="outer")}
+            surf_group = gmsh.model.addPhysicalGroup(2, [plane], name="surface")
         gmsh.model.mesh.generate(2)
         mesh = _extract_gmsh_2d_mesh(curve_groups, surf_group, order=1, recombine=use_recombine)
         if use_split:

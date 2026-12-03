@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import math
+
 import numpy as np
 
 
@@ -1068,6 +1070,432 @@ def bernadou_curved_M(
     return np.swapaxes(V, -1, -2)
 
 
+_C4_EXPS: tuple[tuple[int, int], ...] = tuple((p, k - p) for k in range(5) for p in range(k, -1, -1))
+_C4_EXP_IDX: dict[tuple[int, int], int] = {e: i for i, e in enumerate(_C4_EXPS)}
+_C4_FACTS: tuple[int, ...] = tuple(math.factorial(p) * math.factorial(q) for p, q in _C4_EXPS)
+
+
+def _poly2d_deg4_mul_batch(A: np.ndarray, B: np.ndarray) -> np.ndarray:
+    """Multiply two truncated degree<=4 bivariate Taylor series of shape `(..., 15)`."""
+    out = np.zeros_like(A)
+    for i, (p1, q1) in enumerate(_C4_EXPS):
+        for j, (p2, q2) in enumerate(_C4_EXPS):
+            pt, qt = p1 + p2, q1 + q2
+            if pt + qt <= 4:
+                out[..., _C4_EXP_IDX[(pt, qt)]] += A[..., i] * B[..., j]
+    return out
+
+
+def _poly1d_deg4_mul_batch(A: np.ndarray, B: np.ndarray) -> np.ndarray:
+    """Multiply two truncated degree<=4 1D Taylor series of shape `(..., 5)`."""
+    out = np.zeros_like(A)
+    for i in range(5):
+        for j in range(5 - i):
+            out[..., i + j] += A[..., i] * B[..., j]
+    return out
+
+
+def _c4_vertex_pushforward_mats(J: np.ndarray, H_F: np.ndarray, D3_F: np.ndarray, D4_F: np.ndarray) -> np.ndarray:
+    """Build exact `(..., 15, 15)` vertex jet transformation `d_ref = T @ d_phys` up to order 4."""
+    lead = J.shape[:-2]
+    delta_xy = np.zeros((*lead, 2, 15), dtype=np.float64)
+    delta_xy[..., :, 1] = J[..., :, 0]
+    delta_xy[..., :, 2] = J[..., :, 1]
+    delta_xy[..., :, 3] = 0.5 * H_F[..., :, 0, 0]
+    delta_xy[..., :, 4] = H_F[..., :, 0, 1]
+    delta_xy[..., :, 5] = 0.5 * H_F[..., :, 1, 1]
+    delta_xy[..., :, 6] = (1.0 / 6.0) * D3_F[..., :, 0, 0, 0]
+    delta_xy[..., :, 7] = 0.5 * D3_F[..., :, 0, 0, 1]
+    delta_xy[..., :, 8] = 0.5 * D3_F[..., :, 0, 1, 1]
+    delta_xy[..., :, 9] = (1.0 / 6.0) * D3_F[..., :, 1, 1, 1]
+    delta_xy[..., :, 10] = (1.0 / 24.0) * D4_F[..., :, 0, 0, 0, 0]
+    delta_xy[..., :, 11] = (1.0 / 6.0) * D4_F[..., :, 0, 0, 0, 1]
+    delta_xy[..., :, 12] = 0.25 * D4_F[..., :, 0, 0, 1, 1]
+    delta_xy[..., :, 13] = (1.0 / 6.0) * D4_F[..., :, 0, 1, 1, 1]
+    delta_xy[..., :, 14] = (1.0 / 24.0) * D4_F[..., :, 1, 1, 1, 1]
+
+    dx, dy = delta_xy[..., 0, :], delta_xy[..., 1, :]
+    dx_pows = [np.zeros((*lead, 15), dtype=np.float64) for _ in range(5)]
+    dy_pows = [np.zeros((*lead, 15), dtype=np.float64) for _ in range(5)]
+    dx_pows[0][..., 0] = 1.0
+    dy_pows[0][..., 0] = 1.0
+    for k in range(1, 5):
+        dx_pows[k] = _poly2d_deg4_mul_batch(dx_pows[k - 1], dx)
+        dy_pows[k] = _poly2d_deg4_mul_batch(dy_pows[k - 1], dy)
+
+    facts_arr = np.asarray(_C4_FACTS, dtype=np.float64)
+    T = np.zeros((*lead, 15, 15), dtype=np.float64)
+    for col in range(15):
+        p, q = _C4_EXPS[col]
+        T[..., :, col] = _poly2d_deg4_mul_batch(dx_pows[p], dy_pows[q]) * (facts_arr / float(_C4_FACTS[col]))
+    return T
+
+
+def _directional_c4_op_rows(nvec: np.ndarray, tvec: np.ndarray, ntimes: int, ttimes: int) -> np.ndarray:
+    """Compute batched `(N_c, 15)` functional coefficients for `D_n^{ntimes} D_t^{ttimes} u`."""
+    n_c = nvec.shape[0]
+    poly: dict[tuple[int, int], np.ndarray] = {(0, 0): np.ones(n_c, dtype=np.float64)}
+    for vec in [nvec] * ntimes + [tvec] * ttimes:
+        nxt: dict[tuple[int, int], np.ndarray] = {}
+        vx, vy = vec[:, 0], vec[:, 1]
+        for (px, py), coeff in poly.items():
+            k1 = (px + 1, py)
+            k2 = (px, py + 1)
+            nxt[k1] = nxt[k1] + coeff * vx if k1 in nxt else coeff * vx
+            nxt[k2] = nxt[k2] + coeff * vy if k2 in nxt else coeff * vy
+        poly = nxt
+    row = np.zeros((n_c, 15), dtype=np.float64)
+    for (px, py), coeff in poly.items():
+        row[:, _C4_EXP_IDX[(px, py)]] = coeff
+    return row
+
+
+def _eval_map_jets(active_map, mesh, c_idx: np.ndarray, ref_pts: np.ndarray, max_order: int = 4):
+    """Return `(J, H_F, D3_F, D4_F)` up to `max_order` for `BernadouCurvedMap` or affine fallback."""
+    if hasattr(active_map, "eval_jets"):
+        _, J, H_F, D3_F, D4_F = active_map.eval_jets(mesh, ref_pts, cell_indices=c_idx, max_order=max_order)
+        return J, H_F, D3_F, D4_F
+    geom = active_map.evaluate(
+        mesh, ref_pts, cell_indices=c_idx, compute_hess=(max_order >= 2), compute_d3=(max_order >= 3)
+    )
+    n_c, n_q = len(c_idx), len(ref_pts)
+    H_F = geom.H_F if geom.H_F is not None else np.zeros((n_c, n_q, 2, 2, 2), dtype=np.float64)
+    D3_F = geom.D3_F if geom.D3_F is not None else np.zeros((n_c, n_q, 2, 2, 2, 2), dtype=np.float64)
+    D4_F = np.zeros((n_c, n_q, 2, 2, 2, 2, 2), dtype=np.float64)
+    return geom.J, H_F, D3_F, D4_F
+
+
+def _populate_c2_straight_edge(
+    M: np.ndarray,
+    st_pos: np.ndarray,
+    c_st: np.ndarray,
+    e_idx: int,
+    va: int,
+    vb: int,
+    n_hat_vec: np.ndarray,
+    mesh,
+    active_map,
+    ev1d: dict[str, np.ndarray],
+    base_ref: int,
+    n_u_e: int,
+    n_dn_e: int,
+    n_d2n_e: int,
+) -> None:
+    """Fill lifted straight-edge rows of `M` matching interior Zenisek P9 traces cleanly."""
+    n_st, n_phys = len(c_st), M.shape[1]
+    eids = mesh.cell_to_edges[c_st, e_idx]
+    lv_a = mesh.cells[c_st, va]
+    lv_b = mesh.cells[c_st, vb]
+    n_glob = mesh.edge_normals[eids]
+    t_chord = mesh.points[lv_b] - mesh.points[lv_a]
+    len_e = np.linalg.norm(t_chord, axis=-1)
+    tau_phys = t_chord / len_e[:, None]
+    base_phys_e = 45 + 3 * e_idx
+
+    F_rows = np.zeros((n_st, 10, n_phys), dtype=np.float64)
+    G_rows = np.zeros((n_st, 9, n_phys), dtype=np.float64)
+    H_rows = np.zeros((n_st, 8, n_phys), dtype=np.float64)
+    for k in range(5):
+        op_t = _directional_c4_op_rows(n_glob, t_chord, 0, k)
+        F_rows[:, k, 15 * va : 15 * (va + 1)] = op_t
+        F_rows[:, 5 + k, 15 * vb : 15 * (vb + 1)] = op_t
+    for k in range(4):
+        op_nt = _directional_c4_op_rows(n_glob, t_chord, 1, k)
+        G_rows[:, k, 15 * va : 15 * (va + 1)] = op_nt
+        G_rows[:, 4 + k, 15 * vb : 15 * (vb + 1)] = op_nt
+    G_rows[:, 8, base_phys_e + 1] = 1.0
+    for k in range(3):
+        op_nnt = _directional_c4_op_rows(n_glob, t_chord, 2, k)
+        H_rows[:, k, 15 * va : 15 * (va + 1)] = op_nnt
+        H_rows[:, 3 + k, 15 * vb : 15 * (vb + 1)] = op_nnt
+    H_rows[:, 6, base_phys_e + 0] = 1.0
+    H_rows[:, 7, base_phys_e + 2] = 1.0
+
+    ref_cell = mesh.ref_cell
+    M[st_pos, :, base_ref : base_ref + n_u_e] = np.einsum("qk,ckp->cpq", ev1d["f_at_su"], F_rows)
+
+    J_dn, _, _, _ = _eval_map_jets(active_map, mesh, c_st, ref_cell.edge_map(e_idx, ev1d["sdn"]), max_order=1)
+    v1_dn = np.einsum("cqap,p->cqa", J_dn, n_hat_vec)
+    a_dn = np.einsum("cqa,ca->cq", v1_dn, tau_phys) / len_e[:, None]
+    b_dn = np.einsum("cqa,ca->cq", v1_dn, n_glob)
+    fp_dn = np.einsum("qk,ckp->cqp", ev1d["fp_at_sdn"], F_rows)
+    g_dn = np.einsum("qk,ckp->cqp", ev1d["g_at_sdn"], G_rows)
+    M[st_pos, :, base_ref + n_u_e : base_ref + n_u_e + n_dn_e] = np.swapaxes(
+        a_dn[:, :, None] * fp_dn + b_dn[:, :, None] * g_dn, -1, -2
+    )
+
+    J_d2, H_d2, _, _ = _eval_map_jets(active_map, mesh, c_st, ref_cell.edge_map(e_idx, ev1d["sd2"]), max_order=2)
+    v1_d2 = np.einsum("cqap,p->cqa", J_d2, n_hat_vec)
+    v2_d2 = np.einsum("cqapr,p,r->cqa", H_d2, n_hat_vec, n_hat_vec)
+    a_d2 = np.einsum("cqa,ca->cq", v1_d2, tau_phys)
+    b_d2 = np.einsum("cqa,ca->cq", v1_d2, n_glob)
+    c2_t = np.einsum("cqa,ca->cq", v2_d2, tau_phys) / len_e[:, None]
+    c2_n = np.einsum("cqa,ca->cq", v2_d2, n_glob)
+    inv_l = 1.0 / len_e[:, None]
+    d2_vals = (
+        (a_d2 * a_d2 * inv_l * inv_l)[:, :, None] * np.einsum("qk,ckp->cqp", ev1d["fpp_at_sd2"], F_rows)
+        + (2.0 * a_d2 * b_d2 * inv_l)[:, :, None] * np.einsum("qk,ckp->cqp", ev1d["gp_at_sd2"], G_rows)
+        + (b_d2 * b_d2)[:, :, None] * np.einsum("qk,ckp->cqp", ev1d["h_at_sd2"], H_rows)
+        + c2_t[:, :, None] * np.einsum("qk,ckp->cqp", ev1d["fp_at_sd2"], F_rows)
+        + c2_n[:, :, None] * np.einsum("qk,ckp->cqp", ev1d["g_at_sd2"], G_rows)
+    )
+    M[st_pos, :, base_ref + n_u_e + n_dn_e : base_ref + n_u_e + n_dn_e + n_d2n_e] = np.swapaxes(d2_vals, -1, -2)
+
+
+def _populate_c2_curved_edge(
+    M: np.ndarray,
+    cv_pos: np.ndarray,
+    c_cv: np.ndarray,
+    e_idx: int,
+    va: int,
+    vb: int,
+    tau_ref_vec: np.ndarray,
+    n_hat_vec: np.ndarray,
+    mesh,
+    active_map,
+    ev1d: dict[str, np.ndarray],
+    base_ref: int,
+    n_u_e: int,
+    n_dn_e: int,
+    n_d2n_e: int,
+) -> None:
+    """Fill lifted curved-boundary edge rows of `M` preserving trace and moving-frame slope/curvature."""
+    ref_cell = mesh.ref_cell
+    n_cv, n_phys = len(c_cv), M.shape[1]
+    eids = mesh.cell_to_edges[c_cv, e_idx]
+    n_glob = mesh.edge_normals[eids]
+    base_phys_e = 45 + 3 * e_idx
+
+    def _curve_jets(s_arr: np.ndarray):
+        Js, Hs, D3s, D4s = _eval_map_jets(active_map, mesh, c_cv, ref_cell.edge_map(e_idx, s_arr), max_order=4)
+        gp1 = np.einsum("cqap,p->cqa", Js, tau_ref_vec)
+        gp2 = np.einsum("cqapr,p,r->cqa", Hs, tau_ref_vec, tau_ref_vec)
+        gp3 = np.einsum("cqaprs,p,r,s->cqa", D3s, tau_ref_vec, tau_ref_vec, tau_ref_vec)
+        gp4 = np.einsum("cqaprst,p,r,s,t->cqa", D4s, tau_ref_vec, tau_ref_vec, tau_ref_vec, tau_ref_vec)
+        return gp1, gp2, gp3, gp4, Js, Hs
+
+    gp1_mid, _, _, _, _, _ = _curve_jets(np.array([0.5], dtype=np.float64))
+    nu_test = np.stack([gp1_mid[:, 0, 1], -gp1_mid[:, 0, 0]], axis=-1)
+    nu_sign = np.where(np.sum(nu_test * n_glob, axis=-1) >= 0.0, 1.0, -1.0)[:, None, None]
+
+    def _rot_nu(vec: np.ndarray) -> np.ndarray:
+        return nu_sign * np.stack([vec[..., 1], -vec[..., 0]], axis=-1)
+
+    gp1_e, gp2_e, gp3_e, gp4_e, _, _ = _curve_jets(np.array([0.0, 1.0], dtype=np.float64))
+    nu1_e, nu2_e, nu3_e, nu4_e = _rot_nu(gp1_e), _rot_nu(gp2_e), _rot_nu(gp3_e), _rot_nu(gp4_e)
+
+    F_rows = np.zeros((n_cv, 10, n_phys), dtype=np.float64)
+    G_rows = np.zeros((n_cv, 9, n_phys), dtype=np.float64)
+    H_rows = np.zeros((n_cv, 8, n_phys), dtype=np.float64)
+    facts1d = np.array([math.factorial(k) for k in range(5)], dtype=np.float64)
+
+    for end_i, v_loc in enumerate((va, vb)):
+        dx1d = np.zeros((n_cv, 5), dtype=np.float64)
+        dy1d = np.zeros((n_cv, 5), dtype=np.float64)
+        dx1d[:, 1], dy1d[:, 1] = gp1_e[:, end_i, 0], gp1_e[:, end_i, 1]
+        dx1d[:, 2], dy1d[:, 2] = 0.5 * gp2_e[:, end_i, 0], 0.5 * gp2_e[:, end_i, 1]
+        dx1d[:, 3], dy1d[:, 3] = gp3_e[:, end_i, 0] / 6.0, gp3_e[:, end_i, 1] / 6.0
+        dx1d[:, 4], dy1d[:, 4] = gp4_e[:, end_i, 0] / 24.0, gp4_e[:, end_i, 1] / 24.0
+
+        dxp = [np.zeros((n_cv, 5), dtype=np.float64) for _ in range(5)]
+        dyp = [np.zeros((n_cv, 5), dtype=np.float64) for _ in range(5)]
+        dxp[0][:, 0] = 1.0
+        dyp[0][:, 0] = 1.0
+        for k in range(1, 5):
+            dxp[k] = _poly1d_deg4_mul_batch(dxp[k - 1], dx1d)
+            dyp[k] = _poly1d_deg4_mul_batch(dyp[k - 1], dy1d)
+
+        nux = np.stack(
+            [
+                nu1_e[:, end_i, 0],
+                nu2_e[:, end_i, 0],
+                0.5 * nu3_e[:, end_i, 0],
+                nu4_e[:, end_i, 0] / 6.0,
+                np.zeros(n_cv),
+            ],
+            axis=-1,
+        )
+        nuy = np.stack(
+            [
+                nu1_e[:, end_i, 1],
+                nu2_e[:, end_i, 1],
+                0.5 * nu3_e[:, end_i, 1],
+                nu4_e[:, end_i, 1] / 6.0,
+                np.zeros(n_cv),
+            ],
+            axis=-1,
+        )
+        nux2 = _poly1d_deg4_mul_batch(nux, nux)
+        nuy2 = _poly1d_deg4_mul_batch(nuy, nuy)
+        nuxy2 = 2.0 * _poly1d_deg4_mul_batch(nux, nuy)
+
+        for col_v, (p, q) in enumerate(_C4_EXPS):
+            u_1d = _poly1d_deg4_mul_batch(dxp[p], dyp[q]) * (1.0 / float(_C4_FACTS[col_v]))
+            F_rows[:, 5 * end_i : 5 * end_i + 5, 15 * v_loc + col_v] = u_1d * facts1d[None, :]
+
+            ux_1d = (
+                _poly1d_deg4_mul_batch(dxp[p - 1], dyp[q]) / float(math.factorial(p - 1) * math.factorial(q))
+                if p >= 1
+                else np.zeros((n_cv, 5), dtype=np.float64)
+            )
+            uy_1d = (
+                _poly1d_deg4_mul_batch(dxp[p], dyp[q - 1]) / float(math.factorial(p) * math.factorial(q - 1))
+                if q >= 1
+                else np.zeros((n_cv, 5), dtype=np.float64)
+            )
+            gnu_1d = _poly1d_deg4_mul_batch(ux_1d, nux) + _poly1d_deg4_mul_batch(uy_1d, nuy)
+            G_rows[:, 4 * end_i : 4 * end_i + 4, 15 * v_loc + col_v] = gnu_1d[:, :4] * facts1d[None, :4]
+
+            uxx = (
+                _poly1d_deg4_mul_batch(dxp[p - 2], dyp[q]) / float(math.factorial(p - 2) * math.factorial(q))
+                if p >= 2
+                else np.zeros((n_cv, 5), dtype=np.float64)
+            )
+            uxy = (
+                _poly1d_deg4_mul_batch(dxp[p - 1], dyp[q - 1]) / float(math.factorial(p - 1) * math.factorial(q - 1))
+                if (p >= 1 and q >= 1)
+                else np.zeros((n_cv, 5), dtype=np.float64)
+            )
+            uyy = (
+                _poly1d_deg4_mul_batch(dxp[p], dyp[q - 2]) / float(math.factorial(p) * math.factorial(q - 2))
+                if q >= 2
+                else np.zeros((n_cv, 5), dtype=np.float64)
+            )
+            hnu_1d = (
+                _poly1d_deg4_mul_batch(uxx, nux2)
+                + _poly1d_deg4_mul_batch(uxy, nuxy2)
+                + _poly1d_deg4_mul_batch(uyy, nuy2)
+            )
+            H_rows[:, 3 * end_i : 3 * end_i + 3, 15 * v_loc + col_v] = hnu_1d[:, :3] * facts1d[None, :3]
+
+    gp1_m, _, _, _, _, _ = _curve_jets(np.array([0.5, 1.0 / 3.0, 2.0 / 3.0], dtype=np.float64))
+    sig_m = np.linalg.norm(gp1_m, axis=-1)
+    G_rows[:, 8, base_phys_e + 1] = sig_m[:, 0]
+    H_rows[:, 6, base_phys_e + 0] = sig_m[:, 1] ** 2
+    H_rows[:, 7, base_phys_e + 2] = sig_m[:, 2] ** 2
+
+    M[cv_pos, :, base_ref : base_ref + n_u_e] = np.einsum("qk,ckp->cpq", ev1d["f_at_su"], F_rows)
+
+    gp1_dn, _, _, _, J_dn, _ = _curve_jets(ev1d["sdn"])
+    nu_dn = _rot_nu(gp1_dn)
+    sig2_dn = np.sum(gp1_dn * gp1_dn, axis=-1)
+    v1_dn = np.einsum("cqap,p->cqa", J_dn, n_hat_vec)
+    c_t = np.sum(v1_dn * gp1_dn, axis=-1) / sig2_dn
+    c_n = np.sum(v1_dn * nu_dn, axis=-1) / sig2_dn
+    dn_vals = c_t[:, :, None] * np.einsum("qk,ckp->cqp", ev1d["fp_at_sdn"], F_rows) + c_n[:, :, None] * np.einsum(
+        "qk,ckp->cqp", ev1d["g_at_sdn"], G_rows
+    )
+    M[cv_pos, :, base_ref + n_u_e : base_ref + n_u_e + n_dn_e] = np.swapaxes(dn_vals, -1, -2)
+
+    gp1_d2, gp2_d2, _, _, J_d2, H_d2 = _curve_jets(ev1d["sd2"])
+    nu1_d2 = _rot_nu(gp1_d2)
+    nu2_d2 = _rot_nu(gp2_d2)
+    sig_d2 = np.linalg.norm(gp1_d2, axis=-1)
+    sig2_d2 = sig_d2 * sig_d2
+    tau_d2 = gp1_d2 / sig_d2[:, :, None]
+    nh_d2 = nu1_d2 / sig_d2[:, :, None]
+    v1_d2 = np.einsum("cqap,p->cqa", J_d2, n_hat_vec)
+    v2_d2 = np.einsum("cqapr,p,r->cqa", H_d2, n_hat_vec, n_hat_vec)
+    a_d2 = np.sum(v1_d2 * tau_d2, axis=-1)
+    b_d2 = np.sum(v1_d2 * nh_d2, axis=-1)
+    v_cor = ((a_d2 * a_d2)[:, :, None] * (-gp2_d2) + (2.0 * a_d2 * b_d2)[:, :, None] * (-nu2_d2)) / sig2_d2[
+        :, :, None
+    ] + v2_d2
+    d2_vals = (
+        (a_d2 * a_d2 / sig2_d2)[:, :, None] * np.einsum("qk,ckp->cqp", ev1d["fpp_at_sd2"], F_rows)
+        + (2.0 * a_d2 * b_d2 / sig2_d2)[:, :, None] * np.einsum("qk,ckp->cqp", ev1d["gp_at_sd2"], G_rows)
+        + (b_d2 * b_d2 / sig2_d2)[:, :, None] * np.einsum("qk,ckp->cqp", ev1d["h_at_sd2"], H_rows)
+        + (np.sum(v_cor * gp1_d2, axis=-1) / sig2_d2)[:, :, None] * np.einsum("qk,ckp->cqp", ev1d["fp_at_sd2"], F_rows)
+        + (np.sum(v_cor * nu1_d2, axis=-1) / sig2_d2)[:, :, None] * np.einsum("qk,ckp->cqp", ev1d["g_at_sd2"], G_rows)
+    )
+    M[cv_pos, :, base_ref + n_u_e + n_dn_e : base_ref + n_u_e + n_dn_e + n_d2n_e] = np.swapaxes(d2_vals, -1, -2)
+
+
+def bernadou_curved_c2_M(
+    mesh, cell_indices: np.ndarray, geom_map=None, geo_degree: int = 5, ref_degree: int = 17
+) -> np.ndarray:
+    """Build exact Zenisek/Bernadou transition matrix M_K `(N_c, N_phys, N_ref)` for curved C2 triangles."""
+    from fem.elements.c2_curved import _exact_1d_hermite_c2_mats
+    from fem.transforms.geometry import AffineMap
+
+    if geo_degree not in (5, 7):
+        raise ValueError(f"Curved C2 geometry degree must be 5 or 7, got {geo_degree}.")
+
+    ref_cell = mesh.ref_cell
+    c_idx = np.asarray(cell_indices, dtype=np.int64)
+    n_c = len(c_idx)
+    active_map = geom_map if geom_map is not None else AffineMap()
+
+    n_u_e = ref_degree - 9
+    n_dn_e = ref_degree - 8
+    n_d2n_e = ref_degree - 7
+    per_edge_ref = n_u_e + n_dn_e + n_d2n_e
+    n_int = (ref_degree - 8) * (ref_degree - 7) // 2
+    n_phys = 54 + n_int
+    n_ref = (ref_degree + 1) * (ref_degree + 2) // 2
+    M = np.zeros((n_c, n_phys, n_ref), dtype=np.float64)
+
+    # Step A: 45 vertex C^4 rows using exact order-4 Faa di Bruno Taylor composition
+    Jv, Hv, D3v, D4v = _eval_map_jets(active_map, mesh, c_idx, ref_cell.vertices, max_order=4)
+    Tv = _c4_vertex_pushforward_mats(Jv, Hv, D3v, D4v)
+    for vi in range(3):
+        M[:, 15 * vi : 15 * (vi + 1), 15 * vi : 15 * (vi + 1)] = np.swapaxes(Tv[:, vi], -1, -2)
+
+    # Step B: Lifted edge traces on straight interior edges and curved boundary edge
+    ev1d = _exact_1d_hermite_c2_mats(ref_degree)
+    curved_le = getattr(active_map, "curved_local_edge", None)
+    cell_curved_le = curved_le[c_idx] if curved_le is not None else np.full(n_c, -1, dtype=np.int64)
+
+    for e_idx in range(3):
+        va, vb = ref_cell.local_edges[e_idx]
+        tau_ref_vec = ref_cell.vertices[vb] - ref_cell.vertices[va]
+        n_hat_vec = ref_cell.edge_normals[e_idx]
+        base_ref = 45 + e_idx * per_edge_ref
+
+        is_cv = cell_curved_le == e_idx
+        st_pos = np.where(~is_cv)[0]
+        if len(st_pos) > 0:
+            _populate_c2_straight_edge(
+                M,
+                st_pos,
+                c_idx[st_pos],
+                e_idx,
+                va,
+                vb,
+                n_hat_vec,
+                mesh,
+                active_map,
+                ev1d,
+                base_ref,
+                n_u_e,
+                n_dn_e,
+                n_d2n_e,
+            )
+        cv_pos = np.where(is_cv)[0]
+        if len(cv_pos) > 0:
+            _populate_c2_curved_edge(
+                M,
+                cv_pos,
+                c_idx[cv_pos],
+                e_idx,
+                va,
+                vb,
+                tau_ref_vec,
+                n_hat_vec,
+                mesh,
+                active_map,
+                ev1d,
+                base_ref,
+                n_u_e,
+                n_dn_e,
+                n_d2n_e,
+            )
+
+    # Step C: interior cell bubble DOFs copied 1-to-1
+    M[:, 54:, 45 + 3 * per_edge_ref :] = np.eye(n_int, dtype=np.float64)[None, :, :]
+    return M
+
+
 def pushforward_scalar(
     tab_values: np.ndarray,
     tab_grads: np.ndarray | None,
@@ -1075,40 +1503,49 @@ def pushforward_scalar(
     geom,
     M: np.ndarray | None = None,
     is_affine: bool = True,
+    pre_transformed: bool = False,
 ) -> tuple[np.ndarray, np.ndarray | None, np.ndarray | None]:
     """Push forward scalar reference basis values, gradients, and Hessians to physical cells.
 
     Parameters
     ----------
-    tab_values : (N_q, N_ref)
-    tab_grads : (N_q, N_ref, dim) or None
-    tab_hess : (N_q, N_ref, dim, dim) or None
+    tab_values : (N_q, N_ref) or (N_c, N_q, N_phys) when ``pre_transformed=True``
+    tab_grads : (N_q, N_ref, dim) or (N_c, N_q, N_phys, dim) or None
+    tab_hess : (N_q, N_ref, dim, dim) or (N_c, N_q, N_phys, dim, dim) or None
     geom : GeometryData
     M : (N_c, N_phys, N_ref) or None
     """
     n_c = geom.phys_pts.shape[0]
-    val = np.broadcast_to(tab_values[None, :, :], (n_c, *tab_values.shape))
-    if M is not None:
-        val = np.einsum("ckj,cqj->cqk", M, val)
+    if pre_transformed:
+        val = tab_values.copy()
     else:
-        val = val.copy()
+        val = np.broadcast_to(tab_values[None, :, :], (n_c, *tab_values.shape))
+        val = np.einsum("ckj,cqj->cqk", M, val) if M is not None else val.copy()
 
     grad = None
     if tab_grads is not None:
-        # dphi/dx_a = sum_p dxi_p/dx_a * dphi_hat/dxi_p = sum_p J_inv[..., p, a] * tab_grads[..., p]
-        grad_ref = np.einsum("cqpa,qip->cqia", geom.J_inv, tab_grads)
-        grad = np.einsum("ckj,cqja->cqka", M, grad_ref) if M is not None else grad_ref
+        if pre_transformed:
+            grad = np.einsum("cqpa,cqkp->cqka", geom.J_inv, tab_grads)
+        else:
+            # dphi/dx_a = sum_p dxi_p/dx_a * dphi_hat/dxi_p = sum_p J_inv[..., p, a] * tab_grads[..., p]
+            grad_ref = np.einsum("cqpa,qip->cqia", geom.J_inv, tab_grads)
+            grad = np.einsum("ckj,cqja->cqka", M, grad_ref) if M is not None else grad_ref
 
     hess = None
     if tab_hess is not None:
         if is_affine:
-            hess_ref = np.einsum("cqpa,cqrb,qipr->cqiab", geom.J_inv, geom.J_inv, tab_hess)
-            hess = np.einsum("ckj,cqjab->cqkab", M, hess_ref) if M is not None else hess_ref
+            if pre_transformed:
+                hess = np.einsum("cqpa,cqrb,cqkpr->cqkab", geom.J_inv, geom.J_inv, tab_hess)
+            else:
+                hess_ref = np.einsum("cqpa,cqrb,qipr->cqiab", geom.J_inv, geom.J_inv, tab_hess)
+                hess = np.einsum("ckj,cqjab->cqkab", M, hess_ref) if M is not None else hess_ref
         else:
             if geom.H_F is None or grad is None:
                 raise ValueError("Non-affine 2nd-derivative pushforward requires geom.H_F and tab_grads.")
             # H_ref[c, q, k, p, r] = d^2 phi_k / (dxi_p dxi_r)
-            if M is not None:
+            if pre_transformed:
+                H_ref = tab_hess
+            elif M is not None:
                 H_ref = np.einsum("ckj,qjpr->cqkpr", M, tab_hess)
             else:
                 H_ref = np.broadcast_to(tab_hess[None, :, :, :, :], (n_c, *tab_hess.shape))
@@ -1126,24 +1563,29 @@ def pushforward_d3(
     geom,
     M: np.ndarray | None = None,
     is_affine: bool = True,
+    pre_transformed: bool = False,
 ) -> np.ndarray:
     """Push forward 3rd-order reference derivatives `(N_q, N_ref, d, d, d)` to physical cells."""
     n_c = geom.phys_pts.shape[0]
     if is_affine:
+        if pre_transformed:
+            return np.einsum("cqpa,cqrb,cqsd,cqkprs->cqkabd", geom.J_inv, geom.J_inv, geom.J_inv, tab_d3)
         d3_ref = np.einsum("cqpa,cqrb,cqsd,qiprs->cqiabd", geom.J_inv, geom.J_inv, geom.J_inv, tab_d3)
         return np.einsum("ckj,cqjabd->cqkabd", M, d3_ref) if M is not None else d3_ref
 
     if geom.H_F is None or grad_phys is None or hess_phys is None:
         raise ValueError("Non-affine 3rd-derivative pushforward requires geom.H_F, grad_phys, and hess_phys.")
 
-    if M is not None:
+    if pre_transformed:
+        D3_ref = tab_d3
+    elif M is not None:
         D3_ref = np.einsum("ckj,qjprs->cqkprs", M, tab_d3)
     else:
         D3_ref = np.broadcast_to(tab_d3[None, :, :, :, :, :], (n_c, *tab_d3.shape))
 
     # Chain rule: d3/dxi_{p,r,s} = J^3 d3/dx + sum hess*(F_{a,pr} F_{b,s} + perms) + sum grad * D3_F
     HJ = np.einsum("cqkab,cqapr,cqbs->cqkprs", hess_phys, geom.H_F, geom.J)
-    term_hess = HJ + np.swapaxes(HJ, -1, -2) + np.moveaxis(HJ, -3, -1)
+    term_hess = HJ + np.swapaxes(HJ, -1, -2) + np.swapaxes(HJ, -3, -1)
     D3_corr = D3_ref - term_hess
     D3_F = getattr(geom, "D3_F", None)
     if D3_F is not None:

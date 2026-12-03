@@ -17,6 +17,7 @@ def assemble_matrix(space, bilinear_form: BilinearForm, quad_order: int | None =
     mesh = space.mesh
     aff_map = AffineMap()
     need_hess = bilinear_form.required_deriv >= 2
+    need_d3 = bilinear_form.required_deriv >= 3
     rows_list, cols_list, vals_list = [], [], []
 
     for grp in space.cell_groups():
@@ -26,7 +27,9 @@ def assemble_matrix(space, bilinear_form: BilinearForm, quad_order: int | None =
         geom = (
             aff_map.evaluate(mesh, qrule.points, grp.cell_ids)
             if grp.is_affine
-            else space.geometry_map.evaluate(mesh, qrule.points, grp.cell_ids, compute_hess=need_hess)
+            else space.geometry_map.evaluate(
+                mesh, qrule.points, grp.cell_ids, compute_hess=need_hess, compute_d3=need_d3
+            )
         )
         tab = el.tabulate(qrule.points, max_deriv=bilinear_form.required_deriv, subcell_ids=qrule.subcell_ids)
         basis = el.pushforward(tab, geom, mesh, grp.cell_ids, is_affine=grp.is_affine, geometry_map=space.geometry_map)
@@ -96,6 +99,7 @@ def assemble_system(
     mesh = space.mesh
     aff_map = AffineMap()
     need_hess = bilinear_form.required_deriv >= 2
+    need_d3 = bilinear_form.required_deriv >= 3
     rows_list, cols_list, vals_list = [], [], []
 
     forms = (
@@ -116,7 +120,9 @@ def assemble_system(
         geom = (
             aff_map.evaluate(mesh, qrule.points, grp.cell_ids)
             if grp.is_affine
-            else space.geometry_map.evaluate(mesh, qrule.points, grp.cell_ids, compute_hess=need_hess)
+            else space.geometry_map.evaluate(
+                mesh, qrule.points, grp.cell_ids, compute_hess=need_hess, compute_d3=need_d3
+            )
         )
         tab = el.tabulate(qrule.points, max_deriv=bilinear_form.required_deriv, subcell_ids=qrule.subcell_ids)
         basis = el.pushforward(tab, geom, mesh, grp.cell_ids, is_affine=grp.is_affine, geometry_map=space.geometry_map)

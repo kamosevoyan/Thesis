@@ -39,6 +39,7 @@ def iter_boundary_facets(
     groups = space.cell_groups()
     aff_map = AffineMap()
     need_hess = max_deriv >= 2
+    need_d3 = max_deriv >= 3
 
     if mesh.dim == 2:
         bnd_facets = np.where(mesh.facet_tags[tag] & mesh.is_boundary_edge)[0]
@@ -104,7 +105,7 @@ def iter_boundary_facets(
                 geom = (
                     aff_map.evaluate(mesh, ref_s, c_sub)
                     if grp.is_affine
-                    else space.geometry_map.evaluate(mesh, ref_s, c_sub, compute_hess=need_hess)
+                    else space.geometry_map.evaluate(mesh, ref_s, c_sub, compute_hess=need_hess, compute_d3=need_d3)
                 )
 
                 if grp.is_affine:
@@ -159,7 +160,7 @@ def iter_boundary_facets(
             c_sub = cp[mask]
             loc_sub = grp_loc[mask]
             ref_pts = mesh.ref_cell.face_map(lf, q2d.points)
-            geom = space.geometry_map.evaluate(mesh, ref_pts, c_sub, compute_hess=need_hess)
+            geom = space.geometry_map.evaluate(mesh, ref_pts, c_sub, compute_hess=need_hess, compute_d3=need_d3)
             tab = el.tabulate(ref_pts, max_deriv=max_deriv)
             basis = el.pushforward(tab, geom, mesh, c_sub, is_affine=grp.is_affine, geometry_map=space.geometry_map)
             w_da = (2.0 * face_areas[mask][:, None]) * q2d.weights[None, :]

@@ -18,6 +18,7 @@ from fem.elements.c1_quad import (
     WuXingLiuCQ24,
     WuXingLiuCQ28,
 )
+from fem.elements.c2_curved import CurvedZenisekP5, CurvedZenisekP7
 from fem.elements.c2_elements import C2HCTMacroSeptic, C2PS12Quintic, ZenisekP9
 from fem.elements.hermite import BicubicHermiteQuad, CubicHermiteTriangle, CubicHermiteTriangleFull
 from fem.elements.lagrange import DiscontinuousLagrangeP1, LagrangeP1, LagrangeP1_3D, LagrangeP2, LagrangeP3, LagrangeQ1
@@ -40,6 +41,8 @@ ELEMENTS: dict[str, type[FiniteElement]] = {
     "HCT": HCTMacroCubic,
     "rHCT": ReducedHCTMacroCubic,
     "Zenisek": ZenisekP9,
+    "CurvedZenisekP5": CurvedZenisekP5,
+    "CurvedZenisekP7": CurvedZenisekP7,
     "C2HCT": C2HCTMacroSeptic,
     "C2PS12": C2PS12Quintic,
     "Heptic": FullHepticP7,
@@ -69,6 +72,12 @@ def create_element(name: str, **kwargs) -> FiniteElement:
         geo_degree = kwargs.pop("geo_degree", 5)
         if geo_degree not in (3, 5):
             raise ValueError(f"Curved C1 element `geo_degree` must be 3 or 5, got {geo_degree}.")
+        cls_name = f"{name}P{geo_degree}"
+        return ELEMENTS[cls_name](**kwargs)
+    if name == "CurvedZenisek":
+        geo_degree = kwargs.pop("geo_degree", 7)
+        if geo_degree not in (5, 7):
+            raise ValueError(f"CurvedZenisek `geo_degree` must be 5 or 7, got {geo_degree}.")
         cls_name = f"{name}P{geo_degree}"
         return ELEMENTS[cls_name](**kwargs)
     canonical = _ELEMENT_ALIASES.get(name, name)

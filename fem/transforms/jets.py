@@ -498,6 +498,7 @@ def _reference_basis_phys_dof_jet(
         _bspline_piecewise_monomials,
         _tensor_monomial_basis,
     )
+    from fem.elements.c2_curved import _BaseCurvedC2, _basic_dubiner_c2_data, dubiner_derivs_batch
     from fem.elements.c2_elements import _BaseC2Macro
 
     dim = mesh.dim
@@ -558,6 +559,16 @@ def _reference_basis_phys_dof_jet(
         ref_jet = _tensor_1d_jets_to_2d(b1_jet, b2_jet, spec)
         M = el.transform_matrix(mesh, c_arr)
         return (M[0] @ ref_jet if M is not None else ref_jet), False
+
+    if isinstance(el, _BaseCurvedC2):
+        C_dub = _basic_dubiner_c2_data(el.ref_degree)
+        dr = dubiner_derivs_batch(el.ref_degree, ref_pt[None, :], max_deriv=order)
+        M = el.transform_matrix(mesh, c_arr, geometry_map=geometry_map)
+        MC = M[0] @ C_dub.T
+        ref_jet = np.empty((MC.shape[0], spec.n_terms), dtype=np.float64)
+        for col_t, (a_e, b_e) in enumerate(spec.exps):
+            ref_jet[:, col_t] = (MC @ dr[(int(a_e), int(b_e))][0]) / float(spec.fact[col_t])
+        return ref_jet, False
 
     if isinstance(el, _BaseCurvedBrennerSungQuad):
         n_segs = el.n_segs

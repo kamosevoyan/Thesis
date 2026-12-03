@@ -449,7 +449,13 @@ def _build_basis_plot_data(
     )
     max_deriv = _SOLUTION_COMPONENT_LABELS[component][0]
     c_arr = np.array([cell_index], dtype=np.int64)
-    geom = space.geometry_map.evaluate(mesh, ref_pts, c_arr, compute_hess=(max_deriv >= 2 and not grp.is_affine))
+    geom = space.geometry_map.evaluate(
+        mesh,
+        ref_pts,
+        c_arr,
+        compute_hess=(max_deriv >= 2 and not grp.is_affine),
+        compute_d3=(max_deriv >= 3 and not grp.is_affine),
+    )
     tab = el_c.tabulate(ref_pts, max_deriv=max_deriv, subcell_ids=subcell_ids)
     basis = el_c.pushforward(tab, geom, mesh, c_arr, is_affine=grp.is_affine, geometry_map=space.geometry_map)
     if max_deriv >= 2 and basis.hess is None:

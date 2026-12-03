@@ -168,7 +168,7 @@ def _fd_tangential_scalar(u_val: ScalarOrFn, pt: np.ndarray, t: np.ndarray, orde
     offsets = np.arange(-3, 4, dtype=np.float64)[:, None] * (h * t[None, :])
     vals = eval_scalar_field(u_val, pt[None, :] + offsets)
     if order == 3:
-        w = np.array([-1.0, 8.0, -13.0, 0.0, 13.0, -8.0, 1.0], dtype=np.float64) / (8.0 * h**3)
+        w = np.array([1.0, -8.0, 13.0, 0.0, -13.0, 8.0, -1.0], dtype=np.float64) / (8.0 * h**3)
     elif order == 4:
         w = np.array([-1.0, 12.0, -39.0, 56.0, -39.0, 12.0, -1.0], dtype=np.float64) / (6.0 * h**4)
     else:
@@ -636,6 +636,143 @@ class DirichletBC(BoundaryCondition):
         return u
 
 
+def _curved_arc_c4_equations(
+    v_types: list[str],
+    curved_geom_c2: tuple[np.ndarray, np.ndarray, float, float, float],
+    pt_v: np.ndarray,
+    u_val: ScalarOrFn,
+    grad_val: Callable[..., tuple[np.ndarray, np.ndarray] | np.ndarray] | None,
+    hess_val: Callable[..., np.ndarray] | None,
+    g_pt: np.ndarray | None,
+    h_pt: np.ndarray | None,
+    max_order: int,
+    include_normal_slope: bool,
+) -> tuple[list[int], list[tuple[np.ndarray, float]]]:
+    """Build coupled intrinsic curve C^k equations `(k=1..max_order)` at a curved boundary vertex."""
+    import math
+
+    t, n, kappa, kp, kpp = curved_geom_c2
+    order_names = (
+        ("ux", "uy"),
+        ("uxx", "uxy", "uyy"),
+        ("uxxx", "uxxy", "uxyy", "uyyy"),
+        ("uxxxx", "uxxxy", "uxxyy", "uxyyy", "uyyyy"),
+    )
+    active_names: list[str] = []
+    for o in range(1, max_order + 1):
+        active_names.extend(order_names[o - 1])
+    active_idx = [v_types.index(nm) for nm in active_names]
+    n_cols = len(active_idx)
+
+    exps = [(p, k - p) for k in range(1, max_order + 1) for p in range(k, -1, -1)]
+    facts = [math.factorial(p) * math.factorial(q) for p, q in exps]
+
+    # Unit-speed arc gamma(s) = gamma(0) + c1 s + c2 s^2 + c3 s^3 + c4 s^4
+    c_g = np.zeros((2, 5), dtype=np.float64)
+    c_g[:, 1] = t
+    c_g[:, 2] = -0.5 * kappa * n
+    c_g[:, 3] = (-kp * n - (kappa * kappa) * t) / 6.0
+    c_g[:, 4] = (((kappa**3) - kpp) * n - 3.0 * kappa * kp * t) / 24.0
+
+    # Unit outward normal n(s) = n0 + n1 s + n2 s^2 + n3 s^3
+    n_s = np.zeros((2, 5), dtype=np.float64)
+    n_s[:, 0] = n
+    n_s[:, 1] = kappa * t
+    n_s[:, 2] = 0.5 * (kp * t - (kappa * kappa) * n)
+    n_s[:, 3] = ((kpp - kappa**3) * t - 3.0 * kappa * kp * n) / 6.0
+
+    def _p1d_mul(a: np.ndarray, b: np.ndarray) -> np.ndarray:
+        out = np.zeros(5, dtype=np.float64)
+        for i in range(5):
+            for j in range(5 - i):
+                out[i + j] += a[i] * b[j]
+        return out
+
+    dxp = [np.zeros(5, dtype=np.float64) for _ in range(max_order + 1)]
+    dyp = [np.zeros(5, dtype=np.float64) for _ in range(max_order + 1)]
+    dxp[0][0] = 1.0
+    dyp[0][0] = 1.0
+    for k in range(1, max_order + 1):
+        dxp[k] = _p1d_mul(dxp[k - 1], c_g[0])
+        dyp[k] = _p1d_mul(dyp[k - 1], c_g[1])
+
+    facts_1d = [float(math.factorial(k)) for k in range(max_order + 1)]
+    rows_u = np.zeros((max_order, n_cols), dtype=np.float64)
+    rows_gn = np.zeros((max(0, max_order - 1), n_cols), dtype=np.float64) if include_normal_slope else None
+
+    for col_i, (p, q) in enumerate(exps):
+        u_1d = _p1d_mul(dxp[p], dyp[q]) / float(facts[col_i])
+        for ord_k in range(1, max_order + 1):
+            rows_u[ord_k - 1, col_i] = facts_1d[ord_k] * u_1d[ord_k]
+        if rows_gn is not None:
+            ux_1d = (
+                _p1d_mul(dxp[p - 1], dyp[q]) / float(math.factorial(p - 1) * math.factorial(q))
+                if p >= 1
+                else np.zeros(5)
+            )
+            uy_1d = (
+                _p1d_mul(dxp[p], dyp[q - 1]) / float(math.factorial(p) * math.factorial(q - 1))
+                if q >= 1
+                else np.zeros(5)
+            )
+            gn_1d = _p1d_mul(ux_1d, n_s[0]) + _p1d_mul(uy_1d, n_s[1])
+            for ord_m in range(1, max_order):
+                rows_gn[ord_m - 1, col_i] = facts_1d[ord_m] * gn_1d[ord_m]
+
+    def _eval_arc_pts(s_arr: np.ndarray) -> np.ndarray:
+        sp_p = np.stack([s_arr**m for m in range(1, 5)], axis=0)
+        return pt_v[None, :] + (c_g[:, 1:] @ sp_p).T
+
+    rhs_u = np.zeros(max_order, dtype=np.float64)
+    if callable(u_val) or grad_val is not None or hess_val is not None:
+        if max_order >= 1 and g_pt is not None:
+            rhs_u[0] = float(np.dot(t, g_pt))
+        if max_order >= 2 and g_pt is not None and h_pt is not None:
+            tx, ty = float(t[0]), float(t[1])
+            nx, ny = float(n[0]), float(n[1])
+            rhs_u[1] = -kappa * (nx * float(g_pt[0]) + ny * float(g_pt[1])) + (
+                tx * tx * float(h_pt[0]) + 2.0 * tx * ty * float(h_pt[1]) + ty * ty * float(h_pt[2])
+            )
+        if max_order >= 3 and callable(u_val):
+            h_s = 2.0e-2
+            s_st = np.arange(-3, 4, dtype=np.float64) * h_s
+            vals_st = eval_scalar_field(u_val, _eval_arc_pts(s_st))
+            w3 = np.array([1.0, -8.0, 13.0, 0.0, -13.0, 8.0, -1.0], dtype=np.float64) / (8.0 * h_s**3)
+            rhs_u[2] = float(np.dot(w3, vals_st))
+            if max_order >= 4:
+                w4 = np.array([-1.0, 12.0, -39.0, 56.0, -39.0, 12.0, -1.0], dtype=np.float64) / (6.0 * h_s**4)
+                rhs_u[3] = float(np.dot(w4, vals_st))
+
+    eqs: list[tuple[np.ndarray, float]] = []
+    start_k = 1 if include_normal_slope else 0
+    for idx_r in range(start_k, max_order):
+        eqs.append((rows_u[idx_r], float(rhs_u[idx_r])))
+
+    if rows_gn is not None:
+        rhs_gn = np.zeros(max(0, max_order - 1), dtype=np.float64)
+        if callable(u_val) or grad_val is not None or hess_val is not None:
+            if max_order >= 2 and g_pt is not None and h_pt is not None:
+                H_mat = np.array([[h_pt[0], h_pt[1]], [h_pt[1], h_pt[2]]], dtype=np.float64)
+                rhs_gn[0] = float(n @ H_mat @ t + kappa * np.dot(t, g_pt))
+            if max_order >= 3:
+                h_n = 2.5e-2 if grad_val is None else 1.5e-2
+                s_st = np.arange(-2, 3, dtype=np.float64) * h_n
+                pts_st = _eval_arc_pts(s_st)
+                g_st = _eval_grad_field(u_val, grad_val, pts_st, fd_if_missing=True)
+                sp_n = np.stack([s_st**m for m in range(4)], axis=0)
+                n_st = (n_s[:, :4] @ sp_n).T
+                gn_st = np.sum(g_st * n_st, axis=1)
+                w2 = np.array([-1.0, 16.0, -30.0, 16.0, -1.0], dtype=np.float64) / (12.0 * h_n**2)
+                rhs_gn[1] = float(np.dot(w2, gn_st))
+                if max_order >= 4:
+                    w3n = np.array([-1.0, 2.0, 0.0, -2.0, 1.0], dtype=np.float64) / (2.0 * h_n**3)
+                    rhs_gn[2] = float(np.dot(w3n, gn_st))
+        for idx_r in range(max(0, max_order - 1)):
+            eqs.append((rows_gn[idx_r], float(rhs_gn[idx_r])))
+
+    return active_idx, eqs
+
+
 class PoissonHermiteBC(BoundaryCondition):
     """Proper 2nd-order Poisson (and polygonal simply-supported) Dirichlet BC for Hermite and C1 elements.
 
@@ -681,6 +818,11 @@ class PoissonHermiteBC(BoundaryCondition):
                 if hasattr(space.geometry_map, "boundary_vertex_geometry")
                 else {}
             )
+            curved_vgeom_c2 = (
+                space.geometry_map.boundary_vertex_c2_geometry(self.tag)
+                if hasattr(space.geometry_map, "boundary_vertex_c2_geometry")
+                else {v_k: (*vals, 0.0, 0.0) for v_k, vals in curved_vgeom.items()}
+            )
             v_map = space.vertex_dof_map
             d_types = list(layout.vertex_dofs)
             pts_v = mesh.points[bnd_verts]
@@ -702,28 +844,23 @@ class PoissonHermiteBC(BoundaryCondition):
 
             for k, v in enumerate(bnd_verts):
                 v_i = int(v)
-                if v_i in curved_vgeom and has_grad and has_hess:
+                if v_i in curved_vgeom_c2 and has_grad and has_hess:
                     assert g_all is not None and h_all is not None
-                    t, n, kappa = curved_vgeom[v_i]
-                    tx, ty = float(t[0]), float(t[1])
-                    nx, ny = float(n[0]), float(n[1])
-                    gx, gy = float(g_all[k, 0]), float(g_all[k, 1])
-                    hxx, hxy, hyy = float(h_all[k, 0]), float(h_all[k, 1]), float(h_all[k, 2])
-
-                    key5 = (
-                        int(v_map[v_i, d_types.index("ux")]),
-                        int(v_map[v_i, d_types.index("uy")]),
-                        int(v_map[v_i, d_types.index("uxx")]),
-                        int(v_map[v_i, d_types.index("uxy")]),
-                        int(v_map[v_i, d_types.index("uyy")]),
+                    max_ord = 4 if (has_d3 and has_d4) else (3 if has_d3 else 2)
+                    act_idx, eqs_c = _curved_arc_c4_equations(
+                        d_types,
+                        curved_vgeom_c2[v_i],
+                        pts_v[k],
+                        self.u_val,
+                        self.grad_val,
+                        self.hess_val,
+                        g_all[k],
+                        h_all[k],
+                        max_order=max_ord,
+                        include_normal_slope=False,
                     )
-                    eqs5 = blocks.setdefault(key5, [])
-                    # u_tau = g_tau
-                    eqs5.append((np.array([tx, ty, 0.0, 0.0, 0.0], dtype=np.float64), tx * gx + ty * gy))
-                    # u_{tau,tau} - kappa * u_n = g_{tau,tau} - kappa * g_n
-                    row2 = np.array([-kappa * nx, -kappa * ny, tx * tx, 2.0 * tx * ty, ty * ty], dtype=np.float64)
-                    rhs2 = -kappa * (nx * gx + ny * gy) + tx * tx * hxx + 2.0 * tx * ty * hxy + ty * ty * hyy
-                    eqs5.append((row2, float(rhs2)))
+                    key_c = tuple(int(v_map[v_i, i_d]) for i_d in act_idx)
+                    blocks.setdefault(key_c, []).extend(eqs_c)
                 else:
                     tangents = [curved_vgeom[v_i][0]] if v_i in curved_vgeom else vert_tangents[v_i]
                     if has_grad:
@@ -1027,10 +1164,40 @@ class ClampedBC(BoundaryCondition):
                 if hasattr(space.geometry_map, "boundary_vertex_geometry")
                 else {}
             )
+            curved_vgeom_c2 = (
+                space.geometry_map.boundary_vertex_c2_geometry(self.tag)
+                if hasattr(space.geometry_map, "boundary_vertex_c2_geometry")
+                else {v_k: (*vals, 0.0, 0.0) for v_k, vals in curved_vgeom.items()}
+            )
+            has_d3 = all(nm in v_types for nm in ("uxxx", "uxxy", "uxyy", "uyyy"))
+            has_d4 = all(nm in v_types for nm in ("uxxxx", "uxxxy", "uxxyy", "uxyyy", "uyyyy"))
             i_xx, i_xy, i_yy = v_types.index("uxx"), v_types.index("uxy"), v_types.index("uyy")
+            g_all_c = _eval_grad_field(self.u_val, self.grad_val, pts_v, fd_if_missing=False)
             h_all = _eval_hess_field(self.u_val, self.grad_val, self.hess_val, pts_v, fd_from_u=False)
+
+            straight_verts: list[tuple[int, int]] = []
             for k, v in enumerate(bnd_verts):
                 v_i = int(v)
+                if v_i in curved_vgeom_c2 and (has_d3 or has_d4 or self.grad_val is not None or callable(self.u_val)):
+                    max_ord = 4 if (has_d3 and has_d4) else (3 if has_d3 else 2)
+                    act_idx, eqs_c = _curved_arc_c4_equations(
+                        v_types,
+                        curved_vgeom_c2[v_i],
+                        pts_v[k],
+                        self.u_val,
+                        self.grad_val,
+                        self.hess_val,
+                        g_all_c[k],
+                        h_all[k],
+                        max_order=max_ord,
+                        include_normal_slope=True,
+                    )
+                    key_c = tuple(int(v_map[v_i, i_d]) for i_d in act_idx)
+                    blocks.setdefault(key_c, []).extend(eqs_c)
+                else:
+                    straight_verts.append((k, v_i))
+
+            for k, v_i in straight_verts:
                 key = (int(v_map[v_i, i_xx]), int(v_map[v_i, i_xy]), int(v_map[v_i, i_yy]))
                 eqs = blocks.setdefault(key, [])
                 hk = h_all[k]
@@ -1043,10 +1210,9 @@ class ClampedBC(BoundaryCondition):
                     eqs.append((r_tt, float(r_tt @ hk)))
                     eqs.append((r_nt, float(r_nt @ hk)))
 
-            if all(nm in v_types for nm in ("uxxx", "uxxy", "uxyy", "uyyy")):
+            if has_d3:
                 idx4 = tuple(v_types.index(nm) for nm in ("uxxx", "uxxy", "uxyy", "uyyy"))
-                for k, v in enumerate(bnd_verts):
-                    v_i = int(v)
+                for k, v_i in straight_verts:
                     key4 = tuple(int(v_map[v_i, i]) for i in idx4)
                     eqs4 = blocks.setdefault(key4, [])
                     pt_v = pts_v[k]
@@ -1074,10 +1240,9 @@ class ClampedBC(BoundaryCondition):
                             )
                         )
 
-            if all(nm in v_types for nm in ("uxxxx", "uxxxy", "uxxyy", "uxyyy", "uyyyy")):
+            if has_d4:
                 idx5 = tuple(v_types.index(nm) for nm in ("uxxxx", "uxxxy", "uxxyy", "uxyyy", "uyyyy"))
-                for k, v in enumerate(bnd_verts):
-                    v_i = int(v)
+                for k, v_i in straight_verts:
                     key5 = tuple(int(v_map[v_i, i]) for i in idx5)
                     eqs5 = blocks.setdefault(key5, [])
                     pt_v = pts_v[k]

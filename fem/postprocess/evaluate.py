@@ -20,6 +20,7 @@ def evaluate_solution(
     n_q = ref_pts.shape[0]
     dim = mesh.dim
     need_hess = max_deriv >= 2
+    need_d3 = max_deriv >= 3
     aff_map = AffineMap()
 
     phys_pts = np.empty((n_c, n_q, dim), dtype=np.float64)
@@ -33,7 +34,7 @@ def evaluate_solution(
         geom = (
             aff_map.evaluate(mesh, ref_pts, grp.cell_ids)
             if grp.is_affine
-            else space.geometry_map.evaluate(mesh, ref_pts, grp.cell_ids, compute_hess=need_hess)
+            else space.geometry_map.evaluate(mesh, ref_pts, grp.cell_ids, compute_hess=need_hess, compute_d3=need_d3)
         )
         tab = el.tabulate(ref_pts, max_deriv=max_deriv, subcell_ids=subcell_ids)
         basis = el.pushforward(tab, geom, mesh, grp.cell_ids, is_affine=grp.is_affine, geometry_map=space.geometry_map)
@@ -116,7 +117,9 @@ def evaluate_at_points(
             geom = (
                 aff_map.evaluate(mesh, ref_pt[None, :], c_arr)
                 if grp.is_affine
-                else space.geometry_map.evaluate(mesh, ref_pt[None, :], c_arr, compute_hess=(req_deriv >= 2))
+                else space.geometry_map.evaluate(
+                    mesh, ref_pt[None, :], c_arr, compute_hess=(req_deriv >= 2), compute_d3=(req_deriv >= 3)
+                )
             )
             tab = el_c.tabulate(ref_pt[None, :], max_deriv=req_deriv)
             basis = el_c.pushforward(tab, geom, mesh, c_arr, is_affine=grp.is_affine, geometry_map=space.geometry_map)
@@ -178,7 +181,9 @@ def compute_errors(
         geom = (
             aff_map.evaluate(mesh, qrule.points, grp.cell_ids)
             if grp.is_affine
-            else space.geometry_map.evaluate(mesh, qrule.points, grp.cell_ids, compute_hess=(max_deriv >= 2))
+            else space.geometry_map.evaluate(
+                mesh, qrule.points, grp.cell_ids, compute_hess=(max_deriv >= 2), compute_d3=(max_deriv >= 3)
+            )
         )
         tab = el.tabulate(qrule.points, max_deriv=max_deriv, subcell_ids=qrule.subcell_ids)
         basis = el.pushforward(tab, geom, mesh, grp.cell_ids, is_affine=grp.is_affine, geometry_map=space.geometry_map)

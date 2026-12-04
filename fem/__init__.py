@@ -22,8 +22,8 @@ from fem.elements import create_element, list_elements
 from fem.forms import (
     BendingMomentLinearForm,
     BiharmonicForm,
-    DGPoissonSIPGForm,
     DGPoissonRDGP0Form,
+    DGPoissonSIPGForm,
     DirichletLinearForm,
     MassForm,
     NeumannLinearForm,

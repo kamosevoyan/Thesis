@@ -115,6 +115,26 @@ class LagrangeP3(SympyPolynomialElement):
         return exps, C
 
 
+class DiscontinuousLagrangeQ0(SympyPolynomialElement):
+    """Bilinear Lagrange element on quadrilateral [0, 1]^2 (4 vertex DOFs)."""
+
+    name = "DG_Q0"
+    reference_cell = REFERENCE_QUAD
+    degree = 0
+    default_quad_order = 1
+    max_supported_deriv = 1
+    dof_layout = DofLayout(cell_dofs=("u",), discontinuous=True)
+
+    def _build_monomial_coeffs(self):
+        exps = [(0, 0)]
+        pts = [(0.5, 0.5)]
+        C = solve_vandermonde_2d(exps, lambda m, x, y: [m.subs({x: px, y: py}) for px, py in pts])
+        return exps, C
+
+    def pushforward(self, tab, geom, mesh, cell_indices, is_affine=False, geometry_map=None):
+        return super().pushforward(tab, geom, mesh, cell_indices, is_affine=False, geometry_map=geometry_map)
+
+
 class LagrangeQ1(SympyPolynomialElement):
     """Bilinear Lagrange element on quadrilateral [0, 1]^2 (4 vertex DOFs)."""
 

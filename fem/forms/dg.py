@@ -1,13 +1,19 @@
-"""Symmetric Interior Penalty Discontinuous Galerkin (SIPG) Poisson formulation."""
+"""Discontinuous Galerkin Poisson formulations (SIPG and P0-P1 RDG-SIPG) for 2D triangles and quads."""
 
 from __future__ import annotations
 
 import numpy as np
-from scipy.sparse import coo_matrix, csc_matrix, diags
+from scipy.sparse import coo_matrix, csc_matrix
 
 from fem.forms.bilinear import PoissonForm
 from fem.forms.linear import ScalarOrFn, SourceLinearForm, eval_scalar_field
 from fem.reference.quadrature import gauss_legendre_1d, get_quadrature
+
+
+def _cell_inradii_2d(mesh) -> np.ndarray:
+    """Characteristic 2D cell length 2 * Area / Perimeter (exact inradius on triangles)."""
+    perim = mesh.edge_lengths[mesh.cell_to_edges].sum(axis=1)
+    return 2.0 * mesh.cell_measures / perim
 
 
 def _facet_geometry_2d(
@@ -39,12 +45,9 @@ def _facet_geometry_2d(
 
 
 class DGPoissonSIPGForm:
-    """Symmetric Interior Penalty Galerkin (SIPG) solver form for 2D triangular Poisson problems.
+    """Symmetric Interior Penalty Galerkin (SIPG) solver form for 2D triangular and quad Poisson problems."""
 
-    Fixes M3 (true inradius r = 2*Area/Perimeter), M4 (guaranteed consistent outward normals
-    and matched facet quadrature points), and M5 (exact facet-tag classification), and uses
-    exact curved facet normals and arc-length Jacobians on isoparametric meshes (order >= 2).
-    """
+    required_deriv: int = 1
 
     def __init__(
         self,
@@ -67,17 +70,17 @@ class DGPoissonSIPGForm:
     def assemble(self, space, quad_order: int | None = None) -> tuple[csc_matrix, np.ndarray]:
         mesh = space.mesh
         el = space.element
-        if mesh.dim != 2 or mesh.cell_type != "triangle":
-            raise NotImplementedError("DGPoissonSIPGForm currently supports 2D triangles.")
+        if mesh.dim != 2 or mesh.cell_type not in ("triangle", "quad"):
+            raise NotImplementedError("DGPoissonSIPGForm currently supports 2D triangles and quads.")
         if not (el.dof_layout.discontinuous or el.is_nonconforming):
             raise ValueError(
                 f"DGPoissonSIPGForm requires a discontinuous or nonconforming element "
-                f"(e.g. 'DG_P1', 'CR', 'Morley'), got '{el.name}'."
+                f"(e.g. 'DG_P1', 'DG_Q1', 'CR', 'Morley'), got '{el.name}'."
             )
 
         is_affine = space.geometry_map.is_affine
         q_order = quad_order if quad_order is not None else max(2 * el.degree + 1, 4)
-        q_vol = get_quadrature("triangle", q_order, macro=False)
+        q_vol = get_quadrature(mesh.cell_type, q_order, macro=False)
         cell_idx = np.arange(mesh.n_cells, dtype=np.int64)
 
         geom = space.geometry_map.evaluate(mesh, q_vol.points, cell_idx)
@@ -100,7 +103,7 @@ class DGPoissonSIPGForm:
 
         # Characteristic length per cell for penalty scaling
         if self.length_measure == "inradius":
-            inradii = mesh.triangle_inradii()
+            inradii = _cell_inradii_2d(mesh)
         elif self.length_measure == "edge_length":
             inradii = None
         else:
@@ -111,6 +114,7 @@ class DGPoissonSIPGForm:
         s = q1d.points[:, 0]
         w1d = q1d.weights
         ref_cell = mesh.ref_cell
+        n_le = ref_cell.n_edges
 
         int_edges = np.where(~mesh.is_boundary_edge)[0]
         if len(int_edges) > 0:
@@ -118,7 +122,7 @@ class DGPoissonSIPGForm:
             cn = mesh.edge_to_cells[int_edges, 1]
             lep = mesh.edge_local_idx[int_edges, 0]
             len_ = mesh.edge_local_idx[int_edges, 1]
-            chord_normals = mesh.facet_outward_normals[int_edges]  # outward from cp!
+            chord_normals = mesh.facet_outward_normals[int_edges]
             chord_lengths = mesh.edge_lengths[int_edges]
 
             # Align 1D quadrature parameter s on cn so F_p(s_p) == F_n(s_n)
@@ -126,7 +130,6 @@ class DGPoissonSIPGForm:
             sn_sign = mesh.cell_edge_signs[cn, len_]
             flip_n = sp_sign != sn_sign
 
-            # Evaluate physical basis, gradients, curved normals, and arc-length weights
             n_int = len(int_edges)
             n_q1 = len(s)
             vp = np.empty((n_int, n_q1, n_loc), dtype=np.float64)
@@ -137,7 +140,7 @@ class DGPoissonSIPGForm:
             w_ds = np.empty((n_int, n_q1), dtype=np.float64)
             arc_lengths = np.empty(n_int, dtype=np.float64)
 
-            for le in range(3):
+            for le in range(n_le):
                 ref_s = ref_cell.edge_map(le, s)
                 ref_s_rev = ref_cell.edge_map(le, 1.0 - s)
 
@@ -166,18 +169,11 @@ class DGPoissonSIPGForm:
                         vn[mn] = bn.values
                         gn[mn] = bn.grads
 
-            if inradii is not None:
-                h_e = np.minimum(inradii[cp], inradii[cn])
-            else:
-                h_e = arc_lengths
-
-            # Normal derivatives along point-varying outward normal n^+ from cell_p
+            h_e = np.minimum(inradii[cp], inradii[cn]) if inradii is not None else arc_lengths
             dnp = np.einsum("eqia,eqa->eqi", gp, n_q)
             dnn = np.einsum("eqia,eqa->eqi", gn, n_q)
             pen = self.penalty / h_e
 
-            # Bilinear blocks (trial i, test j):
-            # -0.5 * {{du/dn}} [[v]] - 0.5 * [[u]] {{dv/dn}} + pen * [[u]][[v]]
             K_pp = (
                 -0.5 * np.einsum("eqi,eqj,eq->eij", dnp, vp, w_ds)
                 - 0.5 * np.einsum("eqi,eqj,eq->eij", vp, dnp, w_ds)
@@ -206,7 +202,7 @@ class DGPoissonSIPGForm:
                 cols_list.append(np.tile(c_d, (1, n_loc)).ravel())
                 vals_list.append(blk.ravel())
 
-        # 3. Dirichlet boundary facets (matched strictly via mesh.facet_tags!)
+        # 3. Dirichlet boundary facets
         dir_mask = np.zeros(mesh.n_edges, dtype=bool)
         for tag in self.dirichlet_tags:
             if tag not in mesh.facet_tags:
@@ -220,7 +216,7 @@ class DGPoissonSIPGForm:
             chord_normals = mesh.facet_outward_normals[dir_edges]
             chord_lengths = mesh.edge_lengths[dir_edges]
 
-            for le in range(3):
+            for le in range(n_le):
                 m = lep == le
                 if not np.any(m):
                     continue
@@ -266,7 +262,7 @@ class DGPoissonSIPGForm:
             lep = mesh.edge_local_idx[neu_edges, 0]
             chord_normals = mesh.facet_outward_normals[neu_edges]
             chord_lengths = mesh.edge_lengths[neu_edges]
-            for le in range(3):
+            for le in range(n_le):
                 m = lep == le
                 if not np.any(m):
                     continue
@@ -288,11 +284,8 @@ class DGPoissonSIPGForm:
         return A, b
 
 
-"""Reconstructed Discontinuous Galerkin (P0-P1 RDG-SIPG) Poisson formulation for DG_P0."""
-
-
 class DGPoissonRDGP0Form:
-    """BC-agnostic Reconstructed DG (P0-P1 SIPG) Poisson form for 2D triangular DG_P0 spaces.
+    """BC-agnostic Reconstructed DG (P0-P1 SIPG) Poisson form for 2D triangular and quad DG_P0 spaces.
 
     Reconstructs a piecewise-linear function u_tilde_T(x) = u_T + g_T . (x - x_T) purely
     from interior cell neighbors, then projects the volume and interior-facet P1 SIPG
@@ -311,21 +304,23 @@ class DGPoissonRDGP0Form:
     def assemble(self, space, quad_order: int | None = None) -> tuple[csc_matrix, np.ndarray]:
         mesh = space.mesh
         el = space.element
-        if mesh.dim != 2 or mesh.cell_type != "triangle":
-            raise NotImplementedError("DGPoissonRDGP0Form currently supports 2D triangles.")
+        if mesh.dim != 2 or mesh.cell_type not in ("triangle", "quad"):
+            raise NotImplementedError("DGPoissonRDGP0Form currently supports 2D triangles and quads.")
         if not el.dof_layout.discontinuous or el.degree != 0 or el.n_dofs != 1:
             raise ValueError(
                 f"DGPoissonRDGP0Form requires a scalar piecewise-constant DG element "
-                f"('DG_P0' with degree=0, n_dofs=1), got '{el.name}' (degree={el.degree})."
+                f"('DG_P0'/'DG_Q0' with degree=0, n_dofs=1), got '{el.name}' (degree={el.degree})."
             )
 
         is_affine = space.geometry_map.is_affine
         q_order = quad_order if quad_order is not None else 4
-        q_vol = get_quadrature("triangle", q_order, macro=False)
+        q_vol = get_quadrature(mesh.cell_type, q_order, macro=False)
         n_c = mesh.n_cells
         n_d = space.n_dofs
         cell_idx = np.arange(n_c, dtype=np.int64)
         cdofs = space.cell_dofs[:, 0]
+        ref_cell = mesh.ref_cell
+        n_le = ref_cell.n_edges
 
         geom = space.geometry_map.evaluate(mesh, q_vol.points, cell_idx)
         w_det = geom.abs_det_J * q_vol.weights[None, :]
@@ -349,12 +344,12 @@ class DGPoissonRDGP0Form:
         p_cols: list[np.ndarray] = [cdofs]
         p_vals: list[np.ndarray] = [np.ones(n_c, dtype=np.float64)]
 
-        # Fast path: interior cells with 3 edge neighbors
-        is_full_int = np.array([len(a) == 3 for a in adj], dtype=bool)
+        # Fast path: interior cells with full n_le edge neighbors (3 for tri, 4 for quad)
+        is_full_int = np.array([len(a) == n_le for a in adj], dtype=bool)
         if np.any(is_full_int):
             c_int = cell_idx[is_full_int]
-            nbrs = np.array([adj[c] for c in c_int], dtype=np.int64)  # (N_i, 3)
-            dx = centroids[nbrs] - centroids[c_int, None, :]  # (N_i, 3, 2)
+            nbrs = np.array([adj[c] for c in c_int], dtype=np.int64)  # (N_i, n_le)
+            dx = centroids[nbrs] - centroids[c_int, None, :]  # (N_i, n_le, 2)
             dist = np.linalg.norm(dx, axis=-1, keepdims=True)
             D = dx / dist
             w_scale = 1.0 / dist[..., 0]
@@ -367,10 +362,10 @@ class DGPoissonRDGP0Form:
             inv_DTD[good, 1, 1] = DTD[good, 0, 0] / det[good]
             inv_DTD[good, 0, 1] = -DTD[good, 0, 1] / det[good]
             inv_DTD[good, 1, 0] = -DTD[good, 1, 0] / det[good]
-            R = np.einsum("cab,ckb->cak", inv_DTD, D)  # (N_i, 2, 3)
+            R = np.einsum("cab,ckb->cak", inv_DTD, D)  # (N_i, 2, n_le)
 
             d_self = cdofs[c_int]
-            for k in range(3):
+            for k in range(n_le):
                 d_nbr = cdofs[nbrs[:, k]]
                 ws = w_scale[:, k]
                 for a in (0, 1):
@@ -405,7 +400,7 @@ class DGPoissonRDGP0Form:
                 if abs(det) <= 1e-14:
                     continue
                 inv_DTD = np.array([[DTD[1, 1], -DTD[0, 1]], [-DTD[1, 0], DTD[0, 0]]]) / det
-                R = inv_DTD @ D.T  # (2, n_s)
+                R = inv_DTD @ D.T
                 ws = 1.0 / dist[:, 0]
                 d_self = int(cdofs[c_int_id])
                 for k, nb in enumerate(nbrs):
@@ -447,11 +442,10 @@ class DGPoissonRDGP0Form:
             b1_elem = np.einsum("cq,cqi,cq->ci", f_vals, phi_vol, w_det)
             np.add.at(b1, p1_dofs.ravel(), b1_elem.ravel())
 
-        inradii = mesh.triangle_inradii()
+        inradii = _cell_inradii_2d(mesh)
         q1d = gauss_legendre_1d(q_order)
         s = q1d.points[:, 0]
         w1d = q1d.weights
-        ref_cell = mesh.ref_cell
 
         if len(int_edges) > 0:
             cp = mesh.edge_to_cells[int_edges, 0]
@@ -466,7 +460,7 @@ class DGPoissonRDGP0Form:
             n_q = np.empty((n_int, n_q1, 2), dtype=np.float64)
             w_ds = np.empty((n_int, n_q1), dtype=np.float64)
 
-            for le in range(3):
+            for le in range(n_le):
                 mp = lep == le
                 if np.any(mp):
                     c_sub = cp[mp]

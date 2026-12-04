@@ -23,6 +23,7 @@ from fem.forms import (
     BendingMomentLinearForm,
     BiharmonicForm,
     DGPoissonSIPGForm,
+    DGPoissonRDGP0Form,
     DirichletLinearForm,
     MassForm,
     NeumannLinearForm,

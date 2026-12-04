@@ -502,6 +502,9 @@ class DirichletBC(BoundaryCondition):
             if eff_method == "auto":
                 eff_method = "nitsche" if space.element.max_supported_deriv >= 1 else "penalty"
 
+        if eff_method == "auto" and space.element.dof_layout.discontinuous:
+            eff_method = "nitsche" if space.element.degree >= 1 else "penalty"
+
         has_deriv_dofs = "ux" in space.element.dof_layout.vertex_dofs
         self._weak_impl = None
         self._strong_impl: PoissonHermiteBC | None = None

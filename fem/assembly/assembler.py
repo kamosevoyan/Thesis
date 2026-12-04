@@ -14,6 +14,11 @@ from fem.transforms.geometry import AffineMap
 
 def assemble_matrix(space, bilinear_form: BilinearForm, quad_order: int | None = None) -> csc_matrix:
     """Assemble global sparse bilinear matrix in float64 CSC format."""
+
+    if isinstance(bilinear_form, (DGPoissonSIPGForm, DGPoissonRDGP0Form)):
+        A, _ = bilinear_form.assemble(space, quad_order=quad_order)
+        return A
+
     mesh = space.mesh
     aff_map = AffineMap()
     need_hess = bilinear_form.required_deriv >= 2

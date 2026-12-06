@@ -543,6 +543,7 @@ def plot_solution_plotly(
     show_element_edges: bool = False,
     component: str = "value",
     aspect: str | dict[str, float] = "auto",
+    projection: str = "orthographic",
 ):
     """Create an interactive Plotly 3D Mesh3d surface using exact per-cell sub-triangulation.
 
@@ -587,11 +588,18 @@ def plot_solution_plotly(
         ``"value"``, ``"dx"``, ``"dy"``, ``"grad_norm"``, ``"dxx"``, ``"dxy"``,
         ``"dyy"``, ``"laplacian"``, ``"dxxx"``, ``"dxxy"``, ``"dxyy"``, ``"dyyy"``,
         ``"d_lap_x"``, ``"d_lap_y"``, or ``"grad_lap_norm"``.
+    aspect : str or dict
+        Plotly 3D scene aspect mode (e.g. ``"auto"``, ``"data"``, ``"cube"``) or
+        explicit ``{"x": ..., "y": ..., "z": ...}`` ratio dictionary.
+    projection : {"orthographic", "perspective"}
+        3D camera projection type. Default ``"orthographic"``.
     """
     import plotly.graph_objects as go
 
     if component not in _SOLUTION_COMPONENT_LABELS:
         raise ValueError(f"Unknown component '{component}'. Expected one of {tuple(_SOLUTION_COMPONENT_LABELS)}.")
+    if projection not in ("orthographic", "perspective"):
+        raise ValueError(f"Unknown projection '{projection}'. Expected 'orthographic' or 'perspective'.")
     if not (0.0 <= element_shrink < 1.0):
         raise ValueError(f"element_shrink must satisfy 0 <= element_shrink < 1, got {element_shrink}.")
     if not (0.0 <= subtriangle_shrink < 1.0):
@@ -735,6 +743,9 @@ def plot_solution_plotly(
     else:
         scene_cfg["aspectmode"] = aspect
     fig = go.Figure(data=traces)
+
+    scene_cfg["camera"] = dict(projection=dict(type=projection))
+
     fig.update_layout(title=title, scene=scene_cfg, margin=dict(l=10, r=10, b=10, t=45))
     return fig
 

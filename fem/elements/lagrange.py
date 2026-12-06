@@ -76,7 +76,7 @@ class LagrangeP2(SympyPolynomialElement):
 
 
 class DiscontinuousLagrangeP2(LagrangeP2):
-    """Discontinuous linear Lagrange element on triangle (3 cell-local DOFs)."""
+    """Discontinuous quadratic Lagrange element on triangle (6 cell-local DOFs)."""
 
     name = "DG_P2"
     dof_layout = DofLayout(cell_dofs=("u0", "u1", "u2", "e1", "e2", "e3"), discontinuous=True)
@@ -116,7 +116,7 @@ class LagrangeP3(SympyPolynomialElement):
 
 
 class DiscontinuousLagrangeQ0(SympyPolynomialElement):
-    """Bilinear Lagrange element on quadrilateral [0, 1]^2 (4 vertex DOFs)."""
+    """Discontinuous piecewise-constant Lagrange element on quadrilateral [0, 1]^2 (1 cell-local DOF)."""
 
     name = "DG_Q0"
     reference_cell = REFERENCE_QUAD

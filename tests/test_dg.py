@@ -19,7 +19,7 @@ from fem import (
     create_element,
     solve_linear,
 )
-from fem.mesh import gmsh_disk, structured_rectangle_tri
+from fem.mesh import gmsh_disk, structured_rectangle_quad, structured_rectangle_tri
 
 
 def test_dg_sipg_linear_patch_mixed_bc_exact():
@@ -221,3 +221,71 @@ def test_dg_rdg_p0_unit_disk_poisson():
     u_h = bc.recover(solve_linear(A_bc, b_bc))
     errs = compute_errors(V, u_h, u_ex)
     assert errs["L2"] < 0.04
+
+
+def test_dg_sipg_p2_dirichlet_convergence():
+    """Verify optimal O(h^3) L2 convergence for DG_P2 with both internal and external DirichletBC."""
+    u_ex = lambda x, y: np.sin(np.pi * x) * np.sin(np.pi * y)
+    f_rhs = lambda x, y: (2.0 * np.pi**2) * np.sin(np.pi * x) * np.sin(np.pi * y)
+
+    def run_internal(h):
+        n = int(round(1.0 / h))
+        mesh = structured_rectangle_tri(n, n)
+        V = FunctionSpace(mesh, create_element("DG_P2"))
+        A, b = assemble_system(
+            V, DGPoissonSIPGForm(penalty=20.0, f=f_rhs, dirichlet_tags=("boundary",), g_dirichlet=0.0)
+        )
+        u_h = solve_linear(A, b)
+        return compute_errors(V, u_h, u_ex)
+
+    def run_external(h):
+        n = int(round(1.0 / h))
+        mesh = structured_rectangle_tri(n, n)
+        V = FunctionSpace(mesh, create_element("DG_P2"))
+        A, b = assemble_system(V, DGPoissonSIPGForm(penalty=20.0, dirichlet_tags=()), SourceLinearForm(f_rhs))
+        bc = DirichletBC(V, value=0.0)
+        A_bc, b_bc = bc.apply(A, b)
+        u_h = bc.recover(solve_linear(A_bc, b_bc))
+        return compute_errors(V, u_h, u_ex)
+
+    study_int = convergence_study([1 / 4, 1 / 8, 1 / 16], run_internal)
+    study_ext = convergence_study([1 / 4, 1 / 8, 1 / 16], run_external)
+    assert study_int["rates"]["L2"][-1] >= 2.85
+    assert study_ext["rates"]["L2"][-1] >= 2.85
+
+
+def test_dg_rdg_q0_quad_convergence_and_disk():
+    """Verify RDG-P0 on DG_Q0 quads: symmetry, constants, O(h) square convergence, and quad disk."""
+    mesh0 = structured_rectangle_quad(4, 4)
+    V0 = FunctionSpace(mesh0, create_element("DG_Q0"))
+    A0, b0 = assemble_system(V0, DGPoissonRDGP0Form(penalty=10.0))
+    assert np.max(np.abs((A0 - A0.T).toarray())) < 1e-11
+    assert np.linalg.norm(A0 @ np.ones(V0.n_dofs)) < 1e-11
+
+    bc0 = DirichletBC(V0, value=2.5)
+    u0 = bc0.recover(solve_linear(*bc0.apply(A0, b0)))
+    assert compute_errors(V0, u0, lambda x, y: np.full_like(x, 2.5))["L2"] < 1e-10
+
+    u_ex = lambda x, y: np.sin(np.pi * x) * np.sin(np.pi * y)
+    f_rhs = lambda x, y: (2.0 * np.pi**2) * np.sin(np.pi * x) * np.sin(np.pi * y)
+
+    def run_sq(h):
+        n = int(round(1.0 / h))
+        mesh = structured_rectangle_quad(n, n)
+        V = FunctionSpace(mesh, create_element("DG_Q0"))
+        A, b = assemble_system(V, DGPoissonRDGP0Form(penalty=10.0), SourceLinearForm(f_rhs))
+        bc = DirichletBC(V, value=0.0)
+        A_bc, b_bc = bc.apply(A, b)
+        u_h = bc.recover(solve_linear(A_bc, b_bc))
+        return compute_errors(V, u_h, u_ex)
+
+    study = convergence_study([1 / 4, 1 / 8, 1 / 16], run_sq)
+    assert study["rates"]["L2"][-1] >= 0.90
+
+    u_disk = lambda x, y: 0.25 * (1.0 - x**2 - y**2)
+    disk_q = gmsh_disk(order=1, radius=1.0, transfinite_n=15, transfinite_radial_n=15, to_quads=True)
+    Vd = FunctionSpace(disk_q, create_element("DG_Q0"))
+    Ad, bd = assemble_system(Vd, DGPoissonRDGP0Form(penalty=10.0), SourceLinearForm(1.0))
+    bcd = DirichletBC(Vd, value=0.0)
+    ud = bcd.recover(solve_linear(*bcd.apply(Ad, bd)))
+    assert compute_errors(Vd, ud, u_disk)["L2"] < 0.05

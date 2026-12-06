@@ -6,20 +6,21 @@ from functools import lru_cache
 
 import numpy as np
 
-from fem.elements.base import DofLayout, FiniteElement, Tabulation, _eval_monomial_basis_2d, monomial_exponents_2d
+from fem.elements.base import DofLayout, FiniteElement, Tabulation
 from fem.elements.c1_elements import ArgyrisP5, BellP5
+from fem.elements.c2_curved import _dubiner_derivs_mp, dubiner_derivs_batch
 from fem.reference.cells import REFERENCE_TRIANGLE
 from fem.transforms.dof_transform import bernadou_curved_M, kirby_heptic_M
 
 
-def _invert_basic_ref_vandermonde(
+def _invert_basic_ref_dubiner(
     degree: int, edge_specs: list[tuple[str, int, int]], interior_pts_frac: list[tuple[int, int, int]]
-):
-    """Build and invert (N, N) reference Vandermonde matrix at 65-digit mpmath precision."""
+) -> tuple[list[tuple[int, int]], np.ndarray]:
+    """Build and invert (N, N) reference Vandermonde matrix in Proriol-Dubiner basis at 65-digit precision."""
     import mpmath
 
-    exps = monomial_exponents_2d(degree)
-    n = len(exps)
+    modes = [(i, k - i) for k in range(degree + 1) for i in range(k + 1)]
+    n = len(modes)
     with mpmath.workdps(65):
         mp = mpmath.mp
         zero = mp.mpf(0)
@@ -29,63 +30,64 @@ def _invert_basic_ref_vandermonde(
         local_edges = ((1, 2), (0, 2), (0, 1))
         n_hats = [(inv_sqrt2, inv_sqrt2), (-one, zero), (zero, -one)]
 
-        V = mpmath.zeros(n, n)
+        rows: list[list[mpmath.mpf]] = []
+        # 18 vertex DOFs: (u, ux, uy, uxx, uxy, uyy) at each vertex
+        for vx, vy in verts:
+            d = _dubiner_derivs_mp(degree, vx, vy, 2)
+            rows.extend([d[(0, 0)], d[(1, 0)], d[(0, 1)], d[(2, 0)], d[(1, 1)], d[(0, 2)]])
 
-        def eval_mon(p: int, q: int, x, y):
-            xp = one if p == 0 else x**p
-            yq = one if q == 0 else y**q
-            val = xp * yq
-            dx = (mp.mpf(p) * (one if p == 1 else x ** (p - 1)) * yq) if p > 0 else zero
-            dy = (mp.mpf(q) * xp * (one if q == 1 else y ** (q - 1))) if q > 0 else zero
-            dxx = (mp.mpf(p * (p - 1)) * (one if p == 2 else x ** (p - 2)) * yq) if p > 1 else zero
-            dxy = (
-                mp.mpf(p * q) * (one if p == 1 else x ** (p - 1)) * (one if q == 1 else y ** (q - 1))
-                if (p > 0 and q > 0)
-                else zero
-            )
-            dyy = (mp.mpf(q * (q - 1)) * xp * (one if q == 2 else y ** (q - 2))) if q > 1 else zero
-            return val, dx, dy, dxx, dxy, dyy
+        # Edge DOFs along v_a -> v_b
+        for e, (a, b) in enumerate(local_edges):
+            va_x, va_y = verts[a]
+            vb_x, vb_y = verts[b]
+            n0, n1 = n_hats[e]
+            for kind, num, den in edge_specs:
+                s = mp.mpf(num) / mp.mpf(den)
+                px = (one - s) * va_x + s * vb_x
+                py = (one - s) * va_y + s * vb_y
+                if kind == "u":
+                    d = _dubiner_derivs_mp(degree, px, py, 0)
+                    rows.append(d[(0, 0)])
+                elif kind == "dn":
+                    d = _dubiner_derivs_mp(degree, px, py, 1)
+                    rows.append([n0 * gx + n1 * gy for gx, gy in zip(d[(1, 0)], d[(0, 1)])])
+                else:
+                    raise ValueError(f"Unknown edge DOF kind '{kind}'.")
 
-        for i, (p, q) in enumerate(exps):
-            col = 0
-            # 18 vertex DOFs
-            for vx, vy in verts:
-                v_vals = eval_mon(p, q, vx, vy)
-                for offset, vv in enumerate(v_vals):
-                    V[i, col + offset] = vv
-                col += 6
+        # Interior cell value DOFs
+        for num_x, num_y, den in interior_pts_frac:
+            px = mp.mpf(num_x) / mp.mpf(den)
+            py = mp.mpf(num_y) / mp.mpf(den)
+            d = _dubiner_derivs_mp(degree, px, py, 0)
+            rows.append(d[(0, 0)])
 
-            # Edge DOFs along v_a -> v_b
-            for e, (a, b) in enumerate(local_edges):
-                va_x, va_y = verts[a]
-                vb_x, vb_y = verts[b]
-                n0, n1 = n_hats[e]
-                for kind, num, den in edge_specs:
-                    s = mp.mpf(num) / mp.mpf(den)
-                    px = (one - s) * va_x + s * vb_x
-                    py = (one - s) * va_y + s * vb_y
-                    val, dx, dy, _, _, _ = eval_mon(p, q, px, py)
-                    if kind == "u":
-                        V[i, col] = val
-                    elif kind == "dn":
-                        V[i, col] = n0 * dx + n1 * dy
-                    else:
-                        raise ValueError(f"Unknown edge DOF kind '{kind}'.")
-                    col += 1
+        assert len(rows) == n
+        C_mp = mpmath.matrix(rows) ** -1
+        # Column j holds the Dubiner expansion coefficients of reference basis function j
+        C_dub = np.array([[float(C_mp[m, j]) for j in range(n)] for m in range(n)], dtype=np.float64)
+        return modes, C_dub
 
-            # Interior cell value DOFs
-            for num_x, num_y, den in interior_pts_frac:
-                px = mp.mpf(num_x) / mp.mpf(den)
-                py = mp.mpf(num_y) / mp.mpf(den)
-                val, _, _, _, _, _ = eval_mon(p, q, px, py)
-                V[i, col] = val
-                col += 1
 
-            assert col == n
-
-        C_mp = V**-1
-        C = np.array([[float(C_mp[j, i]) for i in range(n)] for j in range(n)], dtype=np.float64)
-        return exps, C
+def _eval_dubiner_basis_2d(degree: int, C_dub: np.ndarray, ref_pts: np.ndarray, max_deriv: int) -> Tabulation:
+    """Evaluate 2D triangular reference basis and derivatives up to `max_deriv` in Proriol-Dubiner basis."""
+    pts = np.asarray(ref_pts, dtype=np.float64)
+    dr = dubiner_derivs_batch(degree, pts, max_deriv=max_deriv)
+    values = dr[(0, 0)] @ C_dub
+    grads = None
+    if max_deriv >= 1:
+        grads = np.stack([dr[(1, 0)] @ C_dub, dr[(0, 1)] @ C_dub], axis=-1)
+    hess = None
+    if max_deriv >= 2:
+        n_q, n_ref = values.shape
+        hess = np.empty((n_q, n_ref, 2, 2), dtype=np.float64)
+        h_uu = dr[(2, 0)] @ C_dub
+        h_uv = dr[(1, 1)] @ C_dub
+        h_vv = dr[(0, 2)] @ C_dub
+        hess[:, :, 0, 0] = h_uu
+        hess[:, :, 0, 1] = h_uv
+        hess[:, :, 1, 0] = h_uv
+        hess[:, :, 1, 1] = h_vv
+    return Tabulation(values=values, grads=grads, hess=hess)
 
 
 _P7_EDGE_SPECS: list[tuple[str, int, int]] = [("u", 1, 4), ("dn", 1, 4), ("dn", 1, 2), ("dn", 3, 4), ("u", 3, 4)]
@@ -107,14 +109,14 @@ _P9_INTERIOR_FRAC: list[tuple[int, int, int]] = [(i, j, 6) for i in range(1, 5) 
 
 @lru_cache(maxsize=1)
 def _basic_p7_data() -> tuple[list[tuple[int, int]], np.ndarray]:
-    """Return cached (exps, C) for 36-DOF Boisserie Full Heptic P7 reference element."""
-    return _invert_basic_ref_vandermonde(7, _P7_EDGE_SPECS, _P7_INTERIOR_FRAC)
+    """Return cached (modes, C_dub) for 36-DOF Boisserie Full Heptic P7 reference element."""
+    return _invert_basic_ref_dubiner(7, _P7_EDGE_SPECS, _P7_INTERIOR_FRAC)
 
 
 @lru_cache(maxsize=1)
 def _basic_p9_data() -> tuple[list[tuple[int, int]], np.ndarray]:
-    """Return cached (exps, C) for 55-DOF Bernadou P9 reference element."""
-    return _invert_basic_ref_vandermonde(9, _P9_EDGE_SPECS, _P9_INTERIOR_FRAC)
+    """Return cached (modes, C_dub) for 55-DOF Bernadou P9 reference element."""
+    return _invert_basic_ref_dubiner(9, _P9_EDGE_SPECS, _P9_INTERIOR_FRAC)
 
 
 class FullHepticP7(FiniteElement):
@@ -134,8 +136,8 @@ class FullHepticP7(FiniteElement):
     )
 
     def tabulate(self, ref_pts: np.ndarray, max_deriv: int = 1, subcell_ids: np.ndarray | None = None) -> Tabulation:
-        exps, C = _basic_p7_data()
-        return _eval_monomial_basis_2d(np.asarray(ref_pts, dtype=np.float64), exps, C, max_deriv)
+        _, C_dub = _basic_p7_data()
+        return _eval_dubiner_basis_2d(7, C_dub, ref_pts, max_deriv)
 
     def transform_matrix(self, mesh, cell_indices: np.ndarray, geometry_map=None) -> np.ndarray:
         return kirby_heptic_M(mesh, cell_indices)
@@ -151,8 +153,11 @@ class _BaseCurvedC1(FiniteElement):
     family: str  # "argyris" or "bell"
 
     def tabulate(self, ref_pts: np.ndarray, max_deriv: int = 1, subcell_ids: np.ndarray | None = None) -> Tabulation:
-        exps, C = _basic_p7_data() if self.geo_degree == 3 else _basic_p9_data()
-        return _eval_monomial_basis_2d(np.asarray(ref_pts, dtype=np.float64), exps, C, max_deriv)
+        if self.geo_degree == 3:
+            _, C_dub = _basic_p7_data()
+            return _eval_dubiner_basis_2d(7, C_dub, ref_pts, max_deriv)
+        _, C_dub = _basic_p9_data()
+        return _eval_dubiner_basis_2d(9, C_dub, ref_pts, max_deriv)
 
     def transform_matrix(self, mesh, cell_indices: np.ndarray, geometry_map=None) -> np.ndarray:
         return bernadou_curved_M(mesh, cell_indices, geometry_map, degree=self.geo_degree, family=self.family)

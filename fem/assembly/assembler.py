@@ -2,18 +2,81 @@
 
 from __future__ import annotations
 
+import warnings
+
 import numpy as np
 from scipy.sparse import csc_matrix
 
-from fem.forms.bilinear import BilinearForm
+from fem.forms.bilinear import BiharmonicForm, BilinearForm, PoissonForm
 from fem.forms.dg import DGPoissonRDGP0Form, DGPoissonSIPGForm
 from fem.forms.linear import LinearForm, SourceLinearForm
-from fem.reference.quadrature import get_quadrature
+from fem.reference.quadrature import get_quadrature, minimum_quad_order, recommended_quad_order, validate_quad_order
 from fem.transforms.geometry import AffineMap
+
+
+def validate_form_element_compatibility(space, bilinear_form) -> None:
+    """Validate that `bilinear_form` is mathematically compatible with `space.element` and `space.mesh`."""
+    if not isinstance(bilinear_form, (BilinearForm, DGPoissonSIPGForm, DGPoissonRDGP0Form)):
+        raise TypeError(
+            f"Expected a BilinearForm, DGPoissonSIPGForm, or DGPoissonRDGP0Form, got {type(bilinear_form).__name__}."
+        )
+    if isinstance(bilinear_form, (DGPoissonSIPGForm, DGPoissonRDGP0Form)):
+        return
+
+    mesh = space.mesh
+    for grp in space.cell_groups():
+        el = grp.element
+        if isinstance(bilinear_form, BiharmonicForm):
+            if mesh.dim != 2:
+                raise ValueError(f"BiharmonicForm requires a 2D mesh, got dim={mesh.dim}.")
+            if not getattr(el, "is_h2_compatible", False) or el.max_supported_deriv < 2:
+                raise ValueError(
+                    f"BiharmonicForm requires an H2-compatible C1/C2 or Morley element "
+                    f"(e.g. 'Argyris', 'Bell', 'HCT', 'Morley', 'BSQ5', 'C2Q60', 'KVQ7', 'C2FVS'), "
+                    f"got '{el.name}'."
+                )
+        elif isinstance(bilinear_form, PoissonForm):
+            if el.dof_layout.discontinuous:
+                if el.degree == 0:
+                    raise ValueError(
+                        f"PoissonForm cannot be used with piecewise-constant discontinuous element '{el.name}' "
+                        "(piecewise gradients are identically zero); use 'DGPoissonRDGP0Form' instead."
+                    )
+                raise ValueError(
+                    f"PoissonForm is a continuous H1 form and omits interior jump/penalty terms for discontinuous "
+                    f"element '{el.name}'; use 'DGPoissonSIPGForm' instead."
+                )
+        if bilinear_form.required_deriv > el.max_supported_deriv:
+            raise ValueError(
+                f"{type(bilinear_form).__name__} requires derivatives of order {bilinear_form.required_deriv}, "
+                f"but element '{el.name}' only supports up to order {el.max_supported_deriv}."
+            )
+
+
+def _resolve_quad_order(
+    el, quad_order: int | None, *, default_order: int, required_deriv: int, geometry_map, context: str
+) -> int:
+    """Validate explicit `quad_order` (warning if under-integrated) or compute a safe default."""
+    if quad_order is not None:
+        q = validate_quad_order(quad_order, min_order=1, context=context)
+        min_q = minimum_quad_order(el, required_deriv=required_deriv, geometry_map=geometry_map)
+        if q < min_q:
+            warnings.warn(
+                f"{context}: quad_order={q} may under-integrate element '{el.name}' (recommended minimum >= {min_q}).",
+                UserWarning,
+                stacklevel=3,
+            )
+        return q
+    return recommended_quad_order(
+        el, required_deriv=required_deriv, geometry_map=geometry_map, base_order=default_order
+    )
 
 
 def assemble_matrix(space, bilinear_form: BilinearForm, quad_order: int | None = None) -> csc_matrix:
     """Assemble global sparse bilinear matrix in float64 CSC format."""
+    validate_form_element_compatibility(space, bilinear_form)
+    if quad_order is not None:
+        quad_order = validate_quad_order(quad_order, min_order=1, context="assemble_matrix")
 
     if isinstance(bilinear_form, (DGPoissonSIPGForm, DGPoissonRDGP0Form)):
         A, _ = bilinear_form.assemble(space, quad_order=quad_order)
@@ -27,7 +90,15 @@ def assemble_matrix(space, bilinear_form: BilinearForm, quad_order: int | None =
 
     for grp in space.cell_groups():
         el = grp.element
-        q_order = quad_order if quad_order is not None else grp.default_quad_order
+        gmap_grp = aff_map if grp.is_affine else space.geometry_map
+        q_order = _resolve_quad_order(
+            el,
+            quad_order,
+            default_order=grp.default_quad_order,
+            required_deriv=bilinear_form.required_deriv,
+            geometry_map=gmap_grp,
+            context="assemble_matrix",
+        )
         qrule = get_quadrature(el.reference_cell.name, q_order, macro=el.is_macro, macro_mode=el.macro_mode)
         geom = (
             aff_map.evaluate(mesh, qrule.points, grp.cell_ids)
@@ -56,6 +127,10 @@ def assemble_matrix(space, bilinear_form: BilinearForm, quad_order: int | None =
 
 def assemble_vector(space, linear_form: LinearForm, quad_order: int | None = None) -> np.ndarray:
     """Assemble global RHS load vector in float64."""
+    if not isinstance(linear_form, LinearForm):
+        raise TypeError(f"assemble_vector expects a LinearForm instance, got {type(linear_form).__name__}.")
+    if quad_order is not None:
+        quad_order = validate_quad_order(quad_order, min_order=1, context="assemble_vector")
     b = np.zeros(space.n_dofs, dtype=np.float64)
     linear_form.assemble(space, b, quad_order=quad_order)
     return b
@@ -68,11 +143,34 @@ def assemble_system(
     quad_order: int | None = None,
 ) -> tuple[csc_matrix, np.ndarray]:
     """Assemble global `(A, b)` linear system in float64."""
+    validate_form_element_compatibility(space, bilinear_form)
+    if quad_order is not None:
+        quad_order = validate_quad_order(quad_order, min_order=1, context="assemble_system")
+
+    forms = (
+        (list(linear_form) if isinstance(linear_form, (list, tuple)) else [linear_form])
+        if linear_form is not None
+        else []
+    )
+    for lf in forms:
+        if not isinstance(lf, LinearForm):
+            raise TypeError(
+                f"assemble_system linear_form entries must be LinearForm instances, got {type(lf).__name__}."
+            )
+
     if isinstance(bilinear_form, (DGPoissonSIPGForm, DGPoissonRDGP0Form)):
         A, b = bilinear_form.assemble(space, quad_order=quad_order)
-        if linear_form is not None:
-            forms = list(linear_form) if isinstance(linear_form, (list, tuple)) else [linear_form]
-            q_used = quad_order if quad_order is not None else max(2 * space.element.degree + 1, 4)
+        if forms:
+            q_used = (
+                quad_order
+                if quad_order is not None
+                else recommended_quad_order(
+                    space.element,
+                    required_deriv=bilinear_form.required_deriv,
+                    geometry_map=space.geometry_map,
+                    base_order=max(2 * space.element.degree + 1, 4),
+                )
+            )
             for lf in forms:
                 if isinstance(lf, SourceLinearForm):
                     if lf.has_volume:
@@ -107,19 +205,21 @@ def assemble_system(
     need_d3 = bilinear_form.required_deriv >= 3
     rows_list, cols_list, vals_list = [], [], []
 
-    forms = (
-        (list(linear_form) if isinstance(linear_form, (list, tuple)) else [linear_form])
-        if linear_form is not None
-        else []
-    )
     source_forms = [lf for lf in forms if isinstance(lf, SourceLinearForm) and lf.has_volume]
-    other_forms = [lf for lf in forms if not isinstance(lf, SourceLinearForm)]
 
     b = np.zeros(space.n_dofs, dtype=np.float64)
     max_q_used = 0
     for grp in space.cell_groups():
         el = grp.element
-        q_order = quad_order if quad_order is not None else max(grp.default_quad_order, el.degree + 3)
+        gmap_grp = aff_map if grp.is_affine else space.geometry_map
+        q_order = _resolve_quad_order(
+            el,
+            quad_order,
+            default_order=max(grp.default_quad_order, el.degree + 3),
+            required_deriv=bilinear_form.required_deriv,
+            geometry_map=gmap_grp,
+            context="assemble_system",
+        )
         max_q_used = max(max_q_used, q_order)
         qrule = get_quadrature(el.reference_cell.name, q_order, macro=el.is_macro, macro_mode=el.macro_mode)
         geom = (

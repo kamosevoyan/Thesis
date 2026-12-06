@@ -101,7 +101,17 @@ class IsoparametricMap(GeometryMap):
         compute_d3: bool = False,
     ) -> GeometryData:
         ref_pts = np.asarray(ref_pts, dtype=np.float64)
-        if self.use_geo_cells and mesh.geo_cells is not None:
+        if self.use_geo_cells:
+            if mesh.geo_cells is None:
+                raise ValueError(
+                    f"IsoparametricMap(geo_element='{self.geo_element.name}', use_geo_cells=True) "
+                    "requires a high-order curved mesh with `mesh.geo_cells`."
+                )
+            if mesh.geo_order != self.geo_element.degree:
+                raise ValueError(
+                    f"IsoparametricMap degree mismatch: geo_element '{self.geo_element.name}' has degree "
+                    f"{self.geo_element.degree}, but mesh has geo_order={mesh.geo_order}."
+                )
             cells = mesh.geo_cells if cell_indices is None else mesh.geo_cells[cell_indices]
         else:
             cells = mesh.cells if cell_indices is None else mesh.cells[cell_indices]
@@ -502,10 +512,14 @@ class BernadouCurvedMap(GeometryMap):
             raise ValueError(
                 f"BernadouCurvedMap supports 2D triangular or quadrilateral meshes, got '{mesh.cell_type}'."
             )
+        if isinstance(degree, bool) or not isinstance(degree, (int, np.integer)):
+            raise TypeError(f"BernadouCurvedMap degree must be an integer (3, 5, or 7), got {type(degree).__name__}.")
         if degree not in (3, 5, 7):
             raise ValueError(f"BernadouCurvedMap degree must be 3, 5, or 7, got {degree}.")
         if mesh.cell_type == "quad" and degree == 7:
-            raise ValueError("BernadouCurvedMap degree=7 is only supported on triangular meshes.")
+            raise ValueError(
+                "BernadouCurvedMap degree=7 is only supported on triangular meshes; use degree=3 or 5 on quads."
+            )
         self.mesh = mesh
         self.degree = int(degree)
         self.is_affine = False
@@ -524,7 +538,10 @@ class BernadouCurvedMap(GeometryMap):
         self.edge_tag: list[str | None] = [None] * n_edges
         for t, crv in self.curve_by_tag.items():
             mask = mesh.facet_tags[t] & mesh.is_boundary_edge
-            for eid in np.where(mask)[0]:
+            matched = np.where(mask)[0]
+            if len(matched) == 0:
+                raise ValueError(f"Tag '{t}' matched no boundary edges in BernadouCurvedMap.")
+            for eid in matched:
                 if self.edge_curve[int(eid)] is not None and self.edge_curve[int(eid)] is not crv:
                     raise ValueError(f"Boundary edge {eid} matches multiple distinct curves in BernadouCurvedMap.")
                 self.edge_curve[int(eid)] = crv
@@ -636,6 +653,45 @@ class BernadouCurvedMap(GeometryMap):
                         self._quad_delta[cid, s_idx, :, 3] = -6.0 * a0 - 4.0 * a1 - 1.5 * q0 + 0.5 * q1
                         self._quad_delta[cid, s_idx, :, 4] = 8.0 * a0 + 7.0 * a1 + 1.5 * q0 - q1
                         self._quad_delta[cid, s_idx, :, 5] = -3.0 * a0 - 3.0 * a1 - 0.5 * q0 + 0.5 * q1
+
+            # Verify curved quad corner Jacobians are strictly non-degenerate and non-inverted
+            if len(self.curved_cell_ids) > 0:
+                from fem.elements.lagrange import LagrangeQ1
+
+                ref_c = mesh.ref_cell.vertices
+                # Compute J at corners without calling inv (so singular corners raise ValueError, not LinAlgError)
+                base_c = IsoparametricMap(LagrangeQ1(), use_geo_cells=False).evaluate(
+                    mesh, ref_c, self.curved_cell_ids, compute_hess=False
+                )
+                J_c = base_c.J.copy()
+                qd_c = self._quad_delta[self.curved_cell_ids]
+                xi_c, eta_c = ref_c[:, 0], ref_c[:, 1]
+                d0 = _bernadou_eval_1d_derivs(qd_c[:, 0], xi_c, 1)
+                d1 = _bernadou_eval_1d_derivs(qd_c[:, 1], eta_c, 1)
+                d2 = _bernadou_eval_1d_derivs(qd_c[:, 2], xi_c, 1)
+                d3 = _bernadou_eval_1d_derivs(qd_c[:, 3], eta_c, 1)
+                om_xi = (1.0 - xi_c)[None, :, None]
+                xi_b = xi_c[None, :, None]
+                om_eta = (1.0 - eta_c)[None, :, None]
+                eta_b = eta_c[None, :, None]
+                J_c[..., 0] += om_eta * d0[1] + eta_b * d2[1] + d1[0] - d3[0]
+                J_c[..., 1] += -d0[0] + d2[0] + xi_b * d1[1] + om_xi * d3[1]
+                det_c = np.linalg.det(J_c)  # (N_cv, 4)
+                min_det = np.min(det_c, axis=1)
+                bad_q = np.where(min_det <= 1e-12)[0]
+                if len(bad_q) > 0:
+                    bad_cid = int(self.curved_cell_ids[bad_q[0]])
+                    n_ce = int(counts[bad_cid])
+                    extra = (
+                        " (cell has multiple curved boundary edges forming a ~180-degree corner; "
+                        "remesh without double-boundary quads, e.g. split triangles before converting to quads)"
+                        if n_ce > 1
+                        else ""
+                    )
+                    raise ValueError(
+                        f"Degenerate or inverted curved quad cell {bad_cid} in BernadouCurvedMap "
+                        f"(min corner det(J)={float(min_det[bad_q[0]]):.3e}){extra}."
+                    )
 
     def _eval_curved_group(
         self, cids: np.ndarray, le: int, ref_pts: np.ndarray, max_order: int = 1

@@ -378,6 +378,7 @@ class _BaseCurvedC2(FiniteElement):
     degree = 9
     straight_companion = ZenisekP9
     max_supported_deriv = 3
+    continuity_order = 2
     uses_geometry_map_in_transform = True
     geo_degree: int
     ref_degree: int
@@ -491,6 +492,7 @@ class CurvedZenisekP5(_BaseCurvedC2):
 
     name = "CurvedZenisekP5"
     geo_degree = 5
+    supported_curved_degrees = (5,)
     ref_degree = 17
     default_quad_order = 34
     dof_layout = DofLayout(
@@ -507,6 +509,7 @@ class CurvedZenisekP7(_BaseCurvedC2):
 
     name = "CurvedZenisekP7"
     geo_degree = 7
+    supported_curved_degrees = (7,)
     ref_degree = 21
     default_quad_order = 42
     dof_layout = DofLayout(

@@ -405,6 +405,8 @@ class ZenisekP9(SympyPolynomialElement):
     degree = 9
     default_quad_order = 18
     max_supported_deriv = 3
+    continuity_order = 2
+    supported_curved_degrees = ()
     dof_layout = DofLayout(
         vertex_dofs=_C4_VERTEX_DOFS,
         edge_dofs=_CT3_EDGE_DOFS,
@@ -426,6 +428,8 @@ class _BaseC2Macro(FiniteElement):
     reference_cell = REFERENCE_TRIANGLE
     is_macro = True
     max_supported_deriv = 3
+    continuity_order = 2
+    supported_curved_degrees = ()
     _n_sub: int
 
     def _ensure_local_data(self) -> tuple[list[tuple[int, int]], np.ndarray, np.ndarray, np.ndarray]:

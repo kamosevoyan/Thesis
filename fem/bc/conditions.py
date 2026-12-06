@@ -17,8 +17,25 @@ from fem.forms.linear import (
     assemble_boundary_delta,
     eval_scalar_field,
 )
+from fem.reference.quadrature import validate_quad_order
 
 ScalarOrFn = Union[float, int, Callable[..., np.ndarray]]
+
+
+def _validate_bc_tag(space, tag: str, bc_name: str) -> None:
+    if tag not in space.mesh.facet_tags:
+        raise KeyError(f"{bc_name}: unknown boundary tag '{tag}'. Available: {list(space.mesh.facet_tags)}")
+
+
+def _validate_plate_bc_space(space, bc_name: str) -> None:
+    if space.mesh.dim != 2:
+        raise ValueError(f"{bc_name} requires a 2D mesh, got dim={space.mesh.dim}.")
+    el = space.element
+    if not getattr(el, "is_h2_compatible", False) or el.max_supported_deriv < 2:
+        raise ValueError(
+            f"{bc_name} requires an H2-compatible C1/C2 or Morley plate element "
+            f"(e.g. 'Argyris', 'Bell', 'HCT', 'Morley', 'BSQ5', 'C2Q60', 'KVQ7', 'C2FVS'), got '{el.name}'."
+        )
 
 
 def _bc_smooth_arg(
@@ -481,6 +498,14 @@ class DirichletBC(BoundaryCondition):
     ) -> None:
         if method not in self._VALID_METHODS:
             raise ValueError(f"Unknown DirichletBC method '{method}'. Use one of {self._VALID_METHODS}.")
+        _validate_bc_tag(space, tag, "DirichletBC")
+        if quad_order is not None:
+            quad_order = validate_quad_order(quad_order, min_order=1, context="DirichletBC")
+        if space.element.dof_layout.discontinuous and method in ("strong", "nodal"):
+            raise ValueError(
+                f"DirichletBC(method='{method}') cannot be used with discontinuous element '{space.element.name}'; "
+                "use method='auto', 'nitsche', or 'penalty' instead."
+            )
         self.space = space
         self.value = value
         self.tag = tag
@@ -965,6 +990,10 @@ class SimplySupportedBC(BoundaryCondition):
         quad_order: int | None = None,
         multiplier_order: int | None = None,
     ) -> None:
+        _validate_plate_bc_space(space, "SimplySupportedBC")
+        _validate_bc_tag(space, tag, "SimplySupportedBC")
+        if quad_order is not None:
+            quad_order = validate_quad_order(quad_order, min_order=1, context="SimplySupportedBC")
         self.space = space
         self.tag = tag
         self.method = method
@@ -1069,6 +1098,10 @@ class ClampedBC(BoundaryCondition):
     ) -> None:
         if method not in ("strong", "nitsche"):
             raise ValueError(f"Unknown ClampedBC method '{method}'. Use 'strong' or 'nitsche'.")
+        _validate_plate_bc_space(space, "ClampedBC")
+        _validate_bc_tag(space, tag, "ClampedBC")
+        if quad_order is not None:
+            quad_order = validate_quad_order(quad_order, min_order=1, context="ClampedBC")
         self.space = space
         self.u_val = u_val
         self.grad_val = grad_val
@@ -1392,6 +1425,10 @@ class BendingMomentBC(BoundaryCondition):
     """Natural Kirchhoff-Love plate bending moment BC: M_nn = value on `tag` (adds int value * (du/dn) ds to RHS)."""
 
     def __init__(self, space, value: ScalarOrFn = 0.0, tag: str = "boundary", quad_order: int | None = None) -> None:
+        _validate_plate_bc_space(space, "BendingMomentBC")
+        _validate_bc_tag(space, tag, "BendingMomentBC")
+        if quad_order is not None:
+            quad_order = validate_quad_order(quad_order, min_order=1, context="BendingMomentBC")
         self.space = space
         self.value = value
         self.tag = tag
@@ -1793,8 +1830,12 @@ class NitscheNormalSlopeBC(BoundaryCondition):
     ) -> None:
         if space.mesh.dim != 2:
             raise NotImplementedError("NitscheNormalSlopeBC supports 2D meshes only.")
-        if space.element.max_supported_deriv < 2:
-            raise ValueError(f"NitscheNormalSlopeBC requires 2nd derivatives, got '{space.element.name}'.")
+        _validate_plate_bc_space(space, "NitscheNormalSlopeBC")
+        _validate_bc_tag(space, tag, "NitscheNormalSlopeBC")
+        if quad_order is not None:
+            quad_order = validate_quad_order(quad_order, min_order=1, context="NitscheNormalSlopeBC")
+        if float(penalty) <= 0.0:
+            raise ValueError(f"NitscheNormalSlopeBC penalty must be > 0, got {penalty}.")
         self.space = space
         self.value = value
         self.tag = tag
@@ -1872,8 +1913,10 @@ class PlateRobinBC(BoundaryCondition):
         tag: str = "boundary",
         quad_order: int | None = None,
     ) -> None:
-        if space.element.max_supported_deriv < 1:
-            raise ValueError(f"PlateRobinBC requires 1st derivatives, got '{space.element.name}'.")
+        _validate_plate_bc_space(space, "PlateRobinBC")
+        _validate_bc_tag(space, tag, "PlateRobinBC")
+        if quad_order is not None:
+            quad_order = validate_quad_order(quad_order, min_order=1, context="PlateRobinBC")
         self.space = space
         self.k_w = k_w
         self.k_theta = k_theta

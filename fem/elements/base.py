@@ -68,8 +68,16 @@ class FiniteElement(ABC):
     macro_mode: str | None = None
     is_nonconforming: bool = False
     max_supported_deriv: int = 1
+    continuity_order: int = 0  # 0: C0/H1 (or -1 if dof_layout.discontinuous), 1: C1/H2, 2: C2/H3
     straight_companion: type[FiniteElement] | None = None
     uses_geometry_map_in_transform: bool = False
+    supported_curved_degrees: tuple[int, ...] | None = None
+    requires_cartesian_rect: bool = False
+
+    @property
+    def is_h2_compatible(self) -> bool:
+        """Return True if this element is valid for 4th-order (H2 / Biharmonic) variational forms."""
+        return self.continuity_order >= 1
 
     @property
     def n_dofs(self) -> int:

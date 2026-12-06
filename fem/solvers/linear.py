@@ -11,7 +11,15 @@ from scipy.sparse.linalg import eigsh, spsolve
 def solve_linear(A: csc_matrix, b: np.ndarray, backend: str = "auto", preconditioner: str | None = None) -> np.ndarray:
     """Solve linear system A x = b in float64."""
     A_csc = A.tocsc().astype(np.float64, copy=False)
+    if A_csc.ndim != 2 or A_csc.shape[0] != A_csc.shape[1]:
+        raise ValueError(f"solve_linear requires a square 2D matrix A, got shape {A_csc.shape}.")
+    if A_csc.shape[0] == 0:
+        raise ValueError("solve_linear cannot solve an empty 0x0 linear system.")
     b64 = np.asarray(b, dtype=np.float64)
+    if b64.ndim != 1 or b64.shape[0] != A_csc.shape[0]:
+        raise ValueError(f"RHS vector b has shape {b64.shape}, expected ({A_csc.shape[0]},) matching A.")
+    if not np.all(np.isfinite(b64)):
+        raise ValueError("RHS vector b contains NaN or Inf values.")
 
     if preconditioner == "jacobi":
         diag = np.abs(A_csc.diagonal())
@@ -45,9 +53,12 @@ def solve_linear(A: csc_matrix, b: np.ndarray, backend: str = "auto", preconditi
     else:
         raise ValueError(f"Unknown solver backend '{backend}'.")
 
-    if preconditioner == "jacobi":
-        return d_inv_sqrt * y
-    return y
+    sol = (d_inv_sqrt * y) if preconditioner == "jacobi" else y
+    if not np.all(np.isfinite(sol)):
+        raise np.linalg.LinAlgError(
+            "Linear solve produced non-finite values (NaN/Inf); matrix A may be singular or missing boundary conditions."
+        )
+    return sol
 
 
 def solve_eigenproblem(
@@ -68,6 +79,13 @@ def solve_eigenproblem(
 
     A_work = A.tocsc()
     M_work = M.tocsc()
+    if A_work.ndim != 2 or A_work.shape[0] != A_work.shape[1] or A_work.shape != M_work.shape:
+        raise ValueError(
+            f"solve_eigenproblem requires square matching matrices A and M, got {A_work.shape} and {M_work.shape}."
+        )
+    if isinstance(k, bool) or not isinstance(k, (int, np.integer)) or int(k) < 1:
+        raise ValueError(f"solve_eigenproblem requires integer k >= 1, got {k!r}.")
+    k = int(k)
 
     if bc is not None and hasattr(bc, "apply_matrix"):
         A_work = bc.apply_matrix(A_work)
@@ -96,6 +114,8 @@ def solve_eigenproblem(
     free = np.where(~bc_mask)[0]
     if len(free) == 0:
         raise ValueError("No interior DOFs remain after applying boundary conditions.")
+    if k > len(free):
+        raise ValueError(f"Requested k={k} eigenvalues, but only {len(free)} free DOFs remain after BCs.")
 
     if Q is not None:
         A_work = (Q @ A_work @ Q.T).tocsc()

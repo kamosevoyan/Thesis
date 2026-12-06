@@ -918,6 +918,11 @@ def bernadou_curved_M(
     c_idx = np.asarray(cell_indices, dtype=np.int64)
     n_c = len(c_idx)
     active_map = geom_map if geom_map is not None else AffineMap()
+    if hasattr(active_map, "degree") and int(active_map.degree) != degree:
+        raise ValueError(
+            f"Curved C1 element ({family}, geo_degree={degree}) requires BernadouCurvedMap(degree={degree}), "
+            f"got degree={active_map.degree}."
+        )
 
     n_ref = 36 if degree == 3 else 55
     n_int = 3 if degree == 3 else 10
@@ -1425,6 +1430,11 @@ def bernadou_curved_c2_M(
     c_idx = np.asarray(cell_indices, dtype=np.int64)
     n_c = len(c_idx)
     active_map = geom_map if geom_map is not None else AffineMap()
+    if hasattr(active_map, "degree") and int(active_map.degree) != geo_degree:
+        raise ValueError(
+            f"CurvedZenisekP{geo_degree} requires BernadouCurvedMap(degree={geo_degree}), "
+            f"got degree={active_map.degree}."
+        )
 
     n_u_e = ref_degree - 9
     n_dn_e = ref_degree - 8

@@ -7,7 +7,7 @@ from scipy.sparse import coo_matrix, csc_matrix
 
 from fem.forms.bilinear import PoissonForm
 from fem.forms.linear import ScalarOrFn, SourceLinearForm, eval_scalar_field
-from fem.reference.quadrature import gauss_legendre_1d, get_quadrature
+from fem.reference.quadrature import gauss_legendre_1d, get_quadrature, recommended_quad_order, validate_quad_order
 
 
 def _cell_inradii_2d(mesh) -> np.ndarray:
@@ -59,6 +59,10 @@ class DGPoissonSIPGForm:
         g_neumann: ScalarOrFn = 0.0,
         length_measure: str = "inradius",
     ) -> None:
+        if float(penalty) <= 0.0:
+            raise ValueError(f"DGPoissonSIPGForm penalty must be > 0, got {penalty}.")
+        if length_measure not in ("inradius", "edge_length"):
+            raise ValueError(f"Unknown length_measure '{length_measure}'. Use 'inradius' or 'edge_length'.")
         self.penalty = float(penalty)
         self.f = f
         self.dirichlet_tags = tuple(dirichlet_tags)
@@ -75,11 +79,25 @@ class DGPoissonSIPGForm:
         if not (el.dof_layout.discontinuous or el.is_nonconforming):
             raise ValueError(
                 f"DGPoissonSIPGForm requires a discontinuous or nonconforming element "
-                f"(e.g. 'DG_P1', 'DG_Q1', 'CR', 'Morley'), got '{el.name}'."
+                f"(e.g. 'DG_P1', 'DG_P2', 'CR', 'Morley'), got '{el.name}'."
             )
+        if el.degree < 1:
+            raise ValueError(
+                f"DGPoissonSIPGForm requires element degree >= 1 (got '{el.name}' with degree={el.degree}); "
+                "use 'DGPoissonRDGP0Form' for piecewise-constant DG elements."
+            )
+        for tag in (*self.dirichlet_tags, *self.neumann_tags):
+            if tag not in mesh.facet_tags:
+                raise KeyError(f"Unknown boundary tag '{tag}' in DGPoissonSIPGForm. Available: {list(mesh.facet_tags)}")
 
         is_affine = space.geometry_map.is_affine
-        q_order = quad_order if quad_order is not None else max(2 * el.degree + 1, 4)
+        q_order = (
+            validate_quad_order(quad_order, min_order=1, context="DGPoissonSIPGForm.assemble")
+            if quad_order is not None
+            else recommended_quad_order(
+                el, required_deriv=1, geometry_map=space.geometry_map, base_order=max(2 * el.degree + 1, 4)
+            )
+        )
         q_vol = get_quadrature(mesh.cell_type, q_order, macro=False)
         cell_idx = np.arange(mesh.n_cells, dtype=np.int64)
 
@@ -298,6 +316,8 @@ class DGPoissonRDGP0Form:
     required_deriv: int = 0
 
     def __init__(self, penalty: float = 10.0, f: ScalarOrFn = 0.0) -> None:
+        if float(penalty) <= 0.0:
+            raise ValueError(f"DGPoissonRDGP0Form penalty must be > 0, got {penalty}.")
         self.penalty = float(penalty)
         self.f = f
 
@@ -313,7 +333,11 @@ class DGPoissonRDGP0Form:
             )
 
         is_affine = space.geometry_map.is_affine
-        q_order = quad_order if quad_order is not None else 4
+        q_order = (
+            validate_quad_order(quad_order, min_order=1, context="DGPoissonRDGP0Form.assemble")
+            if quad_order is not None
+            else recommended_quad_order(el, required_deriv=0, geometry_map=space.geometry_map, base_order=4)
+        )
         q_vol = get_quadrature(mesh.cell_type, q_order, macro=False)
         n_c = mesh.n_cells
         n_d = space.n_dofs

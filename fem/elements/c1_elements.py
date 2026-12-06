@@ -27,6 +27,8 @@ class ArgyrisP5(SympyPolynomialElement):
     degree = 5
     default_quad_order = 10
     max_supported_deriv = 2
+    continuity_order = 1
+    supported_curved_degrees = ()
     dof_layout = DofLayout(vertex_dofs=("u", "ux", "uy", "uxx", "uxy", "uyy"), edge_dofs=("dn",))
 
     def _build_monomial_coeffs(self):
@@ -66,6 +68,8 @@ class BellP5(SympyPolynomialElement):
     degree = 4  # P4-complete subspace of P5
     default_quad_order = 10
     max_supported_deriv = 2
+    continuity_order = 1
+    supported_curved_degrees = ()
     dof_layout = DofLayout(vertex_dofs=("u", "ux", "uy", "uxx", "uxy", "uyy"))
 
     def _build_monomial_coeffs(self):
@@ -247,6 +251,8 @@ class _BaseHCT(FiniteElement):
     is_macro = True
     macro_mode = "tri_bary"
     max_supported_deriv = 2
+    continuity_order = 1
+    supported_curved_degrees = ()
 
     def __init__(self, reduced: bool) -> None:
         self._reduced = reduced

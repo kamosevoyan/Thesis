@@ -6,16 +6,29 @@ from typing import Callable
 
 import numpy as np
 
-from fem.reference.quadrature import get_quadrature
+from fem.reference.quadrature import geometry_map_degree, get_quadrature, recommended_quad_order, validate_quad_order
 from fem.transforms.geometry import AffineMap
+
+
+def _validate_solution_vector(space, u_h: np.ndarray, context: str) -> np.ndarray:
+    arr = np.asarray(u_h, dtype=np.float64)
+    if arr.ndim != 1 or arr.shape[0] != space.n_dofs:
+        raise ValueError(f"{context}: expected 1D DOF vector of length {space.n_dofs}, got shape {arr.shape}.")
+    return arr
 
 
 def evaluate_solution(
     space, u_h: np.ndarray, ref_pts: np.ndarray, max_deriv: int = 0, subcell_ids: np.ndarray | None = None
 ) -> dict[str, np.ndarray]:
     """Evaluate finite element solution u_h (and optional gradients/Hessians) at ref_pts on all cells."""
+    u_h = _validate_solution_vector(space, u_h, "evaluate_solution")
+    if isinstance(max_deriv, bool) or not isinstance(max_deriv, (int, np.integer)) or not (0 <= int(max_deriv) <= 3):
+        raise ValueError(f"evaluate_solution max_deriv must be an integer in 0..3, got {max_deriv!r}.")
+    max_deriv = int(max_deriv)
     mesh = space.mesh
     ref_pts = np.asarray(ref_pts, dtype=np.float64)
+    if ref_pts.ndim != 2 or ref_pts.shape[1] != mesh.dim:
+        raise ValueError(f"evaluate_solution expects ref_pts of shape (N_q, {mesh.dim}), got {ref_pts.shape}.")
     n_c = mesh.n_cells
     n_q = ref_pts.shape[0]
     dim = mesh.dim
@@ -73,6 +86,10 @@ def evaluate_at_points(
     fill_value: float | None = None,
 ) -> dict[str, np.ndarray]:
     """Evaluate finite element solution u_h at arbitrary physical coordinates `(N, dim)` or `(dim,)`."""
+    u_h = _validate_solution_vector(space, u_h, "evaluate_at_points")
+    if isinstance(max_deriv, bool) or not isinstance(max_deriv, (int, np.integer)) or not (0 <= int(max_deriv) <= 3):
+        raise ValueError(f"evaluate_at_points max_deriv must be an integer in 0..3, got {max_deriv!r}.")
+    max_deriv = int(max_deriv)
     el = space.element
     mesh = space.mesh
     aff_map = AffineMap()
@@ -161,6 +178,9 @@ def compute_errors(
     quad_order: int | None = None,
 ) -> dict[str, float]:
     """Compute exact L2, nodal Linf, and optional H1 / H2 / H3_semi errors via high-order quadrature."""
+    u_h = _validate_solution_vector(space, u_h, "compute_errors")
+    if quad_order is not None:
+        quad_order = validate_quad_order(quad_order, min_order=1, context="compute_errors")
     max_deriv = 3 if d3_exact is not None else (2 if hess_exact is not None else (1 if grad_exact is not None else 0))
     mesh = space.mesh
     aff_map = AffineMap()
@@ -176,7 +196,17 @@ def compute_errors(
 
     for grp in space.cell_groups():
         el = grp.element
-        q_order = quad_order if quad_order is not None else max(2 * el.degree + 4, grp.default_quad_order, 8)
+        gmap_grp = aff_map if grp.is_affine else space.geometry_map
+        q_order = (
+            quad_order
+            if quad_order is not None
+            else recommended_quad_order(
+                el,
+                required_deriv=max_deriv,
+                geometry_map=gmap_grp,
+                base_order=max(2 * el.degree + 4, grp.default_quad_order, 8),
+            )
+        )
         qrule = get_quadrature(el.reference_cell.name, q_order, macro=el.is_macro, macro_mode=el.macro_mode)
         geom = (
             aff_map.evaluate(mesh, qrule.points, grp.cell_ids)
@@ -266,10 +296,15 @@ def compute_errors(
     return errors
 
 
-def compute_domain_measure(space, quad_order: int = 8) -> float:
+def compute_domain_measure(space, quad_order: int | None = None) -> float:
     """Integrate 1 over the mapped mesh to measure geometric domain area/volume."""
     el = space.element
-    qrule = get_quadrature(el.reference_cell.name, quad_order, macro=False)
+    if quad_order is None:
+        geo_deg = geometry_map_degree(space.geometry_map)
+        q_order = max(8, 2 * geo_deg + 2)
+    else:
+        q_order = validate_quad_order(quad_order, min_order=1, context="compute_domain_measure")
+    qrule = get_quadrature(el.reference_cell.name, q_order, macro=False)
     cell_idx = np.arange(space.mesh.n_cells, dtype=np.int64)
     geom = space.geometry_map.evaluate(space.mesh, qrule.points, cell_idx)
     return float(np.sum(geom.abs_det_J * qrule.weights[None, :]))

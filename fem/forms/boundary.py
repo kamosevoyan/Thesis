@@ -8,7 +8,7 @@ from typing import Iterator
 import numpy as np
 
 from fem.elements.base import PhysicalBasis
-from fem.reference.quadrature import gauss_legendre_1d, triangle_quadrature
+from fem.reference.quadrature import gauss_legendre_1d, recommended_quad_order, triangle_quadrature, validate_quad_order
 from fem.transforms.geometry import AffineMap, GeometryData
 
 
@@ -35,6 +35,10 @@ def iter_boundary_facets(
     mesh = space.mesh
     if tag not in mesh.facet_tags:
         raise KeyError(f"Unknown boundary tag '{tag}'. Available: {list(mesh.facet_tags)}")
+    if max_deriv < 0 or max_deriv > 3:
+        raise ValueError(f"iter_boundary_facets max_deriv must be in 0..3, got {max_deriv}.")
+    if quad_order is not None:
+        quad_order = validate_quad_order(quad_order, min_order=1, context="iter_boundary_facets")
 
     groups = space.cell_groups()
     aff_map = AffineMap()
@@ -64,7 +68,22 @@ def iter_boundary_facets(
             if not np.any(g_mask):
                 continue
             el = grp.element
-            q_order_g = quad_order if quad_order is not None else max(2 * el.degree + 4, grp.default_quad_order, 4)
+            if max_deriv > el.max_supported_deriv:
+                raise ValueError(
+                    f"iter_boundary_facets requested max_deriv={max_deriv}, but element '{el.name}' "
+                    f"only supports up to max_supported_deriv={el.max_supported_deriv}."
+                )
+            gmap_grp = aff_map if grp.is_affine else space.geometry_map
+            q_order_g = (
+                quad_order
+                if quad_order is not None
+                else recommended_quad_order(
+                    el,
+                    required_deriv=max_deriv,
+                    geometry_map=gmap_grp,
+                    base_order=max(2 * el.degree + 4, grp.default_quad_order, 4),
+                )
+            )
             q1d = gauss_legendre_1d(q_order_g)
             if el.macro_mode in ("quad_grid_2", "quad_grid_3"):
                 k_split = 2 if el.macro_mode == "quad_grid_2" else 3

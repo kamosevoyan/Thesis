@@ -39,6 +39,7 @@ class MorleyP2(SympyPolynomialElement):
     default_quad_order = 4
     max_supported_deriv = 2
     is_nonconforming = True
+    is_h2_compatible = True
     uses_geometry_map_in_transform = True
     dof_layout = DofLayout(vertex_dofs=("u",), edge_dofs=("dn",))
 

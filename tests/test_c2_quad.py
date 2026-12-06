@@ -118,12 +118,11 @@ def test_c2_quad_metadata_aliases_and_validation():
     assert create_element("CurvedC2Q88").name == "CurvedKVQ9"
     assert create_element("CurvedKaplVitrihQ9").name == "CurvedKVQ9"
 
-    # Cartesian-only elements must reject non-rectangular skewed quads
+    # Cartesian-only elements must reject non-rectangular skewed quads immediately in FunctionSpace
     skew = _skewed_two_quad_mesh()
     for rect_name in ("BiquinticHermite", "FBQ6"):
-        V = FunctionSpace(skew, create_element(rect_name))
         with pytest.raises(ValueError, match="axis-aligned rectangular"):
-            evaluate_solution(V, np.zeros(V.n_dofs), np.array([[0.5, 0.5]]), max_deriv=1)
+            FunctionSpace(skew, create_element(rect_name))
 
 
 @pytest.mark.parametrize("name,deg", [("BiquinticHermite", 5), ("FBQ6", 6)])

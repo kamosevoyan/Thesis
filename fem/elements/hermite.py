@@ -19,6 +19,7 @@ class CubicHermiteTriangle(SympyPolynomialElement):
     degree = 2  # P2-complete (bubble eliminated); cubics minus bubble
     default_quad_order = 6
     max_supported_deriv = 2
+    supported_curved_degrees = ()
     dof_layout = DofLayout(vertex_dofs=("u", "ux", "uy"))
 
     def _build_monomial_coeffs(self):
@@ -60,6 +61,7 @@ class CubicHermiteTriangleFull(SympyPolynomialElement):
     degree = 3
     default_quad_order = 6
     max_supported_deriv = 2
+    supported_curved_degrees = ()
     dof_layout = DofLayout(vertex_dofs=("u", "ux", "uy"), cell_dofs=("u_center",))
 
     def _build_monomial_coeffs(self):
@@ -95,6 +97,9 @@ class BicubicHermiteQuad(SympyPolynomialElement):
     degree = 3
     default_quad_order = 6
     max_supported_deriv = 2
+    continuity_order = 1
+    supported_curved_degrees = ()
+    requires_cartesian_rect = True
     dof_layout = DofLayout(vertex_dofs=("u", "ux", "uy", "uxy"))
 
     def _build_monomial_coeffs(self):

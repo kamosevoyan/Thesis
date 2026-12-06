@@ -325,6 +325,9 @@ class _BaseTensorRectC2Quad(FiniteElement):
 
     reference_cell = REFERENCE_QUAD
     max_supported_deriv = 3
+    continuity_order = 2
+    supported_curved_degrees = ()
+    requires_cartesian_rect = True
     ref_deg: int
 
     def tabulate(self, ref_pts: np.ndarray, max_deriv: int = 1, subcell_ids: np.ndarray | None = None) -> Tabulation:
@@ -630,6 +633,8 @@ class _BaseBilinearC2Quad(FiniteElement):
 
     reference_cell = REFERENCE_QUAD
     max_supported_deriv = 3
+    continuity_order = 2
+    supported_curved_degrees = ()
     ref_deg: int = 9
     with_edge_dofs: bool
     with_interior_bubbles: bool
@@ -1210,6 +1215,7 @@ class _BaseCurvedC2Quad(_BaseBilinearC2Quad):
 
     ref_deg = 17
     uses_geometry_map_in_transform = True
+    supported_curved_degrees = (3, 5)
     default_quad_order = 26
 
     def transform_matrix(self, mesh, cell_indices: np.ndarray, geometry_map=None) -> np.ndarray:
@@ -1570,6 +1576,8 @@ class C2FVSQuad(FiniteElement):
     degree = 7
     default_quad_order = 14
     max_supported_deriv = 3
+    continuity_order = 2
+    supported_curved_degrees = ()
     is_macro = True
     macro_mode = "quad_diag"
     dof_layout = DofLayout(
@@ -2278,6 +2286,8 @@ class _BaseMacroBsplineC2Quad(FiniteElement):
     reference_cell = REFERENCE_QUAD
     degree = 7
     max_supported_deriv = 3
+    continuity_order = 2
+    supported_curved_degrees = ()
     is_macro = True
     macro_mode = "quad_grid_2"
     n_segs: int = 2
@@ -2367,6 +2377,7 @@ class CurvedKaplVitrihQ7(_BaseMacroBsplineC2Quad):
     name = "CurvedKVQ7"
     straight_companion = KaplVitrihQ7
     uses_geometry_map_in_transform = True
+    supported_curved_degrees = (3, 5)
     ref_deg = 15
     default_quad_order = 20
 

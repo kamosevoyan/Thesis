@@ -18,9 +18,67 @@ class QuadratureRule:
     subcell_ids: np.ndarray | None = None
 
 
+_VALID_MACRO_MODES: dict[str, tuple[str | None, ...]] = {
+    "triangle": (None, "tri_bary", "tri_ps12"),
+    "quad": (None, "quad_grid_2", "quad_grid_3", "quad_diag"),
+    "tetra": (None,),
+}
+
+
+def validate_quad_order(order: int, *, min_order: int = 0, context: str = "") -> int:
+    """Validate that `order` is an integer >= `min_order` (rejecting bools, floats, and negatives)."""
+    if isinstance(order, bool) or not isinstance(order, (int, np.integer)):
+        prefix = f"{context}: " if context else ""
+        raise TypeError(f"{prefix}quad_order must be an integer, got {type(order).__name__} ({order!r}).")
+    val = int(order)
+    if val < min_order:
+        prefix = f"{context}: " if context else ""
+        raise ValueError(f"{prefix}quad_order must be >= {min_order}, got {val}.")
+    return val
+
+
+def geometry_map_degree(geometry_map) -> int:
+    """Return the polynomial degree of a geometry map (1 for affine / piecewise-affine / bilinear Q1)."""
+    if geometry_map is None or getattr(geometry_map, "is_affine", False):
+        return 1
+    if hasattr(geometry_map, "degree"):
+        return int(geometry_map.degree)
+    if hasattr(geometry_map, "geo_element") and hasattr(geometry_map.geo_element, "degree"):
+        return int(geometry_map.geo_element.degree)
+    if hasattr(geometry_map, "element") and hasattr(geometry_map.element, "degree"):
+        return int(geometry_map.element.degree)
+    # CubicHermiteBoundaryMap or custom smooth curved map
+    return 3
+
+
+def minimum_quad_order(element, required_deriv: int = 0, geometry_map=None) -> int:
+    """Return the minimum quadrature order needed to avoid under-integrating `(element, required_deriv)`."""
+    eff_deg = max(int(element.degree) - int(required_deriv), 0)
+    min_ord = max(1, 2 * eff_deg)
+    geo_deg = geometry_map_degree(geometry_map)
+    if geo_deg > 1:
+        # Non-affine Jacobian determinant contributes at least (geo_deg - 1) additional degree
+        min_ord = max(min_ord, 2 * eff_deg + (geo_deg - 1))
+    return min_ord
+
+
+def recommended_quad_order(
+    element, required_deriv: int = 0, geometry_map=None, base_order: int | None = None, extra: int = 0
+) -> int:
+    """Compute a safe default quadrature order accounting for both element and curved geometry degree."""
+    order = int(element.default_quad_order) if base_order is None else int(base_order)
+    order = max(order, minimum_quad_order(element, required_deriv=required_deriv, geometry_map=geometry_map) + extra)
+    geo_deg = geometry_map_degree(geometry_map)
+    if geo_deg > 1 and not getattr(element, "uses_geometry_map_in_transform", False):
+        # Standard elements (e.g. P1/P2/Q1) on high-order curved maps need extra points for det_J and J^{-1}
+        order = max(order, 2 * int(element.degree) + 2 * (geo_deg - 1) + extra)
+    return order
+
+
 @lru_cache(maxsize=64)
 def gauss_legendre_1d(order: int) -> QuadratureRule:
     """Gauss-Legendre rule on [0, 1] exact for polynomials of degree <= order."""
+    order = validate_quad_order(order, min_order=0, context="gauss_legendre_1d")
     n = max(1, math.ceil((order + 1) / 2))
     xi, w = np.polynomial.legendre.leggauss(n)
     pts = (0.5 * (xi + 1.0))[:, None]
@@ -35,6 +93,7 @@ def triangle_quadrature(order: int) -> QuadratureRule:
     Points are strictly interior to the triangle (never on edges or vertices) and
     weights sum to 0.5.
     """
+    order = validate_quad_order(order, min_order=0, context="triangle_quadrature")
     n = max(1, math.ceil((order + 2) / 2))
     r1d = gauss_legendre_1d(2 * n - 1)
     s = r1d.points[:, 0]
@@ -156,6 +215,7 @@ def macro_triangle_quadrature(order: int) -> QuadratureRule:
 @lru_cache(maxsize=64)
 def quad_quadrature(order: int) -> QuadratureRule:
     """Tensor-product Gauss-Legendre rule on [0, 1]^2 exact for tensor degree <= order."""
+    order = validate_quad_order(order, min_order=0, context="quad_quadrature")
     r1d = gauss_legendre_1d(order)
     p = r1d.points[:, 0]
     w = r1d.weights
@@ -169,6 +229,9 @@ def quad_quadrature(order: int) -> QuadratureRule:
 @lru_cache(maxsize=64)
 def macro_quad_grid_quadrature(order: int, n_split: int = 2) -> QuadratureRule:
     """Composite tensor-product quadrature on an n_split x n_split grid of [0, 1]^2."""
+    order = validate_quad_order(order, min_order=0, context="macro_quad_grid_quadrature")
+    if isinstance(n_split, bool) or not isinstance(n_split, (int, np.integer)) or int(n_split) < 1:
+        raise ValueError(f"macro_quad_grid_quadrature n_split must be an integer >= 1, got {n_split!r}.")
     k = int(n_split)
     base = quad_quadrature(order)
     all_pts = []
@@ -227,6 +290,7 @@ def macro_quad_diag_quadrature(order: int) -> QuadratureRule:
 @lru_cache(maxsize=64)
 def tet_quadrature(order: int) -> QuadratureRule:
     """Duffy-transformed Gauss-Legendre rule on reference tetrahedron, exact for degree <= order."""
+    order = validate_quad_order(order, min_order=0, context="tet_quadrature")
     n = max(1, math.ceil((order + 3) / 2))
     r1d = gauss_legendre_1d(2 * n - 1)
     p = r1d.points[:, 0]
@@ -243,6 +307,14 @@ def tet_quadrature(order: int) -> QuadratureRule:
 
 def get_quadrature(cell_name: str, order: int, macro: bool = False, macro_mode: str | None = None) -> QuadratureRule:
     """Dispatch quadrature rule by reference cell name and optional macro mode."""
+    order = validate_quad_order(order, min_order=0, context="get_quadrature")
+    if cell_name not in _VALID_MACRO_MODES:
+        raise ValueError(f"Unsupported reference cell '{cell_name}'. Available: {tuple(_VALID_MACRO_MODES)}.")
+    if macro_mode not in _VALID_MACRO_MODES[cell_name]:
+        raise ValueError(
+            f"Unsupported macro_mode '{macro_mode}' for reference cell '{cell_name}'. "
+            f"Supported modes: {_VALID_MACRO_MODES[cell_name]}."
+        )
     if cell_name == "triangle":
         if macro_mode == "tri_ps12":
             return macro_ps12_quadrature(order)
@@ -257,6 +329,4 @@ def get_quadrature(cell_name: str, order: int, macro: bool = False, macro_mode: 
         if macro:
             return macro_quad_grid_quadrature(order, 2)
         return quad_quadrature(order)
-    if cell_name == "tetra":
-        return tet_quadrature(order)
-    raise ValueError(f"Unsupported reference cell '{cell_name}'.")
+    return tet_quadrature(order)

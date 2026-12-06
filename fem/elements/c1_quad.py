@@ -596,6 +596,8 @@ class _BaseBrennerSungQuad(FiniteElement):
 
     reference_cell = REFERENCE_QUAD
     max_supported_deriv = 2
+    continuity_order = 1
+    supported_curved_degrees = ()
     bs_degree: int
 
     def tabulate(self, ref_pts: np.ndarray, max_deriv: int = 1, subcell_ids: np.ndarray | None = None) -> Tabulation:
@@ -1272,6 +1274,8 @@ class _BaseWuXingLiuQuad(FiniteElement):
     degree = 3  # P3-complete on general convex quads (P4/P5 on rectangles)
     default_quad_order = 10
     max_supported_deriv = 2
+    continuity_order = 1
+    supported_curved_degrees = ()
     is_macro = False
     macro_mode = None
     uses_geometry_map_in_transform = True
@@ -1317,6 +1321,7 @@ class CurvedCQ24(_BaseWuXingLiuQuad):
 
     name = "CurvedCQ24"
     straight_companion = WuXingLiuCQ24
+    supported_curved_degrees = (3, 5)
     with_edge_dofs = False
     ref_deg = 9
     default_quad_order = 16
@@ -1328,6 +1333,7 @@ class CurvedCQ28(_BaseWuXingLiuQuad):
 
     name = "CurvedCQ28"
     straight_companion = WuXingLiuCQ28
+    supported_curved_degrees = (3, 5)
     with_edge_dofs = True
     ref_deg = 9
     default_quad_order = 16
@@ -1339,7 +1345,9 @@ class _BaseCurvedBrennerSungQuad(FiniteElement):
 
     reference_cell = REFERENCE_QUAD
     max_supported_deriv = 2
+    continuity_order = 1
     uses_geometry_map_in_transform = True
+    supported_curved_degrees = (3, 5)
     bs_degree: int
     ref_deg: int
     n_segs: int
@@ -1631,6 +1639,8 @@ class FVSQuad(FiniteElement):
     degree = 3
     default_quad_order = 6
     max_supported_deriv = 2
+    continuity_order = 1
+    supported_curved_degrees = ()
     is_macro = True
     macro_mode = "quad_diag"
     dof_layout = DofLayout(vertex_dofs=("u", "ux", "uy"), edge_dofs=("dn",))

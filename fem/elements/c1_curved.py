@@ -127,6 +127,8 @@ class FullHepticP7(FiniteElement):
     degree = 7
     default_quad_order = 14
     max_supported_deriv = 2
+    continuity_order = 1
+    supported_curved_degrees = ()
     dof_layout = DofLayout(
         vertex_dofs=("u", "ux", "uy", "uxx", "uxy", "uyy"),
         edge_dofs=("u_1/4", "dn_1/4", "dn", "dn_3/4", "u_3/4"),
@@ -148,6 +150,7 @@ class _BaseCurvedC1(FiniteElement):
 
     reference_cell = REFERENCE_TRIANGLE
     max_supported_deriv = 2
+    continuity_order = 1
     uses_geometry_map_in_transform = True
     geo_degree: int
     family: str  # "argyris" or "bell"
@@ -169,6 +172,7 @@ class CurvedArgyrisP3(_BaseCurvedC1):
     name = "CurvedArgyrisP3"
     straight_companion = ArgyrisP5
     geo_degree = 3
+    supported_curved_degrees = (3,)
     family = "argyris"
     degree = 5
     default_quad_order = 12
@@ -186,6 +190,7 @@ class CurvedArgyrisP5(_BaseCurvedC1):
     name = "CurvedArgyrisP5"
     straight_companion = ArgyrisP5
     geo_degree = 5
+    supported_curved_degrees = (5,)
     family = "argyris"
     degree = 5
     default_quad_order = 16
@@ -203,6 +208,7 @@ class CurvedBellP3(_BaseCurvedC1):
     name = "CurvedBellP3"
     straight_companion = BellP5
     geo_degree = 3
+    supported_curved_degrees = (3,)
     family = "bell"
     degree = 4
     default_quad_order = 12
@@ -219,6 +225,7 @@ class CurvedBellP5(_BaseCurvedC1):
     name = "CurvedBellP5"
     straight_companion = BellP5
     geo_degree = 5
+    supported_curved_degrees = (5,)
     family = "bell"
     degree = 4
     default_quad_order = 16

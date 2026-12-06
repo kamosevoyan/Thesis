@@ -34,6 +34,14 @@ class FunctionSpace:
     """Global finite element function space $V_h$ over a `Mesh`."""
 
     def __init__(self, mesh: Mesh, element: FiniteElement, geometry_map: GeometryMap | None = None) -> None:
+        if not isinstance(mesh, Mesh):
+            raise TypeError(f"FunctionSpace expects a Mesh instance, got {type(mesh).__name__}.")
+        if mesh.n_cells == 0:
+            raise ValueError("FunctionSpace cannot be built on an empty mesh (n_cells == 0).")
+        if not isinstance(element, FiniteElement):
+            raise TypeError(f"FunctionSpace expects a FiniteElement instance, got {type(element).__name__}.")
+        if geometry_map is not None and not isinstance(geometry_map, GeometryMap):
+            raise TypeError(f"FunctionSpace expects a GeometryMap instance or None, got {type(geometry_map).__name__}.")
         if mesh.cell_type != element.reference_cell.name:
             raise ValueError(
                 f"Element '{element.name}' expects '{element.reference_cell.name}' cells, "
@@ -42,7 +50,98 @@ class FunctionSpace:
         self.mesh = mesh
         self.element = element
         self.geometry_map = geometry_map or self._default_geometry_map(mesh, element)
+        self._validate_geometry_compatibility()
         self._build_dofmap()
+
+    def _validate_geometry_compatibility(self) -> None:
+        """Validate element <-> mesh <-> geometry_map correspondence (curved order, Cartesian rects, FVS map)."""
+        mesh = self.mesh
+        el = self.element
+        gmap = self.geometry_map
+
+        # 1. Cartesian-only tensor-product rectangle elements
+        if getattr(el, "requires_cartesian_rect", False):
+            X = mesh.points[mesh.cells]
+            off1 = float(np.max(np.abs(X[:, 1, 1] - X[:, 0, 1])))
+            off2 = float(np.max(np.abs(X[:, 3, 0] - X[:, 0, 0])))
+            off3 = float(np.max(np.abs(X[:, 2, 0] - X[:, 1, 0])))
+            off4 = float(np.max(np.abs(X[:, 2, 1] - X[:, 3, 1])))
+            if max(off1, off2, off3, off4) > 1e-11:
+                raise ValueError(
+                    f"Element '{el.name}' requires axis-aligned rectangular elements; "
+                    "use a general convex quad element (e.g. 'BSQ5', 'C2Q60', 'KVQ7', 'KVQ9', or 'C2FVS') instead."
+                )
+
+        # 2. FVSDiagonalMap <-> quad_diag macro elements (FVS, C2FVS)
+        is_quad_diag = el.macro_mode == "quad_diag"
+        is_fvs_map = isinstance(gmap, FVSDiagonalMap)
+        if is_quad_diag and not is_fvs_map:
+            raise ValueError(
+                f"Element '{el.name}' uses 4-subtriangle diagonal-split geometry and requires FVSDiagonalMap, "
+                f"got {type(gmap).__name__}. For curved boundaries, use a curved quad element "
+                "(e.g. 'CurvedBSQ4', 'CurvedKVQ7', or 'CurvedKVQ9')."
+            )
+        if is_fvs_map and not is_quad_diag:
+            raise ValueError(
+                f"FVSDiagonalMap is only compatible with diagonal-split macro elements ('FVS', 'C2FVS'), "
+                f"got '{el.name}'."
+            )
+
+        # 3. IsoparametricMap high-order geometry consistency
+        if isinstance(gmap, IsoparametricMap) and gmap.use_geo_cells:
+            if mesh.geo_cells is None:
+                raise ValueError(
+                    f"IsoparametricMap(geo_element='{gmap.geo_element.name}', use_geo_cells=True) "
+                    "requires a curved mesh with `mesh.geo_cells`."
+                )
+            if mesh.geo_order != gmap.geo_element.degree:
+                raise ValueError(
+                    f"IsoparametricMap degree mismatch: geo_element '{gmap.geo_element.name}' has degree "
+                    f"{gmap.geo_element.degree}, but mesh has geo_order={mesh.geo_order}."
+                )
+
+        # 4. BernadouCurvedMap mesh identity & exact curved boundary order correspondence
+        if isinstance(gmap, BernadouCurvedMap):
+            if gmap.mesh is not mesh:
+                raise ValueError(
+                    "BernadouCurvedMap was constructed for a different Mesh instance than the one passed to FunctionSpace."
+                )
+            supported = getattr(el, "supported_curved_degrees", None)
+            if supported is not None:
+                if len(supported) == 0:
+                    from fem.elements.registry import ELEMENTS
+
+                    companions = [
+                        cname
+                        for cname, cls in ELEMENTS.items()
+                        if cls.straight_companion is type(el)
+                        and gmap.degree in (getattr(cls, "supported_curved_degrees", None) or ())
+                    ]
+                    if not companions:
+                        companions = [cname for cname, cls in ELEMENTS.items() if cls.straight_companion is type(el)]
+                    hint = (
+                        f" Use {', '.join(repr(c) for c in companions)} instead."
+                        if companions
+                        else " This element only supports straight-edged meshes."
+                    )
+                    raise ValueError(
+                        f"Element '{el.name}' does not support curved BernadouCurvedMap(degree={gmap.degree}).{hint}"
+                    )
+                if gmap.degree not in supported:
+                    from fem.elements.registry import ELEMENTS
+
+                    alt = [
+                        cname
+                        for cname, cls in ELEMENTS.items()
+                        if el.straight_companion is not None
+                        and cls.straight_companion is el.straight_companion
+                        and gmap.degree in (getattr(cls, "supported_curved_degrees", None) or ())
+                    ]
+                    hint = f" Use {', '.join(repr(c) for c in alt)} for degree={gmap.degree}." if alt else ""
+                    raise ValueError(
+                        f"Curved boundary degree mismatch: element '{el.name}' supports BernadouCurvedMap "
+                        f"degree in {supported}, got degree={gmap.degree}.{hint}"
+                    )
 
     @staticmethod
     def _default_geometry_map(mesh: Mesh, element: FiniteElement | None = None) -> GeometryMap:

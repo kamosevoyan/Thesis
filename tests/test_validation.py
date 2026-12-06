@@ -32,8 +32,10 @@ from fem import (
     create_element,
     evaluate_at_points,
     evaluate_solution,
+    precondition_system,
     solve_eigenproblem,
     solve_linear,
+    static_condense_system,
 )
 from fem.mesh import (
     gmsh_disk,
@@ -318,3 +320,149 @@ def test_solver_and_postprocessing_error_handling():
         evaluate_at_points(V, np.zeros(2), np.array([[0.5, 0.5]]))
     with pytest.raises(ValueError, match="1D DOF vector"):
         compute_errors(V, np.zeros(2), lambda x, y: np.zeros_like(x))
+
+    # Preconditioning, static condensation, and iterative refinement argument checks
+    I3 = csc_matrix(np.eye(3))
+    with pytest.raises(ValueError, match="Unknown preconditioner"):
+        precondition_system(I3, np.ones(3), preconditioner="bogus")
+    with pytest.raises(ValueError, match="static_condensation=True requires"):
+        solve_linear(I3, np.ones(3), static_condensation=True)
+    for bad_ref in (-1, True, "bad"):
+        with pytest.raises(ValueError, match="refine_steps"):
+            solve_linear(I3, np.ones(3), refine_steps=bad_ref)  # type: ignore[arg-type]
+
+
+# ---------------------------------------------------------------------------
+# 5. Block-Cholesky / Ruiz preconditioning, static condensation & refinement
+# ---------------------------------------------------------------------------
+
+
+def test_block_cholesky_preconditioning_curved_c2_biharmonic():
+    """Verify block-Cholesky collapses curved C2 Biharmonic condition number by ~10^11x."""
+    mesh = gmsh_disk(1.0, 0.45, to_quads=True)
+    gmap = BernadouCurvedMap(mesh, CircleBoundary(1.0), degree=5, tag="outer")
+    V = FunctionSpace(mesh, create_element("CurvedC2Q60"), geometry_map=gmap)
+    bc = ClampedBC(V)
+    A_raw, b_raw = assemble_system(V, BiharmonicForm(), SourceLinearForm(lambda x, y: np.full_like(x, 64.0)))
+    A, b = bc.apply(A_raw, b_raw)
+
+    cond_raw = np.linalg.cond(A.toarray())
+    A_jac, _, _ = precondition_system(A, b, preconditioner="jacobi")
+    cond_jac = np.linalg.cond(A_jac.toarray())
+    A_blk_auto, _, _ = precondition_system(A, b, preconditioner="block_cholesky")
+    cond_blk_auto = np.linalg.cond(A_blk_auto.toarray())
+    A_blk_sp, _, _ = precondition_system(A, b, preconditioner="block_cholesky", space=V)
+    cond_blk_sp = np.linalg.cond(A_blk_sp.toarray())
+    A_auto, _, _ = precondition_system(A, b, preconditioner="auto")
+    cond_auto = np.linalg.cond(A_auto.toarray())
+
+    assert cond_raw > 1e12
+    assert cond_jac > 1e7
+    assert cond_blk_auto < 2e3
+    assert cond_blk_sp < 2e3
+    assert cond_auto < 2e3
+
+    u_exact = lambda x, y: (1.0 - x**2 - y**2) ** 2
+    for backend in ("auto", "scipy", "dense"):
+        u = solve_linear(A, b, backend=backend, preconditioner="block_cholesky", refine_steps="auto")
+        errs = compute_errors(V, bc.recover(u), u_exact)
+        assert errs["L2"] < 1e-6
+
+
+def test_static_condensation_and_block_preconditioning():
+    """Verify exact Schur static condensation shrinks DOFs, improves conditioning, and preserves accuracy."""
+    # Curved C2 KVQ9 macro-like high-order quad with cell-interior DOFs
+    mesh = gmsh_disk(1.0, 0.45, to_quads=True)
+    gmap = BernadouCurvedMap(mesh, CircleBoundary(1.0), degree=5, tag="outer")
+    V = FunctionSpace(mesh, create_element("CurvedKVQ9"), geometry_map=gmap)
+    bc = ClampedBC(V)
+    A_raw, b_raw = assemble_system(V, BiharmonicForm(), SourceLinearForm(lambda x, y: np.full_like(x, 64.0)))
+    A, b = bc.apply(A_raw, b_raw)
+
+    A_cond, b_cond, _ = static_condense_system(A, b, V)
+    assert A_cond.shape[0] < A.shape[0]
+
+    A_cp, _, _ = precondition_system(A_cond, b_cond, preconditioner="block_cholesky")
+    assert np.linalg.cond(A.toarray()) > 1e14
+    assert np.linalg.cond(A_cp.toarray()) < 2e3
+
+    u_ref = solve_linear(A, b, preconditioner="block_cholesky", space=V)
+    u_sc = solve_linear(A, b, preconditioner="block_cholesky", space=V, static_condensation=True)
+    u_sc_dense = solve_linear(A, b, backend="dense", preconditioner="block_cholesky", space=V, static_condensation=True)
+    assert np.linalg.norm(u_sc - u_sc_dense) / np.linalg.norm(u_sc_dense) < 1e-10
+    assert np.linalg.norm(u_sc - u_ref) / np.linalg.norm(u_ref) < 1e-6
+
+    u_exact = lambda x, y: (1.0 - x**2 - y**2) ** 2
+    assert compute_errors(V, bc.recover(u_sc), u_exact)["L2"] < 1e-6
+    assert (
+        abs(compute_errors(V, bc.recover(u_sc), u_exact)["L2"] - compute_errors(V, bc.recover(u_ref), u_exact)["L2"])
+        < 1e-11
+    )
+
+    # Straight C2FVS macro-quad with cell-interior DOFs
+    m_rect = structured_rectangle_quad(3, 3)
+    Vf = FunctionSpace(m_rect, create_element("C2FVS"))
+    bc_f = ClampedBC(Vf)
+    u_sq = lambda x, y: (x * (1.0 - x) * y * (1.0 - y)) ** 2
+    f_sq = lambda x, y: (
+        24.0 * (y * (1.0 - y)) ** 2
+        + 24.0 * (x * (1.0 - x)) ** 2
+        + 8.0 * (6.0 * x**2 - 6.0 * x + 1.0) * (6.0 * y**2 - 6.0 * y + 1.0)
+    )
+    Af_raw, bf_raw = assemble_system(Vf, BiharmonicForm(), SourceLinearForm(f_sq))
+    Af, bf = bc_f.apply(Af_raw, bf_raw)
+    uf_ref = solve_linear(Af, bf, preconditioner="block_cholesky")
+    uf_sc = solve_linear(Af, bf, preconditioner="block_cholesky", space=Vf, static_condensation=True)
+    assert np.linalg.norm(uf_sc - uf_ref) / np.linalg.norm(uf_ref) < 1e-11
+    assert compute_errors(Vf, bc_f.recover(uf_sc), u_sq)["L2"] < 1e-9
+
+    # Spaces without interior DOFs (P1) or discontinuous spaces (DG_P1) pass through unchanged
+    m_tri = structured_rectangle_tri(2, 2)
+    for name in ("P1", "DG_P1"):
+        V_nc = FunctionSpace(m_tri, create_element(name))
+        M_nc = assemble_matrix(V_nc, MassForm())
+        b_nc = np.ones(V_nc.n_dofs)
+        A_out, _, rec = static_condense_system(M_nc, b_nc, V_nc)
+        assert A_out.shape == M_nc.shape
+        assert np.array_equal(rec(b_nc), b_nc)
+
+
+def test_ruiz_and_block_preconditioning_unsymmetric_and_saddle_point():
+    """Verify Ruiz equilibration and block-Cholesky handle unsymmetric Nitsche and saddle-point Lagrange BCs."""
+    m_tri = structured_rectangle_tri(4, 4)
+    V = FunctionSpace(m_tri, create_element("P2"))
+    u_ex = lambda x, y: np.sin(np.pi * x) * np.sin(np.pi * y)
+    f_ex = lambda x, y: 2.0 * np.pi**2 * np.sin(np.pi * x) * np.sin(np.pi * y)
+    A, b = assemble_system(V, PoissonForm(), SourceLinearForm(f_ex))
+
+    for method in ("nitsche_unsymmetric", "lagrange"):
+        bc = DirichletBC(V, 0.0, method=method)
+        A_bc, b_bc = bc.apply(A, b)
+        u_base = bc.recover(solve_linear(A_bc, b_bc))
+        for pre in ("ruiz", "block_cholesky", "auto"):
+            u = solve_linear(A_bc, b_bc, preconditioner=pre)
+            rel_res = np.linalg.norm(A_bc @ u - b_bc) / np.linalg.norm(b_bc)
+            assert rel_res < 1e-13
+            u_primal = bc.recover(u)
+            assert np.linalg.norm(u_primal - u_base) / np.linalg.norm(u_base) < 1e-12
+            assert compute_errors(V, u_primal, u_ex)["L2"] < 1e-2
+
+
+def test_iterative_refinement_improves_ill_conditioned_solve():
+    """Verify iterative refinement reduces residual/error on an ill-conditioned system."""
+    n = 8
+    # Scaled Hilbert SPD matrix with condition number ~1e14
+    i = np.arange(1, n + 1, dtype=np.float64)
+    H = 1.0 / (i[:, None] + i[None, :] - 1.0)
+    scale = 10.0 ** np.linspace(0.0, 2.0, n)
+    A = csc_matrix((scale[:, None] * H) * scale[None, :])
+    x_true = np.linspace(1.0, -1.0, n)
+    b = A @ x_true
+
+    for backend in ("scipy", "dense"):
+        x0 = solve_linear(A, b, backend=backend, preconditioner=None, refine_steps=0)
+        x_ref = solve_linear(A, b, backend=backend, preconditioner=None, refine_steps=3)
+        res0 = np.linalg.norm(A @ x0 - b) / np.linalg.norm(b)
+        res_ref = np.linalg.norm(A @ x_ref - b) / np.linalg.norm(b)
+        assert res_ref <= res0 + 1e-16
+        assert np.linalg.norm(x_ref - x_true) / np.linalg.norm(x_true) < 1e-4

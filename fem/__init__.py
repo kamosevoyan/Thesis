@@ -43,7 +43,7 @@ from fem.postprocess import (
     plot_solution_matplotlib,
     plot_solution_plotly,
 )
-from fem.solvers import solve_eigenproblem, solve_linear
+from fem.solvers import precondition_system, solve_eigenproblem, solve_linear, static_condense_system
 from fem.space import CellGroup, FunctionSpace
 from fem.transforms import (
     BernadouCurvedMap,
@@ -97,6 +97,8 @@ __all__ = [
     "CompositeBC",
     "solve_linear",
     "solve_eigenproblem",
+    "precondition_system",
+    "static_condense_system",
     "evaluate_solution",
     "evaluate_at_points",
     "compute_errors",

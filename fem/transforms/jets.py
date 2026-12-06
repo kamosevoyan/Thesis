@@ -536,10 +536,15 @@ def _reference_basis_phys_dof_jet(
 
     if isinstance(el, (FullHepticP7, _BaseCurvedC1)):
         use_p7 = isinstance(el, FullHepticP7) or el.geo_degree == 3
-        exps, C = _basic_p7_data() if use_p7 else _basic_p9_data()
-        ref_jet = C @ _shift_monomials(exps, ref_pt, spec)
+        ref_deg = 7 if use_p7 else 9
+        _, C_dub = _basic_p7_data() if use_p7 else _basic_p9_data()
+        dr = dubiner_derivs_batch(ref_deg, ref_pt[None, :], max_deriv=order)
         M = el.transform_matrix(mesh, c_arr, geometry_map=geometry_map)
-        return M[0] @ ref_jet, False
+        MC = M[0] @ C_dub.T
+        ref_jet = np.empty((MC.shape[0], spec.n_terms), dtype=np.float64)
+        for col_t, (a_e, b_e) in enumerate(spec.exps):
+            ref_jet[:, col_t] = (MC @ dr[(int(a_e), int(b_e))][0]) / float(spec.fact[col_t])
+        return ref_jet, False
 
     if isinstance(el, _BaseWuXingLiuQuad):
         exps, _ = _tensor_monomial_basis(el.ref_deg)

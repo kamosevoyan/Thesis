@@ -500,6 +500,14 @@ def _reference_basis_phys_dof_jet(
     )
     from fem.elements.c2_curved import _BaseCurvedC2, _basic_dubiner_c2_data, dubiner_derivs_batch
     from fem.elements.c2_elements import _BaseC2Macro
+    from fem.elements.c2_quad import (
+        _C2FVS_BERN_MULT,
+        _C2FVS_BERN_TRIPLES,
+        C2FVSQuad,
+        _BaseBilinearC2Quad,
+        _BaseMacroBsplineC2Quad,
+        _BaseTensorRectC2Quad,
+    )
 
     dim = mesh.dim
     spec = _poly_spec(dim, order)
@@ -575,7 +583,14 @@ def _reference_basis_phys_dof_jet(
             ref_jet[:, col_t] = (MC @ dr[(int(a_e), int(b_e))][0]) / float(spec.fact[col_t])
         return ref_jet, False
 
-    if isinstance(el, _BaseCurvedBrennerSungQuad):
+    if isinstance(el, (_BaseTensorRectC2Quad, _BaseBilinearC2Quad)):
+        b1_jet = _shift_1d_bernstein(el.ref_deg, float(ref_pt[0]), 1.0, order)
+        b2_jet = _shift_1d_bernstein(el.ref_deg, float(ref_pt[1]), 1.0, order)
+        block_jet = _tensor_1d_jets_to_2d(b1_jet, b2_jet, spec)
+        M = el.transform_matrix(mesh, c_arr, geometry_map=geometry_map)
+        return M[0] @ block_jet, False
+
+    if isinstance(el, (_BaseCurvedBrennerSungQuad, _BaseMacroBsplineC2Quad)):
         n_segs = el.n_segs
         if n_segs == 1:
             sid, sx, sy = 0, 0, 0
@@ -595,7 +610,7 @@ def _reference_basis_phys_dof_jet(
         n_block = (el.ref_deg + 1) ** 2
         return M[0, :, sid * n_block : (sid + 1) * n_block] @ block_jet, False
 
-    if isinstance(el, FVSQuad):
+    if isinstance(el, (FVSQuad, C2FVSQuad)):
         sid = int(subcell_id) if subcell_id is not None else int(classify_quad_diag_subtriangles(ref_pt[None, :])[0])
         x0, y0 = float(ref_pt[0]), float(ref_pt[1])
         if sid == 0:
@@ -607,6 +622,10 @@ def _reference_basis_phys_dof_jet(
         else:
             l_vals = (y0 - x0, 1.0 - x0 - y0, 2.0 * x0)
         dl = _FVS_DL_DXI[sid]
+        deg_b = el.degree
+        triples_b = _FVS_BERN_TRIPLES if isinstance(el, FVSQuad) else _C2FVS_BERN_TRIPLES
+        mult_b = _FVS_BERN_MULT if isinstance(el, FVSQuad) else _C2FVS_BERN_MULT
+        n_b = len(triples_b)
         L_polys = []
         for r in range(3):
             lp = np.zeros(spec.n_terms, dtype=np.float64)
@@ -614,18 +633,18 @@ def _reference_basis_phys_dof_jet(
             if order >= 1:
                 lp[spec.exp_to_idx[(1, 0)]] = float(dl[r, 0])
                 lp[spec.exp_to_idx[(0, 1)]] = float(dl[r, 1])
-            pows = [np.zeros(spec.n_terms, dtype=np.float64) for _ in range(4)]
+            pows = [np.zeros(spec.n_terms, dtype=np.float64) for _ in range(deg_b + 1)]
             pows[0][0] = 1.0
-            for d_p in range(1, 4):
+            for d_p in range(1, deg_b + 1):
                 pows[d_p] = _poly_mul(pows[d_p - 1], lp, spec)
             L_polys.append(pows)
 
-        block_jet = np.empty((10, spec.n_terms), dtype=np.float64)
-        for b_idx, ((i, j, k), coeff) in enumerate(zip(_FVS_BERN_TRIPLES, _FVS_BERN_MULT)):
+        block_jet = np.empty((n_b, spec.n_terms), dtype=np.float64)
+        for b_idx, ((i, j, k), coeff) in enumerate(zip(triples_b, mult_b)):
             prod = _poly_mul(L_polys[0][i], L_polys[1][j], spec)
             block_jet[b_idx] = coeff * _poly_mul(prod, L_polys[2][k], spec)
         M = el.transform_matrix(mesh, c_arr)
-        return M[0, :, 10 * sid : 10 * (sid + 1)] @ block_jet, False
+        return M[0, :, n_b * sid : n_b * (sid + 1)] @ block_jet, False
 
     if order <= 2:
         sub_arg = np.array([subcell_id], dtype=np.int64) if subcell_id is not None else None

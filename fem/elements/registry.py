@@ -20,6 +20,19 @@ from fem.elements.c1_quad import (
 )
 from fem.elements.c2_curved import CurvedZenisekP5, CurvedZenisekP7
 from fem.elements.c2_elements import C2HCTMacroSeptic, C2PS12Quintic, ZenisekP9
+from fem.elements.c2_quad import (
+    BiquinticHermiteQuad,
+    C2FVSQuad,
+    C2Quad60,
+    C2Quad72,
+    CurvedC2Quad60,
+    CurvedC2Quad72,
+    CurvedKaplVitrihQ7,
+    CurvedKaplVitrihQ9,
+    FerreiraBittencourtQ6,
+    KaplVitrihQ7,
+    KaplVitrihQ9,
+)
 from fem.elements.hermite import BicubicHermiteQuad, CubicHermiteTriangle, CubicHermiteTriangleFull
 from fem.elements.lagrange import (
     DiscontinuousLagrangeP0,
@@ -49,6 +62,8 @@ ELEMENTS: dict[str, type[FiniteElement]] = {
     "Hermite": CubicHermiteTriangle,
     "HermiteFull": CubicHermiteTriangleFull,
     "BicubicHermite": BicubicHermiteQuad,
+    "BiquinticHermite": BiquinticHermiteQuad,
+    "FBQ6": FerreiraBittencourtQ6,
     "Argyris": ArgyrisP5,
     "Bell": BellP5,
     "HCT": HCTMacroCubic,
@@ -74,9 +89,30 @@ ELEMENTS: dict[str, type[FiniteElement]] = {
     "CurvedCQ24": CurvedCQ24,
     "CurvedCQ28": CurvedCQ28,
     "FVS": FVSQuad,
+    "C2FVS": C2FVSQuad,
+    "C2Q60": C2Quad60,
+    "C2Q72": C2Quad72,
+    "KVQ7": KaplVitrihQ7,
+    "KVQ9": KaplVitrihQ9,
+    "CurvedC2Q60": CurvedC2Quad60,
+    "CurvedC2Q72": CurvedC2Quad72,
+    "CurvedKVQ7": CurvedKaplVitrihQ7,
+    "CurvedKVQ9": CurvedKaplVitrihQ9,
 }
 
-_ELEMENT_ALIASES: dict[str, str] = {"BrennerSung": "BSQ5", "Veubeke": "FVS"}
+_ELEMENT_ALIASES: dict[str, str] = {
+    "BrennerSung": "BSQ5",
+    "Veubeke": "FVS",
+    "BFSQ5": "BiquinticHermite",
+    "C2BSQ7": "KVQ7",
+    "KaplVitrihQ7": "KVQ7",
+    "CurvedC2BSQ7": "CurvedKVQ7",
+    "CurvedKaplVitrihQ7": "CurvedKVQ7",
+    "C2Q88": "KVQ9",
+    "KaplVitrihQ9": "KVQ9",
+    "CurvedC2Q88": "CurvedKVQ9",
+    "CurvedKaplVitrihQ9": "CurvedKVQ9",
+}
 
 
 def create_element(name: str, **kwargs) -> FiniteElement:

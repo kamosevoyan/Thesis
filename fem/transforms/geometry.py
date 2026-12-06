@@ -755,15 +755,28 @@ class BernadouCurvedMap(GeometryMap):
 
         return phys_pts, J, H_F, D3_F, D4_F
 
-    def _eval_quad(self, c_idx: np.ndarray, ref_pts: np.ndarray, compute_hess: bool) -> GeometryData:
+    def _eval_quad(
+        self, c_idx: np.ndarray, ref_pts: np.ndarray, compute_hess: bool, compute_d3: bool = False
+    ) -> GeometryData:
         """Evaluate bilinear Coons-Gordon curved quadrilateral map at ref_pts."""
         from fem.elements.lagrange import LagrangeQ1
 
         base = IsoparametricMap(LagrangeQ1(), use_geo_cells=False).evaluate(
-            self.mesh, ref_pts, cell_indices=c_idx, compute_hess=compute_hess
+            self.mesh, ref_pts, cell_indices=c_idx, compute_hess=(compute_hess or compute_d3)
         )
         le_sel = self.curved_local_edge[c_idx]
         if np.all(le_sel < 0):
+            if compute_d3:
+                n_c, n_q = base.phys_pts.shape[:2]
+                return GeometryData(
+                    phys_pts=base.phys_pts,
+                    J=base.J,
+                    J_inv=base.J_inv,
+                    det_J=base.det_J,
+                    abs_det_J=base.abs_det_J,
+                    H_F=base.H_F,
+                    D3_F=np.zeros((n_c, n_q, 2, 2, 2, 2), dtype=np.float64),
+                )
             return base
 
         xi = ref_pts[:, 0]
@@ -818,7 +831,8 @@ class BernadouCurvedMap(GeometryMap):
         )
 
         H_F = None
-        if compute_hess and base.H_F is not None:
+        D3_F = None
+        if (compute_hess or compute_d3) and base.H_F is not None:
             xi_d2 = np.stack([m * (m - 1) * (xi ** (m - 2)) if m >= 2 else np.zeros(n_q) for m in range(6)], axis=0)
             eta_d2 = np.stack([m * (m - 1) * (eta ** (m - 2)) if m >= 2 else np.zeros(n_q) for m in range(6)], axis=0)
             d0_xx = np.einsum("cam,mq->cqa", delta[:, 0], xi_d2)
@@ -837,9 +851,30 @@ class BernadouCurvedMap(GeometryMap):
             H_F[:, :, :, 0, 1] += d_xy
             H_F[:, :, :, 1, 0] += d_xy
 
+            if compute_d3:
+                xi_d3 = np.stack(
+                    [m * (m - 1) * (m - 2) * (xi ** (m - 3)) if m >= 3 else np.zeros(n_q) for m in range(6)], axis=0
+                )
+                eta_d3 = np.stack(
+                    [m * (m - 1) * (m - 2) * (eta ** (m - 3)) if m >= 3 else np.zeros(n_q) for m in range(6)], axis=0
+                )
+                d0_xxx = np.einsum("cam,mq->cqa", delta[:, 0], xi_d3)
+                d2_xxx = np.einsum("cam,mq->cqa", delta[:, 2], xi_d3)
+                d1_yyy = np.einsum("cam,mq->cqa", delta[:, 1], eta_d3)
+                d3_yyy = np.einsum("cam,mq->cqa", delta[:, 3], eta_d3)
+                D3_F = np.zeros((len(c_idx), n_q, 2, 2, 2, 2), dtype=np.float64)
+                D3_F[:, :, :, 0, 0, 0] = phi0_y[None, :, None] * d0_xxx + phi1_y[None, :, None] * d2_xxx
+                d_xxy = d2_xx - d0_xx
+                D3_F[:, :, :, 0, 0, 1] = D3_F[:, :, :, 0, 1, 0] = D3_F[:, :, :, 1, 0, 0] = d_xxy
+                d_xyy = d1_yy - d3_yy
+                D3_F[:, :, :, 0, 1, 1] = D3_F[:, :, :, 1, 0, 1] = D3_F[:, :, :, 1, 1, 0] = d_xyy
+                D3_F[:, :, :, 1, 1, 1] = phi1_x[None, :, None] * d1_yyy + phi0_x[None, :, None] * d3_yyy
+
         J_inv = np.linalg.inv(J)
         det_J = np.linalg.det(J)
-        return GeometryData(phys_pts=phys_pts, J=J, J_inv=J_inv, det_J=det_J, abs_det_J=np.abs(det_J), H_F=H_F)
+        return GeometryData(
+            phys_pts=phys_pts, J=J, J_inv=J_inv, det_J=det_J, abs_det_J=np.abs(det_J), H_F=H_F, D3_F=D3_F
+        )
 
     def evaluate(
         self,
@@ -856,7 +891,7 @@ class BernadouCurvedMap(GeometryMap):
             else np.asarray(cell_indices, dtype=np.int64)
         )
         if mesh.cell_type == "quad":
-            return self._eval_quad(c_idx, ref_pts, compute_hess=(compute_hess or compute_d3))
+            return self._eval_quad(c_idx, ref_pts, compute_hess=compute_hess, compute_d3=compute_d3)
         le_sel = self.curved_local_edge[c_idx]
 
         # Fast path when all selected cells are straight

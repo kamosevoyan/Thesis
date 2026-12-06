@@ -22,6 +22,7 @@ from fem.elements import create_element, list_elements
 from fem.forms import (
     BendingMomentLinearForm,
     BiharmonicForm,
+    CurveSourceLinearForm,
     DGPoissonRDGP0Form,
     DGPoissonSIPGForm,
     DirichletLinearForm,
@@ -78,6 +79,7 @@ __all__ = [
     "DirichletLinearForm",
     "BendingMomentLinearForm",
     "PointSourceLinearForm",
+    "CurveSourceLinearForm",
     "DGPoissonSIPGForm",
     "DGPoissonRDGP0Form",
     "DirichletBC",

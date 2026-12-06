@@ -79,6 +79,17 @@ def test_registry_contains_all_elements():
         "Hermite",
         "HermiteFull",
         "BicubicHermite",
+        "BiquinticHermite",
+        "FBQ6",
+        "C2FVS",
+        "C2Q60",
+        "C2Q72",
+        "KVQ7",
+        "KVQ9",
+        "CurvedC2Q60",
+        "CurvedC2Q72",
+        "CurvedKVQ7",
+        "CurvedKVQ9",
         "Argyris",
         "Bell",
         "HCT",
@@ -203,7 +214,11 @@ def test_element_stiffness_and_mass_symmetry_and_psd(name):
     if el.reference_cell.name == "tetra":
         mesh = structured_box_tet(1, 1, 1)
     elif el.reference_cell.name == "quad":
-        mesh = structured_rectangle_quad(1, 1) if name == "BicubicHermite" else _skewed_quad_mesh()
+        mesh = (
+            structured_rectangle_quad(1, 1)
+            if name in ("BicubicHermite", "BiquinticHermite", "FBQ6")
+            else _skewed_quad_mesh()
+        )
     else:
         mesh = _skewed_two_tri_mesh(cw_second=True)
 

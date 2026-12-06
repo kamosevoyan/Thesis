@@ -1146,6 +1146,10 @@ class ClampedBC(BoundaryCondition):
                     if hasattr(space.geometry_map, "curved_edge_midpoint_normals")
                     else mesh.edge_normals[e_ids]
                 )
+                edge_fracs = [
+                    layout.edge_dof_s[d] if layout.edge_dof_s is not None else (d + 1.0) / (len(layout.edge_dofs) + 1.0)
+                    for d in range(len(layout.edge_dofs))
+                ]
                 for d_slot, dt_name in enumerate(layout.edge_dofs):
                     e_dofs = space.edge_dof_map[e_ids, d_slot]
                     e_coords = space.dof_coords[e_dofs]
@@ -1155,7 +1159,12 @@ class ClampedBC(BoundaryCondition):
                             scalars[int(dof_id)] = float(val)
                     elif dt_name == "dn" or dt_name.startswith("dn_"):
                         g_e = _eval_grad_field(self.u_val, self.grad_val, e_coords, fd_if_missing=False)
-                        n_edge = n_mid if dt_name == "dn" else mesh.edge_normals[e_ids]
+                        if hasattr(space.geometry_map, "curved_edge_unit_normals_at"):
+                            n_edge = space.geometry_map.curved_edge_unit_normals_at(
+                                e_ids, np.array([edge_fracs[d_slot]], dtype=np.float64)
+                            )[:, 0, :]
+                        else:
+                            n_edge = n_mid if dt_name == "dn" else mesh.edge_normals[e_ids]
                         dn_vals = np.sum(g_e * n_edge, axis=1)
                         for dof_id, val in zip(e_dofs, dn_vals):
                             scalars[int(dof_id)] = float(val)
@@ -1274,6 +1283,27 @@ class ClampedBC(BoundaryCondition):
                                     self.u_val, self.grad_val, pt_v, t, np.array([nx, ny]), order_t=3
                                 ),
                             )
+                        )
+
+            # Tensor-product mixed derivatives (uxxy, uxyy) on BiquinticHermite / FBQ6 rectangles
+            # Note: uxxyy at a 90-deg corner is NOT constrained by 4th-order clamped BCs (u = dn u = 0).
+            if (not has_d3) and all(nm in v_types for nm in ("uxxy", "uxyy")):
+                i_xxy = v_types.index("uxxy")
+                i_xyy = v_types.index("uxyy")
+                t_x = np.array([1.0, 0.0], dtype=np.float64)
+                t_y = np.array([0.0, 1.0], dtype=np.float64)
+                for k, v_i in straight_verts:
+                    pt_v = pts_v[k]
+                    tangents = vert_tangents[v_i]
+                    has_horiz = any(abs(float(t[1])) < 1e-8 for t in tangents)
+                    has_vert = any(abs(float(t[0])) < 1e-8 for t in tangents)
+                    if has_horiz:
+                        scalars[int(v_map[v_i, i_xxy])] = _fd_tangential_normal(
+                            self.u_val, self.grad_val, pt_v, t_x, t_y, order_t=2
+                        )
+                    if has_vert:
+                        scalars[int(v_map[v_i, i_xyy])] = _fd_tangential_normal(
+                            self.u_val, self.grad_val, pt_v, t_y, t_x, order_t=2
                         )
 
         return scalars, blocks

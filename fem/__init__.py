@@ -79,6 +79,7 @@ __all__ = [
     "BendingMomentLinearForm",
     "PointSourceLinearForm",
     "DGPoissonSIPGForm",
+    "DGPoissonRDGP0Form",
     "DirichletBC",
     "LagrangeMultiplierDirichletBC",
     "PoissonHermiteBC",

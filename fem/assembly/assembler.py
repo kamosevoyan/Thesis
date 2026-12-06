@@ -8,6 +8,7 @@ import numpy as np
 from scipy.sparse import csc_matrix
 
 from fem.forms.bilinear import BiharmonicForm, BilinearForm, PoissonForm
+from fem.forms.curve_source import CurveSourceLinearForm
 from fem.forms.dg import DGPoissonRDGP0Form, DGPoissonSIPGForm
 from fem.forms.linear import LinearForm, SourceLinearForm
 from fem.reference.quadrature import get_quadrature, minimum_quad_order, recommended_quad_order, validate_quad_order
@@ -196,7 +197,7 @@ def assemble_system(
                     if lf.has_point_source:
                         lf.assemble_point_sources(space, b, quad_order=q_used)
                 else:
-                    lf.assemble(space, b, quad_order=q_used)
+                    lf.assemble(space, b, quad_order=quad_order if isinstance(lf, CurveSourceLinearForm) else q_used)
         return A, b
 
     mesh = space.mesh
@@ -255,5 +256,5 @@ def assemble_system(
             if lf.has_point_source:
                 lf.assemble_point_sources(space, b, quad_order=q_other)
         else:
-            lf.assemble(space, b, quad_order=q_other)
+            lf.assemble(space, b, quad_order=quad_order if isinstance(lf, CurveSourceLinearForm) else q_other)
     return A, b

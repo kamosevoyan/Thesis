@@ -67,9 +67,27 @@ class FunctionSpace:
             self.cell_dofs = np.arange(n_cells * n_local, dtype=np.int64).reshape(n_cells, n_local)
             self.n_dofs = n_cells * n_local
             self.dof_types = np.tile(np.array(layout.cell_dofs, dtype=object), n_cells)
-            # Assign cell DOF coords using primary vertex coords (exact for DG P1)
-            pts = mesh.points[mesh.cells]
-            self.dof_coords = pts.reshape(-1, dim)
+
+            if layout.cell_dof_ref_coords is not None:
+                ref_c = np.asarray(layout.cell_dof_ref_coords, dtype=np.float64)
+                self.dof_coords = self.geometry_map.evaluate(mesh, ref_c).phys_pts.reshape(-1, dim)
+            elif n_local == mesh.ref_cell.n_vertices:
+                self.dof_coords = mesh.points[mesh.cells].reshape(-1, dim)
+            elif mesh.cell_type == "triangle" and n_local == 6:
+                ref_p2 = np.array(
+                    [[0.0, 0.0], [1.0, 0.0], [0.0, 1.0], [0.5, 0.5], [0.0, 0.5], [0.5, 0.0]], dtype=np.float64
+                )
+                self.dof_coords = self.geometry_map.evaluate(mesh, ref_p2).phys_pts.reshape(-1, dim)
+            else:
+                if not self.geometry_map.is_affine:
+                    c_ref = mesh.ref_cell.vertices.mean(axis=0, keepdims=True)
+                    centroids = self.geometry_map.evaluate(mesh, c_ref).phys_pts[:, 0, :]
+                else:
+                    centroids = mesh.points[mesh.cells].mean(axis=1)
+                self.dof_coords = (
+                    np.broadcast_to(centroids[:, None, :], (n_cells, n_local, dim)).reshape(-1, dim).copy()
+                )
+
             self.dof_entity_kind = np.full(self.n_dofs, "cell", dtype=object)
             self.dof_entity_id = np.repeat(np.arange(n_cells, dtype=np.int64), n_local)
             self.vertex_dof_map = np.full((mesh.n_points, 0), -1, dtype=np.int64)

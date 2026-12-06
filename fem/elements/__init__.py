@@ -19,7 +19,17 @@ from fem.elements.c1_quad import (
 from fem.elements.c2_curved import CurvedZenisekP5, CurvedZenisekP7
 from fem.elements.c2_elements import C2HCTMacroSeptic, C2PS12Quintic, ZenisekP9
 from fem.elements.hermite import BicubicHermiteQuad, CubicHermiteTriangle, CubicHermiteTriangleFull
-from fem.elements.lagrange import DiscontinuousLagrangeP1, LagrangeP1, LagrangeP1_3D, LagrangeP2, LagrangeP3, LagrangeQ1
+from fem.elements.lagrange import (
+    DiscontinuousLagrangeP0,
+    DiscontinuousLagrangeP1,
+    DiscontinuousLagrangeP2,
+    DiscontinuousLagrangeQ0,
+    LagrangeP1,
+    LagrangeP1_3D,
+    LagrangeP2,
+    LagrangeP3,
+    LagrangeQ1,
+)
 from fem.elements.nonconforming import CrouzeixRaviartP1, MorleyP2
 from fem.elements.registry import ELEMENTS, create_element, list_elements
 
@@ -33,7 +43,10 @@ __all__ = [
     "LagrangeP3",
     "LagrangeQ1",
     "LagrangeP1_3D",
+    "DiscontinuousLagrangeP0",
     "DiscontinuousLagrangeP1",
+    "DiscontinuousLagrangeP2",
+    "DiscontinuousLagrangeQ0",
     "CrouzeixRaviartP1",
     "MorleyP2",
     "CubicHermiteTriangle",

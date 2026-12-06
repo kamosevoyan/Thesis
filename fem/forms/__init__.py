@@ -2,7 +2,7 @@
 
 from fem.forms.bilinear import BiharmonicForm, BilinearForm, MassForm, PoissonForm
 from fem.forms.boundary import BoundaryFacetBatch, iter_boundary_facets
-from fem.forms.dg import DGPoissonSIPGForm
+from fem.forms.dg import DGPoissonRDGP0Form, DGPoissonSIPGForm
 from fem.forms.linear import (
     BendingMomentLinearForm,
     DirichletLinearForm,

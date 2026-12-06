@@ -6,7 +6,7 @@ import numpy as np
 from scipy.sparse import csc_matrix
 
 from fem.forms.bilinear import BilinearForm
-from fem.forms.dg import DGPoissonSIPGForm
+from fem.forms.dg import DGPoissonRDGP0Form, DGPoissonSIPGForm
 from fem.forms.linear import LinearForm, SourceLinearForm
 from fem.reference.quadrature import get_quadrature
 from fem.transforms.geometry import AffineMap
@@ -14,6 +14,11 @@ from fem.transforms.geometry import AffineMap
 
 def assemble_matrix(space, bilinear_form: BilinearForm, quad_order: int | None = None) -> csc_matrix:
     """Assemble global sparse bilinear matrix in float64 CSC format."""
+
+    if isinstance(bilinear_form, (DGPoissonSIPGForm, DGPoissonRDGP0Form)):
+        A, _ = bilinear_form.assemble(space, quad_order=quad_order)
+        return A
+
     mesh = space.mesh
     aff_map = AffineMap()
     need_hess = bilinear_form.required_deriv >= 2
@@ -63,7 +68,7 @@ def assemble_system(
     quad_order: int | None = None,
 ) -> tuple[csc_matrix, np.ndarray]:
     """Assemble global `(A, b)` linear system in float64."""
-    if isinstance(bilinear_form, DGPoissonSIPGForm):
+    if isinstance(bilinear_form, (DGPoissonSIPGForm, DGPoissonRDGP0Form)):
         A, b = bilinear_form.assemble(space, quad_order=quad_order)
         if linear_form is not None:
             forms = list(linear_form) if isinstance(linear_form, (list, tuple)) else [linear_form]

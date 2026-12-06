@@ -16,6 +16,23 @@ from fem.elements.base import (
 from fem.reference.cells import REFERENCE_QUAD, REFERENCE_TETRAHEDRON, REFERENCE_TRIANGLE
 
 
+class DiscontinuousLagrangeP0(SympyPolynomialElement):
+    """Discontinuous scalar Lagrange element on triangle (1 cell-local DOF)."""
+
+    name = "DG_P0"
+    reference_cell = REFERENCE_TRIANGLE
+    degree = 0
+    default_quad_order = 1
+    max_supported_deriv = 1
+    dof_layout = DofLayout(cell_dofs=("u",), discontinuous=True)
+
+    def _build_monomial_coeffs(self):
+        exps = monomial_exponents_2d(0)
+        pts = [(1.0 / 3.0, 1.0 / 3.0)]
+        C = solve_vandermonde_2d(exps, lambda m, x, y: [m.subs({x: px, y: py}) for px, py in pts])
+        return exps, C
+
+
 class LagrangeP1(SympyPolynomialElement):
     """Linear Lagrange element on triangle (3 vertex DOFs)."""
 
@@ -58,6 +75,13 @@ class LagrangeP2(SympyPolynomialElement):
         return exps, C
 
 
+class DiscontinuousLagrangeP2(LagrangeP2):
+    """Discontinuous quadratic Lagrange element on triangle (6 cell-local DOFs)."""
+
+    name = "DG_P2"
+    dof_layout = DofLayout(cell_dofs=("u0", "u1", "u2", "e1", "e2", "e3"), discontinuous=True)
+
+
 class LagrangeP3(SympyPolynomialElement):
     """Cubic Lagrange element on triangle (3 vertices, 2x3 edge trisection, 1 center)."""
 
@@ -89,6 +113,26 @@ class LagrangeP3(SympyPolynomialElement):
         ]
         C = solve_vandermonde_2d(exps, lambda m, x, y: [m.subs({x: px, y: py}) for px, py in pts])
         return exps, C
+
+
+class DiscontinuousLagrangeQ0(SympyPolynomialElement):
+    """Discontinuous piecewise-constant Lagrange element on quadrilateral [0, 1]^2 (1 cell-local DOF)."""
+
+    name = "DG_Q0"
+    reference_cell = REFERENCE_QUAD
+    degree = 0
+    default_quad_order = 1
+    max_supported_deriv = 1
+    dof_layout = DofLayout(cell_dofs=("u",), discontinuous=True)
+
+    def _build_monomial_coeffs(self):
+        exps = [(0, 0)]
+        pts = [(0.5, 0.5)]
+        C = solve_vandermonde_2d(exps, lambda m, x, y: [m.subs({x: px, y: py}) for px, py in pts])
+        return exps, C
+
+    def pushforward(self, tab, geom, mesh, cell_indices, is_affine=False, geometry_map=None):
+        return super().pushforward(tab, geom, mesh, cell_indices, is_affine=False, geometry_map=geometry_map)
 
 
 class LagrangeQ1(SympyPolynomialElement):

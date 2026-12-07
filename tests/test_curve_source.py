@@ -28,6 +28,9 @@ from fem import (
 )
 from fem.mesh import (
     gmsh_disk,
+    gmsh_disk_quad,
+    gmsh_ellipse,
+    gmsh_rectangle,
     split_double_boundary_cells,
     structured_box_tet,
     structured_rectangle_quad,
@@ -429,3 +432,136 @@ def test_curve_source_error_handling_and_allow_outside():
         assemble_vector(V3, CurveSourceLinearForm.from_tag("boundary"))
     with pytest.raises(ValueError, match="only uniquely defined in 2D"):
         assemble_vector(V3, CurveSourceLinearForm.from_segment([0.2, 0.2, 0.2], [0.8, 0.8, 0.8], direction="normal"))
+
+
+# ---------------------------------------------------------------------------
+# 7. Gmsh embedded 1D curves (`embed_curves`) across 2D mesh generators
+# ---------------------------------------------------------------------------
+
+
+def test_gmsh_embed_curves_disk_diameter_chords_and_interfaces():
+    """Verify gmsh_disk embed_curves conforms diameters, crosses, interior segments, polylines, and circles."""
+    # 1. Diameter (0, 1) -> (0, -1) with local grading + exact agreement with CurveSourceLinearForm
+    m_diam = gmsh_disk(radius=1.0, mesh_size=0.25, embed_curves={"diameter": ([(0.0, 1.0), (0.0, -1.0)], 0.08)})
+    d_mask = m_diam.facet_tags["diameter"]
+    assert int(np.sum(d_mask)) >= 18
+    assert np.array_equal(m_diam.facet_tags["outer"], m_diam.facet_tags["boundary"])
+    assert not np.any(d_mask & m_diam.facet_tags["boundary"])
+    assert np.all(m_diam.edge_to_cells[d_mask, 1] >= 0)
+    d_pts = m_diam.points[m_diam.edges[d_mask]]
+    assert np.max(np.abs(d_pts[:, :, 0])) < 1e-13
+    assert abs(float(m_diam.edge_lengths[d_mask].sum()) - 2.0) < 1e-12
+
+    V_d = FunctionSpace(m_diam, create_element("P2"))
+    g_fn = lambda x, y: 1.0 + 3.0 * y**2
+    b_tag = assemble_vector(V_d, CurveSourceLinearForm.from_tag("diameter", g=g_fn))
+    b_seg = assemble_vector(V_d, CurveSourceLinearForm.from_segment([0.0, 1.0], [0.0, -1.0], g=g_fn))
+    assert np.linalg.norm(b_tag - b_seg) / np.linalg.norm(b_seg) < 1e-13
+
+    # 2. Bare segment input auto-tagged "embedded_0"
+    m_bare = gmsh_disk(mesh_size=0.25, embed_curves=[(0.0, 1.0), (0.0, -1.0)])
+    assert "embedded_0" in m_bare.facet_tags
+    assert abs(float(m_bare.edge_lengths[m_bare.facet_tags["embedded_0"]].sum()) - 2.0) < 1e-12
+
+    # 3. Intersecting diameters + custom boundary_split + combined embed_points (interior, on-line, on-boundary)
+    bx, by = float(np.cos(0.7)), float(np.sin(0.7))
+    m_cross = gmsh_disk(
+        mesh_size=0.25,
+        boundary_split={"top": [0, 1], "bottom": [2, 3]},
+        embed_curves={"vert": [(0.0, 1.0), (0.0, -1.0)], "horiz": [(-1.0, 0.0), (1.0, 0.0)]},
+        embed_points=[(0.5, 0.5, 0.08), (0.0, 0.4, 0.08), (bx, by, 0.08)],
+    )
+    assert np.array_equal(m_cross.facet_tags["top"] | m_cross.facet_tags["bottom"], m_cross.facet_tags["boundary"])
+    assert not np.any(m_cross.facet_tags["top"] & m_cross.facet_tags["bottom"])
+    assert abs(float(m_cross.edge_lengths[m_cross.facet_tags["vert"]].sum()) - 2.0) < 1e-12
+    assert abs(float(m_cross.edge_lengths[m_cross.facet_tags["horiz"]].sum()) - 2.0) < 1e-12
+    for qpt in ([0.0, 0.0], [0.5, 0.5], [0.0, 0.4], [bx, by]):
+        assert float(np.min(np.linalg.norm(m_cross.points - np.array(qpt), axis=1))) < 1e-12
+
+    # 4. Strictly interior segment, half-radius slit, open polyline, and closed inner square
+    m_multi = gmsh_disk(
+        mesh_size=0.25,
+        embed_curves=[
+            ([(-0.4, 0.5), (0.4, 0.5)], "crack"),
+            ([(0.0, 0.0), (1.0, 0.0)], 0.1, "slit"),
+            ([(-0.5, -0.5), (0.0, -0.2), (0.5, -0.5)], "vpoly"),
+        ],
+    )
+    assert abs(float(m_multi.edge_lengths[m_multi.facet_tags["crack"]].sum()) - 0.8) < 1e-12
+    assert abs(float(m_multi.edge_lengths[m_multi.facet_tags["slit"]].sum()) - 1.0) < 1e-12
+    expected_vlen = 2.0 * float(np.hypot(0.5, 0.3))
+    assert abs(float(m_multi.edge_lengths[m_multi.facet_tags["vpoly"]].sum()) - expected_vlen) < 1e-12
+
+    # 5. Embedded exact CircleBoundary at order=2 (mid-edge P2 nodes lie on exact circle) + quad modes
+    m_ring = gmsh_disk(mesh_size=0.25, order=2, embed_curves={"ring": (CircleBoundary(0.5), 0.1)})
+    assert m_ring.geo_order == 2 and m_ring.geo_cells is not None
+    ring_edges = np.where(m_ring.facet_tags["ring"])[0]
+    c0 = m_ring.edge_to_cells[ring_edges, 0]
+    le0 = m_ring.edge_local_idx[ring_edges, 0]
+    mid_nodes = m_ring.geo_cells[c0, 3 + le0]
+    ring_radii = np.linalg.norm(m_ring.points[mid_nodes], axis=1)
+    assert np.max(np.abs(ring_radii - 0.5)) < 1e-12
+
+    for quad_mode in ("recombine", "split"):
+        m_q = gmsh_disk(mesh_size=0.25, embed_curves={"diameter": [(0.0, 1.0), (0.0, -1.0)]}, to_quads=quad_mode)
+        assert m_q.cell_type == "quad"
+        assert np.array_equal(m_q.facet_tags["outer"], m_q.facet_tags["boundary"])
+        assert abs(float(m_q.edge_lengths[m_q.facet_tags["diameter"]].sum()) - 2.0) < 1e-12
+
+
+def test_gmsh_embed_curves_disk_quad_ellipse_rectangle_and_validation():
+    """Verify embed_curves across gmsh_disk_quad, gmsh_ellipse, gmsh_rectangle, and clear validation errors."""
+    # gmsh_disk_quad with shifted center and embedded diameter
+    m_dq = gmsh_disk_quad(
+        radius=1.0, center=(1.0, -0.5), mesh_size=0.25, embed_curves={"diameter": [(1.0, 0.5), (1.0, -1.5)]}
+    )
+    assert m_dq.cell_type == "quad"
+    assert np.array_equal(m_dq.facet_tags["outer"], m_dq.facet_tags["boundary"])
+    assert abs(float(m_dq.edge_lengths[m_dq.facet_tags["diameter"]].sum()) - 2.0) < 1e-12
+
+    # gmsh_ellipse with ry > rx and embedded EllipseBoundary with swapped semi-axes
+    m_ell = gmsh_ellipse(
+        rx=0.8,
+        ry=1.3,
+        mesh_size=0.25,
+        embed_curves={"axis": [(0.0, 1.3), (0.0, -1.3)], "inner": (EllipseBoundary(0.25, 0.5), 0.1)},
+    )
+    assert np.array_equal(m_ell.facet_tags["outer"], m_ell.facet_tags["boundary"])
+    assert abs(float(m_ell.edge_lengths[m_ell.facet_tags["axis"]].sum()) - 2.6) < 1e-12
+    iv = np.unique(m_ell.edges[m_ell.facet_tags["inner"]])
+    pts_i = m_ell.points[iv]
+    assert np.max(np.abs((pts_i[:, 0] / 0.25) ** 2 + (pts_i[:, 1] / 0.5) ** 2 - 1.0)) < 1e-12
+
+    # gmsh_rectangle with diagonal and interior segment
+    m_rect = gmsh_rectangle(
+        x_bounds=(0.0, 2.0),
+        y_bounds=(0.0, 1.0),
+        mesh_size=0.25,
+        embed_curves={"diag": [(0.0, 0.0), (2.0, 1.0)], "bar": ([(0.5, 0.7), (1.5, 0.7)], 0.1)},
+    )
+    side_union = (
+        m_rect.facet_tags["bottom"] | m_rect.facet_tags["right"] | m_rect.facet_tags["top"] | m_rect.facet_tags["left"]
+    )
+    assert np.array_equal(side_union, m_rect.facet_tags["boundary"])
+    assert abs(float(m_rect.edge_lengths[m_rect.facet_tags["diag"]].sum()) - float(np.hypot(2.0, 1.0))) < 1e-12
+    assert abs(float(m_rect.edge_lengths[m_rect.facet_tags["bar"]].sum()) - 1.0) < 1e-12
+
+    # Validation error checks
+    with pytest.raises(ValueError, match="outside conic"):
+        gmsh_disk(mesh_size=0.25, embed_curves={"bad": [(0.0, 1.5), (0.0, -1.5)]})
+    with pytest.raises(ValueError, match="outside rectangle"):
+        gmsh_rectangle(mesh_size=0.25, embed_curves={"bad": [(0.0, 0.5), (1.5, 0.5)]})
+    with pytest.raises(ValueError, match="zero-length"):
+        gmsh_disk(mesh_size=0.25, embed_curves={"bad": [(0.0, 0.0), (0.0, 0.0)]})
+    with pytest.raises(ValueError, match="k >= 2"):
+        gmsh_disk(mesh_size=0.25, embed_curves={"bad": [(0.0, 0.0)]})
+    with pytest.raises(ValueError, match="h_loc must be > 0"):
+        gmsh_disk(mesh_size=0.25, embed_curves={"bad": ([(0.0, 1.0), (0.0, -1.0)], -0.1)})
+    with pytest.raises(ValueError, match="conflicts with reserved"):
+        gmsh_disk(mesh_size=0.25, embed_curves={"boundary": [(0.0, 1.0), (0.0, -1.0)]})
+    with pytest.raises(ValueError, match="conflicts with reserved"):
+        gmsh_disk(mesh_size=0.25, embed_curves={"outer": [(0.0, 1.0), (0.0, -1.0)]})
+    with pytest.raises(ValueError, match="incompatible with `embed_curves`"):
+        gmsh_disk(mesh_size=0.25, transfinite_n=5, embed_curves=[(0.0, 1.0), (0.0, -1.0)])
+    with pytest.raises(ValueError, match="incompatible with `embed_curves`"):
+        gmsh_disk_quad(mesh_size=0.25, structured=True, embed_curves=[(0.0, 1.0), (0.0, -1.0)])

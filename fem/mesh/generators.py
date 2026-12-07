@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping, Sequence
+from typing import Any
+
 import numpy as np
 
 from fem.mesh.mesh import Mesh
@@ -335,6 +338,429 @@ def _finalize_gmsh_embeds(gmsh, plane: int, interior_tags: list[int], size_overr
         gmsh.model.mesh.embed(0, interior_tags, 2, plane)
 
 
+def _is_real_scalar(val: Any) -> bool:
+    return isinstance(val, (int, float, np.integer, np.floating)) and not isinstance(val, bool)
+
+
+def _is_point_2d(obj: Any) -> bool:
+    if isinstance(obj, np.ndarray):
+        return obj.ndim == 1 and obj.shape == (2,) and np.issubdtype(obj.dtype, np.number) and obj.dtype != np.bool_
+    if isinstance(obj, (list, tuple)) and len(obj) == 2:
+        return _is_real_scalar(obj[0]) and _is_real_scalar(obj[1])
+    return False
+
+
+def _validate_curve_h(h_loc: Any) -> float | None:
+    if h_loc is None:
+        return None
+    if not _is_real_scalar(h_loc):
+        raise ValueError(f"Embedded curve mesh size h_loc must be a positive real number, got {h_loc!r}.")
+    hf = float(h_loc)
+    if not np.isfinite(hf) or hf <= 0.0:
+        raise ValueError(f"Embedded curve mesh size h_loc must be > 0, got {hf}.")
+    return hf
+
+
+def _validate_curve_tag(tag: Any, reserved_tags: set[str]) -> str:
+    if not isinstance(tag, str) or not tag.strip():
+        raise ValueError(f"Embedded curve tag must be a non-empty string, got {tag!r}.")
+    if tag == "boundary" or tag in reserved_tags:
+        blocked = sorted(reserved_tags | {"boundary"})
+        raise ValueError(f"Embedded curve tag '{tag}' conflicts with reserved/outer boundary tags {blocked}.")
+    return tag
+
+
+def _parse_embed_curve_geom(geom: Any) -> tuple[str, Any]:
+    """Parse curve geometry into `('polyline', ndarray)`, `('circle', (cx, cy, r))`, or `('ellipse', ...)`."""
+    from fem.transforms.curves import CircleBoundary, EllipseBoundary
+
+    if isinstance(geom, CircleBoundary):
+        return "circle", (float(geom.center[0]), float(geom.center[1]), float(geom.radius))
+    if isinstance(geom, EllipseBoundary):
+        return "ellipse", (float(geom.center[0]), float(geom.center[1]), float(geom.rx), float(geom.ry))
+
+    try:
+        arr = np.asarray(geom, dtype=np.float64)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(
+            "Embedded curve geometry must be a (k, 2) array of vertices (k >= 2), CircleBoundary, or EllipseBoundary."
+        ) from exc
+    if arr.ndim != 2 or arr.shape[1] != 2 or arr.shape[0] < 2:
+        raise ValueError(f"Embedded curve polyline must have shape (k, 2) with k >= 2, got shape {arr.shape}.")
+    if not np.all(np.isfinite(arr)):
+        raise ValueError("Embedded curve vertices contain NaN or Inf values.")
+    seg_lens = np.linalg.norm(np.diff(arr, axis=0), axis=1)
+    scale = max(float(np.max(np.abs(arr))), 1.0)
+    if np.any(seg_lens <= 1e-12 * scale):
+        raise ValueError("Embedded curve contains a zero-length segment (duplicate consecutive vertices).")
+    return "polyline", arr
+
+
+def _normalize_embed_curves(embed_curves: Any, reserved_tags: set[str]) -> list[tuple[str, str, Any, float | None]]:
+    """Normalize `embed_curves` into a list of `(tag, kind, payload, h_loc)` entries.
+
+    Accepted forms:
+    - ``None`` or empty container -> ``[]``
+    - ``dict[str, spec]`` mapping facet tag name to ``geom`` or ``(geom, h_loc)``
+    - single bare curve ``[(x0, y0), (x1, y1), ...]``, ``CircleBoundary``, ``EllipseBoundary``,
+      or single tuple ``(geom, h_loc)`` / ``(geom, tag)`` / ``(geom, h_loc, tag)``
+    - sequence of items where each item is ``geom``, ``(geom, h_loc)``, ``(geom, tag)``, or ``(geom, h_loc, tag)``
+    """
+    if embed_curves is None:
+        return []
+
+    from fem.transforms.curves import CircleBoundary, EllipseBoundary
+
+    out: list[tuple[str, str, Any, float | None]] = []
+
+    if isinstance(embed_curves, Mapping):
+        for raw_tag, spec in embed_curves.items():
+            tag = _validate_curve_tag(raw_tag, reserved_tags)
+            if isinstance(spec, tuple) and len(spec) == 2 and (spec[1] is None or _is_real_scalar(spec[1])):
+                geom, h_raw = spec
+            else:
+                geom, h_raw = spec, None
+            kind, payload = _parse_embed_curve_geom(geom)
+            out.append((tag, kind, payload, _validate_curve_h(h_raw)))
+        return out
+
+    # Single bare BoundaryCurve
+    if isinstance(embed_curves, (CircleBoundary, EllipseBoundary)):
+        kind, payload = _parse_embed_curve_geom(embed_curves)
+        return [(_validate_curve_tag("embedded_0", reserved_tags), kind, payload, None)]
+
+    # Single bare polyline (2D array or sequence of >=2 2D points)
+    if isinstance(embed_curves, np.ndarray):
+        if embed_curves.size == 0:
+            return []
+        kind, payload = _parse_embed_curve_geom(embed_curves)
+        return [(_validate_curve_tag("embedded_0", reserved_tags), kind, payload, None)]
+
+    if not isinstance(embed_curves, Sequence) or isinstance(embed_curves, (str, bytes)):
+        raise ValueError(f"Unsupported embed_curves specification of type {type(embed_curves).__name__}.")
+
+    if len(embed_curves) == 0:
+        return []
+
+    if len(embed_curves) >= 2 and all(_is_point_2d(el) for el in embed_curves):
+        kind, payload = _parse_embed_curve_geom(embed_curves)
+        return [(_validate_curve_tag("embedded_0", reserved_tags), kind, payload, None)]
+
+    # Single bare tuple (geom, h_loc), (geom, tag), or (geom, h_loc, tag)
+    if (
+        isinstance(embed_curves, tuple)
+        and len(embed_curves) in (2, 3)
+        and (isinstance(embed_curves[1], str) or embed_curves[1] is None or _is_real_scalar(embed_curves[1]))
+    ):
+        items: Sequence[Any] = [embed_curves]
+    else:
+        items = embed_curves
+
+    for idx, item in enumerate(items):
+        default_tag = f"embedded_{idx}"
+        if isinstance(item, tuple) and len(item) == 3:
+            geom, h_raw, tag_raw = item
+            tag = _validate_curve_tag(tag_raw, reserved_tags)
+            h_loc = _validate_curve_h(h_raw)
+        elif (
+            isinstance(item, tuple)
+            and len(item) == 2
+            and (isinstance(item[1], str) or item[1] is None or _is_real_scalar(item[1]))
+        ):
+            geom, second = item
+            if isinstance(second, str):
+                tag = _validate_curve_tag(second, reserved_tags)
+                h_loc = None
+            else:
+                tag = _validate_curve_tag(default_tag, reserved_tags)
+                h_loc = _validate_curve_h(second)
+        else:
+            geom = item
+            tag = _validate_curve_tag(default_tag, reserved_tags)
+            h_loc = None
+        kind, payload = _parse_embed_curve_geom(geom)
+        out.append((tag, kind, payload, h_loc))
+    return out
+
+
+def _validate_embed_curves_in_conic(
+    norm_curves: list[tuple[str, str, Any, float | None]], xc: float, yc: float, rx: float, ry: float
+) -> None:
+    """Ensure every embedded curve lies inside or on the closed conic `(x-xc)^2/rx^2 + (y-yc)^2/ry^2 <= 1`."""
+    tol = 1e-8
+    thetas = np.linspace(0.0, 2.0 * np.pi, 256, endpoint=False)
+    ct, st = np.cos(thetas), np.sin(thetas)
+    for tag, kind, payload, _ in norm_curves:
+        if kind == "polyline":
+            pts = payload
+        elif kind == "circle":
+            cx, cy, r = payload
+            pts = np.column_stack([cx + r * ct, cy + r * st])
+        else:
+            cx, cy, erx, ery = payload
+            pts = np.column_stack([cx + erx * ct, cy + ery * st])
+        rn = np.hypot((pts[:, 0] - xc) / rx, (pts[:, 1] - yc) / ry)
+        max_rn = float(np.max(rn))
+        if max_rn > 1.0 + tol:
+            raise ValueError(f"Embedded curve '{tag}' extends outside conic boundary (max r_norm={max_rn:.6f} > 1).")
+
+
+def _validate_embed_curves_in_rect(
+    norm_curves: list[tuple[str, str, Any, float | None]], x0: float, x1: float, y0: float, y1: float
+) -> None:
+    """Ensure every embedded curve lies inside or on the closed rectangle `[x0, x1] x [y0, y1]`."""
+    tol = 1e-8 * max(abs(x1 - x0), abs(y1 - y0), 1.0)
+    for tag, kind, payload, _ in norm_curves:
+        if kind == "polyline":
+            xs, ys = payload[:, 0], payload[:, 1]
+            min_x, max_x = float(np.min(xs)), float(np.max(xs))
+            min_y, max_y = float(np.min(ys)), float(np.max(ys))
+        elif kind == "circle":
+            cx, cy, r = payload
+            min_x, max_x = cx - r, cx + r
+            min_y, max_y = cy - r, cy + r
+        else:
+            cx, cy, erx, ery = payload
+            min_x, max_x = cx - erx, cx + erx
+            min_y, max_y = cy - ery, cy + ery
+        if min_x < x0 - tol or max_x > x1 + tol or min_y < y0 - tol or max_y > y1 + tol:
+            raise ValueError(f"Embedded curve '{tag}' extends outside rectangle [{x0}, {x1}] x [{y0}, {y1}].")
+
+
+def _fragment_occ_surface_with_embeds(
+    gmsh,
+    outer_surf: int,
+    norm_curves: list[tuple[str, str, Any, float | None]],
+    embed_points: list[tuple[float, float, float]] | None,
+    mesh_size: float,
+    domain_scale: float,
+    recombine: bool = False,
+    recombination_algorithm: int = 3,
+) -> tuple[list[int], list[int], dict[str, list[int]]]:
+    """Fragment an OCC 2D surface with embedded curves/points, apply sizing/recombination, and map child tags."""
+    tools: list[tuple[int, int]] = []
+    tool_meta: list[tuple[str, str | None, float | None]] = []
+
+    for tag, kind, payload, h_loc in norm_curves:
+        if kind == "circle":
+            cx, cy, r = payload
+            crv = gmsh.model.occ.addCircle(cx, cy, 0.0, r)
+            tools.append((1, crv))
+            tool_meta.append(("curve", tag, h_loc))
+        elif kind == "ellipse":
+            cx, cy, erx, ery = payload
+            if erx >= ery:
+                crv = gmsh.model.occ.addEllipse(cx, cy, 0.0, erx, ery)
+            else:
+                crv = gmsh.model.occ.addEllipse(cx, cy, 0.0, ery, erx, zAxis=[0.0, 0.0, 1.0], xAxis=[0.0, 1.0, 0.0])
+            tools.append((1, crv))
+            tool_meta.append(("curve", tag, h_loc))
+        else:
+            verts = payload
+            closed = len(verts) >= 4 and float(np.hypot(*(verts[0] - verts[-1]))) <= 1e-12 * domain_scale
+            pts_src = verts[:-1] if closed else verts
+            pts_v = [gmsh.model.occ.addPoint(float(x), float(y), 0.0) for x, y in pts_src]
+            n_seg = len(pts_v) if closed else len(pts_v) - 1
+            for k in range(n_seg):
+                ln = gmsh.model.occ.addLine(pts_v[k], pts_v[(k + 1) % len(pts_v)])
+                tools.append((1, ln))
+                tool_meta.append(("curve", tag, h_loc))
+
+    for px, py, hp in _dedup_embed_points(embed_points, tol=1e-11 * domain_scale):
+        pt = gmsh.model.occ.addPoint(px, py, 0.0)
+        tools.append((0, pt))
+        tool_meta.append(("point", None, hp))
+
+    _, out_map = gmsh.model.occ.fragment([(2, outer_surf)], tools)
+    gmsh.model.occ.synchronize()
+
+    surf_tags = [t for d, t in out_map[0] if d == 2]
+    embed_curve_tags: dict[str, list[int]] = {}
+    sized_curves: list[tuple[list[int], float]] = []
+    sized_points: list[tuple[list[int], float]] = []
+    for idx, (kind, tag, h_loc) in enumerate(tool_meta):
+        children = out_map[1 + idx]
+        if kind == "curve":
+            c_ids = [t for d, t in children if d == 1]
+            assert tag is not None
+            embed_curve_tags.setdefault(tag, []).extend(c_ids)
+            if h_loc is not None:
+                sized_curves.append((c_ids, h_loc))
+        else:
+            p_ids = [t for d, t in children if d == 0]
+            if h_loc is not None:
+                sized_points.append((p_ids, h_loc))
+
+    outer_bnd = gmsh.model.getBoundary([(2, s) for s in surf_tags], combined=True, oriented=False, recursive=False)
+    outer_curve_ids = [abs(t) for d, t in outer_bnd if d == 1]
+
+    # Uniform baseline sizing plus smooth Distance/Threshold grading for curves/points with explicit h_loc
+    gmsh.model.mesh.setSize(gmsh.model.getEntities(0), mesh_size)
+    thr_fields: list[int] = []
+    for c_ids, h_loc in sized_curves:
+        if not c_ids or abs(h_loc - mesh_size) <= 1e-14 * max(mesh_size, 1.0):
+            continue
+        f_dist = gmsh.model.mesh.field.add("Distance")
+        gmsh.model.mesh.field.setNumbers(f_dist, "CurvesList", c_ids)
+        n_samp = min(400, max(50, int(np.ceil(2.0 * domain_scale / min(h_loc, mesh_size)))))
+        gmsh.model.mesh.field.setNumber(f_dist, "Sampling", n_samp)
+        f_thr = gmsh.model.mesh.field.add("Threshold")
+        gmsh.model.mesh.field.setNumber(f_thr, "InField", f_dist)
+        gmsh.model.mesh.field.setNumber(f_thr, "SizeMin", h_loc)
+        gmsh.model.mesh.field.setNumber(f_thr, "SizeMax", mesh_size)
+        gmsh.model.mesh.field.setNumber(f_thr, "DistMin", h_loc)
+        gmsh.model.mesh.field.setNumber(f_thr, "DistMax", max(3.0 * h_loc, 0.35 * domain_scale))
+        thr_fields.append(f_thr)
+
+    for p_ids, h_loc in sized_points:
+        if not p_ids or abs(h_loc - mesh_size) <= 1e-14 * max(mesh_size, 1.0):
+            continue
+        f_dist = gmsh.model.mesh.field.add("Distance")
+        gmsh.model.mesh.field.setNumbers(f_dist, "PointsList", p_ids)
+        f_thr = gmsh.model.mesh.field.add("Threshold")
+        gmsh.model.mesh.field.setNumber(f_thr, "InField", f_dist)
+        gmsh.model.mesh.field.setNumber(f_thr, "SizeMin", h_loc)
+        gmsh.model.mesh.field.setNumber(f_thr, "SizeMax", mesh_size)
+        gmsh.model.mesh.field.setNumber(f_thr, "DistMin", h_loc)
+        gmsh.model.mesh.field.setNumber(f_thr, "DistMax", max(3.0 * h_loc, 0.35 * domain_scale))
+        thr_fields.append(f_thr)
+
+    if thr_fields:
+        if len(thr_fields) == 1:
+            bg = thr_fields[0]
+        else:
+            bg = gmsh.model.mesh.field.add("Min")
+            gmsh.model.mesh.field.setNumbers(bg, "FieldsList", thr_fields)
+        gmsh.model.mesh.field.setAsBackgroundMesh(bg)
+        gmsh.option.setNumber("Mesh.MeshSizeExtendFromBoundary", 0)
+        gmsh.option.setNumber("Mesh.MeshSizeFromPoints", 0)
+
+    if recombine:
+        for s in surf_tags:
+            gmsh.model.mesh.setRecombine(2, s)
+        # Algorithm 3 (Blossom full-quad) avoids leftover triangles on fragmented sub-surfaces
+        gmsh.option.setNumber("Mesh.RecombinationAlgorithm", recombination_algorithm)
+
+    dedup_embed = {tag: sorted(set(c_ids)) for tag, c_ids in embed_curve_tags.items()}
+    return surf_tags, outer_curve_ids, dedup_embed
+
+
+def _build_conic_occ_surfaces(
+    gmsh,
+    xc: float,
+    yc: float,
+    rx: float,
+    ry: float,
+    mesh_size: float,
+    embed_points: list[tuple[float, float, float]] | None,
+    norm_curves: list[tuple[str, str, Any, float | None]],
+    recombine: bool = False,
+    recombination_algorithm: int = 3,
+) -> tuple[list[int], list[list[int]], dict[str, list[int]]]:
+    """Build an OCC conic (disk/ellipse) fragmented by `norm_curves` and `embed_points`."""
+    scale = max(float(rx), float(ry), 1.0)
+    is_circle = abs(rx - ry) <= 1e-13 * scale
+    _validate_embed_curves_in_conic(norm_curves, xc, yc, rx, ry)
+    for px, py, _ in _dedup_embed_points(embed_points, tol=1e-11 * scale):
+        rn = float(np.hypot((px - xc) / rx, (py - yc) / ry))
+        if rn > 1.0 + 1e-8:
+            raise ValueError(f"Embedded point ({px}, {py}) lies outside conic boundary (r_norm={rn:.6f} > 1).")
+
+    c = gmsh.model.occ.addPoint(xc, yc, 0.0)
+    p_base = [
+        gmsh.model.occ.addPoint(xc + rx, yc, 0.0),
+        gmsh.model.occ.addPoint(xc, yc + ry, 0.0),
+        gmsh.model.occ.addPoint(xc - rx, yc, 0.0),
+        gmsh.model.occ.addPoint(xc, yc - ry, 0.0),
+    ]
+    maj_pt = p_base[0] if rx >= ry else p_base[1]
+    arcs = [
+        (
+            gmsh.model.occ.addCircleArc(p_base[q], c, p_base[(q + 1) % 4])
+            if is_circle
+            else gmsh.model.occ.addEllipseArc(p_base[q], c, maj_pt, p_base[(q + 1) % 4])
+        )
+        for q in range(4)
+    ]
+    outer_surf = gmsh.model.occ.addPlaneSurface([gmsh.model.occ.addCurveLoop(arcs)])
+    gmsh.model.occ.remove([(0, c)], recursive=False)
+
+    surf_tags, outer_curve_ids, embed_curve_tags = _fragment_occ_surface_with_embeds(
+        gmsh,
+        outer_surf,
+        norm_curves,
+        embed_points,
+        mesh_size,
+        domain_scale=max(float(rx), float(ry)),
+        recombine=recombine,
+        recombination_algorithm=recombination_algorithm,
+    )
+
+    quad_curves: list[list[int]] = [[] for _ in range(4)]
+    for cid in outer_curve_ids:
+        umin, umax = gmsh.model.getParametrizationBounds(1, cid)
+        um = 0.5 * (float(umin[0]) + float(umax[0]))
+        mx, my, _ = gmsh.model.getValue(1, cid, [um])
+        theta = float(np.arctan2((my - yc) / ry, (mx - xc) / rx) % (2.0 * np.pi))
+        q = min(3, int(theta // (0.5 * np.pi)))
+        quad_curves[q].append(cid)
+
+    return surf_tags, quad_curves, embed_curve_tags
+
+
+def _build_rect_occ_surfaces(
+    gmsh,
+    x0: float,
+    x1: float,
+    y0: float,
+    y1: float,
+    mesh_size: float,
+    embed_points: list[tuple[float, float, float]] | None,
+    norm_curves: list[tuple[str, str, Any, float | None]],
+    recombine: bool = False,
+) -> tuple[list[int], dict[str, list[int]], dict[str, list[int]]]:
+    """Build an OCC rectangle `[x0, x1] x [y0, y1]` fragmented by `norm_curves` and `embed_points`."""
+    dx_b, dy_b = x1 - x0, y1 - y0
+    scale = max(abs(dx_b), abs(dy_b), 1.0)
+    tol = 1e-8 * scale
+    _validate_embed_curves_in_rect(norm_curves, x0, x1, y0, y1)
+    for px, py, _ in _dedup_embed_points(embed_points, tol=1e-11 * scale):
+        if px < x0 - tol or px > x1 + tol or py < y0 - tol or py > y1 + tol:
+            raise ValueError(f"Embedded point ({px}, {py}) lies outside rectangle [{x0}, {x1}] x [{y0}, {y1}].")
+
+    corners = [(x0, y0), (x1, y0), (x1, y1), (x0, y1)]
+    p_base = [gmsh.model.occ.addPoint(cx, cy, 0.0) for cx, cy in corners]
+    edges = [gmsh.model.occ.addLine(p_base[i], p_base[(i + 1) % 4]) for i in range(4)]
+    outer_surf = gmsh.model.occ.addPlaneSurface([gmsh.model.occ.addCurveLoop(edges)])
+
+    surf_tags, outer_curve_ids, embed_curve_tags = _fragment_occ_surface_with_embeds(
+        gmsh,
+        outer_surf,
+        norm_curves,
+        embed_points,
+        mesh_size,
+        domain_scale=max(abs(dx_b), abs(dy_b)),
+        recombine=recombine,
+        recombination_algorithm=3,
+    )
+
+    side_curves: dict[str, list[int]] = {"bottom": [], "right": [], "top": [], "left": []}
+    for cid in outer_curve_ids:
+        umin, umax = gmsh.model.getParametrizationBounds(1, cid)
+        um = 0.5 * (float(umin[0]) + float(umax[0]))
+        mx, my, _ = gmsh.model.getValue(1, cid, [um])
+        if abs(my - y0) <= tol:
+            side_curves["bottom"].append(cid)
+        elif abs(mx - x1) <= tol:
+            side_curves["right"].append(cid)
+        elif abs(my - y1) <= tol:
+            side_curves["top"].append(cid)
+        elif abs(mx - x0) <= tol:
+            side_curves["left"].append(cid)
+
+    return surf_tags, side_curves, embed_curve_tags
+
+
 def _build_conic_ogrid_gmsh_surfaces(
     gmsh,
     xc: float,
@@ -422,6 +848,7 @@ def gmsh_disk(
     transfinite_n: int | None = None,
     boundary_split: dict[str, list[int]] | None = None,
     embed_points: list[tuple[float, float, float]] | None = None,
+    embed_curves: Any = None,
     to_quads: bool | str = False,
     transfinite_radial_n: int | None = None,
     transfinite_arrangement: str = "Alternate",
@@ -438,6 +865,13 @@ def gmsh_disk(
         Default labels all 4 arcs as "outer".
     embed_points : list of (x, y, local_size), optional
         Points (interior, boundary arc points, or arc endpoints) with local target element size.
+    embed_curves : dict, sequence, ndarray, or BoundaryCurve, optional
+        1D curves (segments, polylines, closed polygons, `CircleBoundary`, `EllipseBoundary`) to embed
+        as conforming mesh edges via OpenCASCADE fragmentation. Accepts:
+        - ``{"tag": [(x0, y0), (x1, y1), ...]}`` or ``{"tag": (geom, h_loc)}``
+        - a bare polyline ``[(x0, y0), (x1, y1)]`` or ``BoundaryCurve`` (auto-tagged ``"embedded_0"``)
+        - a list of ``geom``, ``(geom, h_loc)``, ``(geom, tag)``, or ``(geom, h_loc, tag)``.
+        Embedded edges are exposed in ``mesh.facet_tags[tag]`` without altering ``mesh.facet_tags["boundary"]``.
     to_quads : bool or {"recombine", "split"}, optional
         If True/"recombine", recombines into quads in Gmsh; if "split", splits triangles into quads.
     transfinite_radial_n : int, optional
@@ -450,6 +884,10 @@ def gmsh_disk(
 
     if boundary_split is None:
         boundary_split = {"outer": [0, 1, 2, 3]}
+
+    norm_curves = _normalize_embed_curves(embed_curves, reserved_tags=set(boundary_split.keys()))
+    if transfinite_n is not None and norm_curves:
+        raise ValueError("`transfinite_n` O-grid structured meshing is incompatible with `embed_curves`.")
 
     use_recombine = to_quads is True or to_quads == "recombine"
     use_split = to_quads == "split"
@@ -478,6 +916,26 @@ def gmsh_disk(
                 name: gmsh.model.addPhysicalGroup(1, [arcs[i] for i in idxs], name=name)
                 for name, idxs in boundary_split.items()
             }
+            surf_group = gmsh.model.addPhysicalGroup(2, surfs, name="surface")
+        elif norm_curves:
+            surfs, quad_curves, embed_curve_tags = _build_conic_occ_surfaces(
+                gmsh,
+                0.0,
+                0.0,
+                float(radius),
+                float(radius),
+                float(mesh_size),
+                embed_points,
+                norm_curves,
+                recombine=use_recombine,
+                recombination_algorithm=3,
+            )
+            curve_groups = {
+                name: gmsh.model.addPhysicalGroup(1, [crv for i in idxs for crv in quad_curves[i]], name=name)
+                for name, idxs in boundary_split.items()
+            }
+            for tag, c_ids in embed_curve_tags.items():
+                curve_groups[tag] = gmsh.model.addPhysicalGroup(1, c_ids, name=tag)
             surf_group = gmsh.model.addPhysicalGroup(2, surfs, name="surface")
         else:
             plane, arc_chains, interior_tags, size_overrides = _build_conic_gmsh_surface(
@@ -522,6 +980,7 @@ def gmsh_disk_quad(
     transfinite_n: int | None = None,
     boundary_split: dict[str, list[int]] | None = None,
     embed_points: list[tuple[float, float, float]] | None = None,
+    embed_curves: Any = None,
     structured: bool = False,
     recombination_algorithm: int = 1,
     transfinite_radial_n: int | None = None,
@@ -549,6 +1008,9 @@ def gmsh_disk_quad(
     embed_points : list of (x, y, local_size), optional
         Interior points to embed into the mesh with local target size.
         (Applies to unstructured quad meshing).
+    embed_curves : dict, sequence, ndarray, or BoundaryCurve, optional
+        1D curves to embed as conforming quad edges (see `gmsh_disk`). Incompatible with
+        `structured=True` or `transfinite_n`.
     structured : bool
         If True, generates a symmetric 5-patch transfinite structured quad mesh (O-grid).
         If False (default), generates an unstructured quad mesh via Gmsh Blossom recombination.
@@ -564,6 +1026,10 @@ def gmsh_disk_quad(
 
     if boundary_split is None:
         boundary_split = {"outer": [0, 1, 2, 3]}
+
+    norm_curves = _normalize_embed_curves(embed_curves, reserved_tags=set(boundary_split.keys()))
+    if norm_curves and (structured or transfinite_n is not None):
+        raise ValueError("`structured=True` / `transfinite_n` meshing is incompatible with `embed_curves`.")
 
     xc, yc = center
     gmsh.initialize()
@@ -594,6 +1060,27 @@ def gmsh_disk_quad(
                 name: gmsh.model.addPhysicalGroup(1, [arcs[i] for i in idxs], name=name)
                 for name, idxs in boundary_split.items()
             }
+            surf_group = gmsh.model.addPhysicalGroup(2, surfs, name="surface")
+        elif norm_curves:
+            recomb_algo = 3 if recombination_algorithm == 1 else recombination_algorithm
+            surfs, quad_curves, embed_curve_tags = _build_conic_occ_surfaces(
+                gmsh,
+                float(xc),
+                float(yc),
+                float(radius),
+                float(radius),
+                float(mesh_size),
+                embed_points,
+                norm_curves,
+                recombine=True,
+                recombination_algorithm=recomb_algo,
+            )
+            curve_groups = {
+                name: gmsh.model.addPhysicalGroup(1, [crv for i in idxs for crv in quad_curves[i]], name=name)
+                for name, idxs in boundary_split.items()
+            }
+            for tag, c_ids in embed_curve_tags.items():
+                curve_groups[tag] = gmsh.model.addPhysicalGroup(1, c_ids, name=tag)
             surf_group = gmsh.model.addPhysicalGroup(2, surfs, name="surface")
         else:
             plane, arc_chains, interior_tags, size_overrides = _build_conic_gmsh_surface(
@@ -638,6 +1125,7 @@ def gmsh_rectangle(
     mesh_size: float = 0.2,
     recombine: bool = False,
     embed_points: list[tuple[float, float, float]] | None = None,
+    embed_curves: Any = None,
     to_quads: bool | str = False,
 ) -> Mesh:
     """Generate a 2D unstructured/recombined/split mesh on a rectangle using Gmsh."""
@@ -645,6 +1133,33 @@ def gmsh_rectangle(
 
     x0, x1 = float(x_bounds[0]), float(x_bounds[1])
     y0, y1 = float(y_bounds[0]), float(y_bounds[1])
+    norm_curves = _normalize_embed_curves(embed_curves, reserved_tags={"bottom", "right", "top", "left"})
+    use_recombine = recombine or (to_quads is True) or (to_quads == "recombine")
+    use_split = to_quads == "split"
+
+    if norm_curves:
+        gmsh.initialize()
+        try:
+            gmsh.option.setNumber("General.Terminal", 0)
+            gmsh.model.add("rectangle")
+            surfs, side_curves, embed_curve_tags = _build_rect_occ_surfaces(
+                gmsh, x0, x1, y0, y1, float(mesh_size), embed_points, norm_curves, recombine=use_recombine
+            )
+            curve_groups = {
+                name: gmsh.model.addPhysicalGroup(1, side_curves[name], name=name)
+                for name in ("bottom", "right", "top", "left")
+            }
+            for tag, c_ids in embed_curve_tags.items():
+                curve_groups[tag] = gmsh.model.addPhysicalGroup(1, c_ids, name=tag)
+            surf_group = gmsh.model.addPhysicalGroup(2, surfs, name="surface")
+            gmsh.model.mesh.generate(2)
+            mesh = _extract_gmsh_2d_mesh(curve_groups, surf_group, order=1, recombine=use_recombine)
+            if use_split:
+                mesh = mesh.to_quads()
+            return mesh
+        finally:
+            gmsh.finalize()
+
     dx_b, dy_b = x1 - x0, y1 - y0
     tol = 1e-9 * max(abs(dx_b), abs(dy_b), 1.0)
 
@@ -840,12 +1355,17 @@ def gmsh_ellipse(
     mesh_size: float = 0.25,
     transfinite_n: int | None = None,
     embed_points: list[tuple[float, float, float]] | None = None,
+    embed_curves: Any = None,
     to_quads: bool | str = False,
     transfinite_radial_n: int | None = None,
     transfinite_arrangement: str = "Alternate",
 ) -> Mesh:
     """Generate a triangular (or quad) ellipse mesh `(x/rx)^2 + (y/ry)^2 <= 1` using Gmsh."""
     import gmsh
+
+    norm_curves = _normalize_embed_curves(embed_curves, reserved_tags={"outer"})
+    if transfinite_n is not None and norm_curves:
+        raise ValueError("`transfinite_n` O-grid structured meshing is incompatible with `embed_curves`.")
 
     use_recombine = to_quads is True or to_quads == "recombine"
     use_split = to_quads == "split"
@@ -871,6 +1391,24 @@ def gmsh_ellipse(
                 recombine=use_recombine,
             )
             curve_groups = {"outer": gmsh.model.addPhysicalGroup(1, arcs, name="outer")}
+            surf_group = gmsh.model.addPhysicalGroup(2, surfs, name="surface")
+        elif norm_curves:
+            surfs, quad_curves, embed_curve_tags = _build_conic_occ_surfaces(
+                gmsh,
+                0.0,
+                0.0,
+                float(rx),
+                float(ry),
+                float(mesh_size),
+                embed_points,
+                norm_curves,
+                recombine=use_recombine,
+                recombination_algorithm=3,
+            )
+            all_arcs = [crv for q_list in quad_curves for crv in q_list]
+            curve_groups = {"outer": gmsh.model.addPhysicalGroup(1, all_arcs, name="outer")}
+            for tag, c_ids in embed_curve_tags.items():
+                curve_groups[tag] = gmsh.model.addPhysicalGroup(1, c_ids, name=tag)
             surf_group = gmsh.model.addPhysicalGroup(2, surfs, name="surface")
         else:
             plane, arc_chains, interior_tags, size_overrides = _build_conic_gmsh_surface(

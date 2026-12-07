@@ -6,17 +6,21 @@ Reconstructed DG (P0-P1 RDG-SIPG) tests for DG_P0 with external boundary conditi
 import numpy as np
 
 from fem import (
+    BernadouCurvedMap,
+    CircleBoundary,
     CompositeBC,
     DGPoissonRDGP0Form,
     DGPoissonSIPGForm,
     DirichletBC,
     FunctionSpace,
     NeumannBC,
+    RobinBC,
     SourceLinearForm,
     assemble_system,
     compute_errors,
     convergence_study,
     create_element,
+    evaluate_at_points,
     solve_linear,
 )
 from fem.mesh import gmsh_disk, structured_rectangle_quad, structured_rectangle_tri
@@ -285,3 +289,73 @@ def test_dg_rdg_q0_quad_convergence_and_disk():
     bcd = DirichletBC(Vd, value=0.0)
     ud = bcd.recover(solve_linear(*bcd.apply(Ad, bd)))
     assert compute_errors(Vd, ud, u_disk)["L2"] < 0.05
+
+
+def test_dg_sipg_q1_quad_patch_convergence_and_curved_disk():
+    """Verify DiscontinuousLagrangeQ1 ('DG_Q1'): symmetry, linear mixed-BC patch, O(h^2) rates, and curved disk."""
+    mesh = structured_rectangle_quad(4, 4)
+    V = FunctionSpace(mesh, create_element("DG_Q1"))
+    assert V.n_dofs == 4 * mesh.n_cells
+
+    A, b = assemble_system(V, DGPoissonSIPGForm(penalty=10.0))
+    assert np.max(np.abs((A - A.T).toarray())) < 1e-11
+    assert np.linalg.norm(A @ np.ones(V.n_dofs)) < 1e-11
+    assert np.linalg.norm(b) == 0.0
+
+    # Exact linear mixed Dirichlet/Neumann/Robin patch (also verifies 'u3' corner DOF in Linf_nodal)
+    u_lin = lambda x, y: 2.0 * x - 3.0 * y + 1.5
+    bc_mix = CompositeBC(
+        V,
+        [
+            DirichletBC(V, value=u_lin, tag="left"),
+            DirichletBC(V, value=u_lin, tag="bottom"),
+            NeumannBC(V, value=2.0, tag="right"),
+            RobinBC(V, alpha=2.0, value=lambda x, y: -3.0 + 2.0 * u_lin(x, y), tag="top"),
+        ],
+    )
+    A_bc, b_bc = bc_mix.apply(A, b)
+    assert np.max(np.abs((A_bc - A_bc.T).toarray())) < 1e-11
+    u_patch = bc_mix.recover(solve_linear(A_bc, b_bc))
+    errs_patch = compute_errors(V, u_patch, u_lin)
+    assert errs_patch["L2"] < 1e-12
+    assert errs_patch["Linf_nodal"] < 1e-12
+
+    # Optimal O(h^2) L2 and O(h) H1_semi convergence on unit square
+    u_ex = lambda x, y: np.sin(np.pi * x) * np.sin(np.pi * y)
+    grad_ex = lambda x, y: (
+        np.pi * np.cos(np.pi * x) * np.sin(np.pi * y),
+        np.pi * np.sin(np.pi * x) * np.cos(np.pi * y),
+    )
+    f_rhs = lambda x, y: (2.0 * np.pi**2) * np.sin(np.pi * x) * np.sin(np.pi * y)
+
+    def run_sq(h):
+        n = int(round(1.0 / h))
+        m_sq = structured_rectangle_quad(n, n)
+        Vs = FunctionSpace(m_sq, create_element("DG_Q1"))
+        As, bs = assemble_system(Vs, DGPoissonSIPGForm(penalty=10.0), SourceLinearForm(f_rhs))
+        bcs = DirichletBC(Vs, value=0.0)
+        us = bcs.recover(solve_linear(*bcs.apply(As, bs)))
+        return compute_errors(Vs, us, u_ex, grad_ex)
+
+    study = convergence_study([1 / 4, 1 / 8, 1 / 16], run_sq)
+    assert study["rates"]["L2"][-1] >= 1.90
+    assert study["rates"]["H1_semi"][-1] >= 0.90
+
+    # Curved quad disk with BernadouCurvedMap(degree=5): smooth Poisson & discontinuous Dirichlet boundary trace
+    u_disk = lambda x, y: 0.25 * (1.0 - x**2 - y**2)
+    disk_q = gmsh_disk(order=1, radius=1.0, transfinite_n=10, transfinite_radial_n=10, to_quads=True)
+    gmap = BernadouCurvedMap(disk_q, CircleBoundary(1.0), degree=5, tag="boundary")
+    Vd = FunctionSpace(disk_q, create_element("DG_Q1"), geometry_map=gmap)
+
+    Ad, bd = assemble_system(Vd, DGPoissonSIPGForm(penalty=10.0), SourceLinearForm(1.0))
+    bcd = DirichletBC(Vd, value=0.0)
+    ud = bcd.recover(solve_linear(*bcd.apply(Ad, bd)))
+    assert compute_errors(Vd, ud, u_disk)["L2"] < 3e-3
+
+    Ad0, bd0 = assemble_system(Vd, DGPoissonSIPGForm(penalty=10.0), SourceLinearForm(0.0))
+    bc_sign = DirichletBC(Vd, value=lambda x, y: np.sign(x), method="auto")
+    u_sign = bc_sign.recover(solve_linear(*bc_sign.apply(Ad0, bd0), preconditioner="block_cholesky", space=Vd))
+    thetas = np.array([0.0, 0.4, -0.4, np.pi, np.pi - 0.4, -np.pi + 0.4])
+    pts = np.column_stack([0.999999 * np.cos(thetas), 0.999999 * np.sin(thetas)])
+    vals = evaluate_at_points(Vd, u_sign, pts)["values"]
+    assert np.allclose(vals, np.sign(pts[:, 0]), atol=1e-3)

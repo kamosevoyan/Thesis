@@ -565,3 +565,124 @@ def test_iterative_refinement_improves_ill_conditioned_solve():
         res_ref = np.linalg.norm(A @ x_ref - b) / np.linalg.norm(b)
         assert res_ref <= res0 + 1e-16
         assert np.linalg.norm(x_ref - x_true) / np.linalg.norm(x_true) < 1e-4
+
+
+def test_block_cholesky_precondition_edge_cases_and_large_matrix_scaling():
+    """Verify O(nnz) vectorized block-Cholesky handles fallbacks, duplicates, many sizes, and large matrices."""
+    import time
+
+    from fem.solvers.linear import _block_cholesky_precondition
+
+    rng = np.random.default_rng(123)
+
+    # 1. Mixed SPD + negative-diag + positive-diag indefinite + zero + size-1 blocks across >64 chunk boundary
+    n_blk, m = 140, 3
+    n_sym = n_blk * m + 2
+    rows, cols, vals = [], [], []
+    blocks = []
+    for bid in range(n_blk):
+        idx = np.arange(bid * m, (bid + 1) * m, dtype=np.int64)
+        blocks.append(idx)
+        if bid == 10:
+            B = np.array([[1.0, 5.0, 0.0], [5.0, 1.0, 0.0], [0.0, 0.0, 2.0]])  # positive diag, indefinite
+        elif bid == 95:
+            B = -np.diag([2.0, 3.0, 4.0]) + 0.1 * np.ones((m, m))  # negative definite
+        elif bid == 120:
+            B = np.zeros((m, m))  # zero block
+        else:
+            X = rng.standard_normal((m, m))
+            B = X @ X.T + 4.0 * np.eye(m)
+        rr, cc = np.meshgrid(idx, idx, indexing="ij")
+        rows.append(rr.ravel())
+        cols.append(cc.ravel())
+        vals.append(B.ravel())
+    # Size-1 nonzero and size-1 zero blocks
+    rows.append(np.array([n_blk * m]))
+    cols.append(np.array([n_blk * m]))
+    vals.append(np.array([9.0]))
+    blocks.extend([np.array([n_blk * m]), np.array([n_blk * m + 1])])
+    A_sym = csc_matrix((np.concatenate(vals), (np.concatenate(rows), np.concatenate(cols))), shape=(n_sym, n_sym))
+    b_sym = rng.standard_normal(n_sym)
+    A_pre, b_pre, rec = _block_cholesky_precondition(A_sym, b_sym, blocks)
+    # Verify exact congruence u^T A_pre v == rec(u)^T A rec(v) and u^T b_pre == rec(u)^T b
+    u_r, v_r = rng.standard_normal(n_sym), rng.standard_normal(n_sym)
+    assert np.isclose(u_r @ (A_pre @ v_r), rec(u_r) @ (A_sym @ rec(v_r)), rtol=1e-12, atol=1e-12)
+    assert np.isclose(u_r @ b_pre, rec(u_r) @ b_sym, rtol=1e-12, atol=1e-12)
+    # SPD blocks whitened to identity; nonzero size-1 block whitened to 1.0
+    assert np.allclose(A_pre[:m, :m].toarray(), np.eye(m), atol=1e-12)
+    assert np.isclose(A_pre[n_blk * m, n_blk * m], 1.0, atol=1e-12)
+
+    # 2. Unsymmetric mixed regular + rank-1 singular + zero + size-1 blocks (SVD fallback)
+    n_u = 11
+    A_u_dense = 0.05 * rng.standard_normal((n_u, n_u))
+    A_u_dense[0:3, 0:3] = rng.standard_normal((3, 3)) + 5.0 * np.eye(3)
+    v_rk = np.array([1.0, 2.0, 3.0])
+    A_u_dense[3:6, 3:6] = np.outer(v_rk, v_rk)
+    A_u_dense[6:9, 6:9] = 0.0
+    A_u_dense[9, 9] = -4.0
+    A_u_dense[10, 10] = 0.0
+    A_u = csc_matrix(A_u_dense)
+    b_u = rng.standard_normal(n_u)
+    u_blocks = [np.arange(0, 3), np.arange(3, 6), np.arange(6, 9), np.array([9]), np.array([10])]
+    A_upre, b_upre, rec_u = _block_cholesky_precondition(A_u, b_u, u_blocks)
+    assert np.allclose(A_upre[0:3, 0:3].toarray(), np.eye(3), atol=1e-12)
+    assert np.isclose(A_upre[9, 9], 1.0, atol=1e-12)
+    assert np.all(np.isfinite(A_upre.data)) and np.all(np.isfinite(b_upre))
+    assert np.array_equal(rec_u(b_u), b_u)
+
+    # 3. Non-canonical CSC with duplicate entries (caller matrix must remain unmodified) & >8 distinct block sizes
+    A_dup = csc_matrix(
+        (np.array([2.0, 3.0, 0.5, 0.5, 4.0, 1.0, 8.0]), np.array([0, 0, 1, 0, 1, 1, 2]), np.array([0, 3, 6, 7])),
+        shape=(3, 3),
+    )
+    assert not A_dup.has_canonical_format
+    A_dup_pre, b_dup_pre, rec_dup = _block_cholesky_precondition(
+        A_dup, np.array([1.0, 2.0, 3.0]), [np.array([0, 1]), np.array([2])]
+    )
+    assert not A_dup.has_canonical_format
+    assert np.allclose(A_dup_pre.toarray(), np.eye(3), atol=1e-12)
+    x_dup = rec_dup(np.linalg.solve(A_dup_pre.toarray(), b_dup_pre))
+    assert np.allclose(A_dup @ x_dup, np.array([1.0, 2.0, 3.0]), atol=1e-12)
+
+    many_blocks = []
+    cur = 0
+    for s in range(2, 13):  # 11 distinct block sizes -> exercises sorted-slice path
+        many_blocks.append(np.arange(cur, cur + s, dtype=np.int64))
+        cur += s
+    M_many = 0.05 * rng.standard_normal((cur, cur))
+    A_many = csc_matrix(M_many @ M_many.T + 20.0 * np.eye(cur))
+    A_many_pre, _, _ = _block_cholesky_precondition(A_many, rng.standard_normal(cur), many_blocks)
+    assert np.allclose(A_many_pre.diagonal(), 1.0, atol=1e-12)
+
+    # 4. Large sparse SPD matrix scaling check (n=24,000, 2,000 blocks of size 12, nnz > 1.3M)
+    n_lg_blk, m_lg = 2000, 12
+    n_lg = n_lg_blk * m_lg
+    idx_all = np.arange(n_lg, dtype=np.int64).reshape(n_lg_blk, m_lg)
+    lg_blocks = [idx_all[b] for b in range(n_lg_blk)]
+    M_b = rng.standard_normal((n_lg_blk, m_lg, m_lg))
+    B_diag = np.matmul(M_b, np.swapaxes(M_b, -1, -2)) + 2.0 * m_lg * np.eye(m_lg)[None, :, :]
+    rr_d = np.broadcast_to(idx_all[:, :, None], (n_lg_blk, m_lg, m_lg)).ravel()
+    cc_d = np.broadcast_to(idx_all[:, None, :], (n_lg_blk, m_lg, m_lg)).ravel()
+    # Add nearest-neighbor block coupling (1D chain + 2D stride)
+    side = int(np.sqrt(n_lg_blk))
+    r_parts, c_parts, v_parts = [rr_d], [cc_d], [B_diag.ravel()]
+    for off in (1, side):
+        n_pairs = n_lg_blk - off
+        C_off = 0.05 * rng.standard_normal((n_pairs, m_lg, m_lg))
+        ri = np.broadcast_to(idx_all[:n_pairs, :, None], (n_pairs, m_lg, m_lg)).ravel()
+        cj = np.broadcast_to(idx_all[off:, None, :], (n_pairs, m_lg, m_lg)).ravel()
+        cv = C_off.ravel()
+        r_parts.extend([ri, cj])
+        c_parts.extend([cj, ri])
+        v_parts.extend([cv, cv])
+    A_lg = csc_matrix((np.concatenate(v_parts), (np.concatenate(r_parts), np.concatenate(c_parts))), shape=(n_lg, n_lg))
+    b_lg = rng.standard_normal(n_lg)
+
+    t0 = time.perf_counter()
+    A_lg_pre, b_lg_pre, rec_lg = _block_cholesky_precondition(A_lg, b_lg, lg_blocks)
+    elapsed = time.perf_counter() - t0
+    assert elapsed < 2.0, f"_block_cholesky_precondition took {elapsed:.2f}s on n={n_lg} (expected O(nnz) < 2s)"
+    assert np.allclose(A_lg_pre.diagonal(), 1.0, atol=1e-11)
+    u_lg, v_lg = rng.standard_normal(n_lg), rng.standard_normal(n_lg)
+    assert np.isclose(u_lg @ (A_lg_pre @ v_lg), rec_lg(u_lg) @ (A_lg @ rec_lg(v_lg)), rtol=1e-11, atol=1e-11)
+    assert np.isclose(u_lg @ b_lg_pre, rec_lg(u_lg) @ b_lg, rtol=1e-11, atol=1e-11)

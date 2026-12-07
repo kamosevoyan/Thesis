@@ -87,69 +87,258 @@ def _ruiz_equilibrate(
     return M, b_work, (lambda y, dc=d_c: dc * y)
 
 
+def _extract_diagonal_blocks_csc(A_csc: csc_matrix, size_groups: list[tuple[int, np.ndarray]]) -> list[np.ndarray]:
+    """Extract dense `(k_m, m, m)` diagonal blocks for grouped multi-DOF blocks in a single O(nnz) pass."""
+    n = A_csc.shape[0]
+    block_of = np.full(n, -1, dtype=np.int32)
+    pos_of = np.empty(n, dtype=np.int32)
+
+    offsets: list[int] = []
+    offset = 0
+    total_dofs = 0
+    for m, idx_mat in size_groups:
+        k_m = idx_mat.shape[0]
+        offsets.append(offset)
+        block_of[idx_mat] = np.arange(offset, offset + k_m, dtype=np.int32)[:, None]
+        pos_of[idx_mat] = np.arange(m, dtype=np.int32)[None, :]
+        offset += k_m
+        total_dofs += k_m * m
+
+    # Defensive fallback if blocks overlap or contain duplicate indices
+    if int(np.count_nonzero(block_of >= 0)) != total_dofs:
+        A_csr = A_csc.tocsr()
+        out_blocks: list[np.ndarray] = []
+        for m, idx_mat in size_groups:
+            k_m = idx_mat.shape[0]
+            B = np.zeros((k_m, m, m), dtype=np.float64)
+            for b in range(k_m):
+                idx = idx_mat[b]
+                B[b] = A_csr[idx, :].tocsc()[:, idx].toarray()
+            out_blocks.append(B)
+        return out_blocks
+
+    # Single O(nnz) scan over CSC nonzeros: keep entries whose row and column share the same block
+    col_counts = np.diff(A_csc.indptr)
+    b_c = np.repeat(block_of, col_counts)
+    row_nz = A_csc.indices
+    b_r = block_of[row_nz]
+    hit = (b_c >= 0) & (b_r == b_c)
+
+    hit_b = b_c[hit]
+    hit_rloc = pos_of[row_nz[hit]]
+    hit_cloc = np.repeat(pos_of, col_counts)[hit]
+    hit_v = A_csc.data[hit]
+
+    n_groups = len(size_groups)
+    if n_groups == 1:
+        m, idx_mat = size_groups[0]
+        B = np.zeros((idx_mat.shape[0], m, m), dtype=np.float64)
+        B[hit_b, hit_rloc, hit_cloc] = hit_v
+        return [B]
+
+    if n_groups <= 8:
+        out_blocks = []
+        for (m, idx_mat), off in zip(size_groups, offsets):
+            k_m = idx_mat.shape[0]
+            B = np.zeros((k_m, m, m), dtype=np.float64)
+            gmask = (hit_b >= off) & (hit_b < off + k_m)
+            B[hit_b[gmask] - off, hit_rloc[gmask], hit_cloc[gmask]] = hit_v[gmask]
+            out_blocks.append(B)
+        return out_blocks
+
+    # Many distinct block sizes: sort hits once by block id and slice each group in O(1)
+    order = np.argsort(hit_b, kind="mergesort")
+    hit_b_s = hit_b[order]
+    hit_rloc_s = hit_rloc[order]
+    hit_cloc_s = hit_cloc[order]
+    hit_v_s = hit_v[order]
+    bounds = np.searchsorted(hit_b_s, offsets + [offset], side="left")
+    out_blocks = []
+    for g, ((m, idx_mat), off) in enumerate(zip(size_groups, offsets)):
+        k_m = idx_mat.shape[0]
+        B = np.zeros((k_m, m, m), dtype=np.float64)
+        s0, s1 = int(bounds[g]), int(bounds[g + 1])
+        if s1 > s0:
+            B[hit_b_s[s0:s1] - off, hit_rloc_s[s0:s1], hit_cloc_s[s0:s1]] = hit_v_s[s0:s1]
+        out_blocks.append(B)
+    return out_blocks
+
+
+def _invert_sym_block_batch(B: np.ndarray) -> tuple[np.ndarray, bool]:
+    """Compute batched Cholesky inverses `L^{-1}` for symmetric blocks `(k, m, m)` with `eigh` fallback."""
+    k, m, _ = B.shape
+    diag = np.diagonal(B, axis1=-2, axis2=-1)
+    pos_diag = np.all(diag > 0.0, axis=1)
+
+    if bool(np.all(pos_diag)):
+        try:
+            L = np.linalg.cholesky(B)
+            return np.linalg.inv(L), True
+        except np.linalg.LinAlgError:
+            pass
+
+    Li = np.empty_like(B)
+    bad_indices: list[int] = np.flatnonzero(~pos_diag).tolist()
+    cand = np.flatnonzero(pos_diag)
+
+    # Try batched Cholesky in fixed chunks so isolated non-SPD blocks don't slow down SPD blocks
+    chunk = 64
+    for start in range(0, len(cand), chunk):
+        sub = cand[start : start + chunk]
+        try:
+            Li[sub] = np.linalg.inv(np.linalg.cholesky(B[sub]))
+        except np.linalg.LinAlgError:
+            for t in sub:
+                ti = int(t)
+                try:
+                    Li[ti] = np.linalg.inv(np.linalg.cholesky(B[ti]))
+                except np.linalg.LinAlgError:
+                    bad_indices.append(ti)
+
+    if bad_indices:
+        bad = np.asarray(bad_indices, dtype=np.int64)
+        vals, vecs = np.linalg.eigh(B[bad])
+        abs_vals = np.abs(vals)
+        scale = np.max(abs_vals, axis=1)
+        safe_scale = np.where(scale > 0.0, scale, 1.0)
+        inv_sqrt = np.where(
+            abs_vals > 1e-14 * scale[:, None],
+            1.0 / np.sqrt(np.maximum(abs_vals, 1e-300)),
+            1.0 / np.sqrt(safe_scale)[:, None],
+        )
+        Li_bad = np.swapaxes(vecs * inv_sqrt[:, None, :], -1, -2)
+        zero_mask = scale == 0.0
+        if np.any(zero_mask):
+            Li_bad[zero_mask] = np.eye(m, dtype=np.float64)
+        Li[bad] = Li_bad
+        return Li, False
+
+    return Li, True
+
+
+def _invert_nonsym_block_batch(B: np.ndarray) -> np.ndarray:
+    """Compute batched inverses for general blocks `(k, m, m)` with batched SVD fallback."""
+    try:
+        return np.linalg.inv(B)
+    except np.linalg.LinAlgError:
+        pass
+
+    k, m, _ = B.shape
+    Li = np.empty_like(B)
+    bad_indices: list[int] = []
+    chunk = 64
+    for start in range(0, k, chunk):
+        stop = min(start + chunk, k)
+        try:
+            Li[start:stop] = np.linalg.inv(B[start:stop])
+        except np.linalg.LinAlgError:
+            for ti in range(start, stop):
+                try:
+                    Li[ti] = np.linalg.inv(B[ti])
+                except np.linalg.LinAlgError:
+                    bad_indices.append(ti)
+
+    if bad_indices:
+        bad = np.asarray(bad_indices, dtype=np.int64)
+        U, s, Vt = np.linalg.svd(B[bad])
+        scale = s[:, 0]
+        safe_scale = np.where(scale > 0.0, scale, 1.0)
+        s_inv = np.where(s > 1e-14 * scale[:, None], 1.0 / np.maximum(s, 1e-300), 1.0 / safe_scale[:, None])
+        Li_bad = (np.swapaxes(Vt, -1, -2) * s_inv[:, None, :]) @ np.swapaxes(U, -1, -2)
+        zero_mask = scale == 0.0
+        if np.any(zero_mask):
+            Li_bad[zero_mask] = np.eye(m, dtype=np.float64)
+        Li[bad] = Li_bad
+
+    return Li
+
+
 def _block_cholesky_precondition(
     A_csc: csc_matrix, b64: np.ndarray, blocks: list[np.ndarray]
 ) -> tuple[csc_matrix, np.ndarray, Callable[[np.ndarray], np.ndarray]]:
     """Apply block-Cholesky congruence (symmetric) or block-Jacobi left inverse (unsymmetric)."""
+    if not A_csc.has_canonical_format:
+        A_csc = A_csc.copy()
+        A_csc.sum_duplicates()
+
     n = A_csc.shape[0]
     sym = _is_nearly_symmetric(A_csc)
     rows_l: list[np.ndarray] = []
     cols_l: list[np.ndarray] = []
     vals_l: list[np.ndarray] = []
 
+    single_list: list[int] = []
+    groups_map: dict[int, list[np.ndarray]] = {}
     for idx in blocks:
-        m = len(idx)
-        if m == 1:
-            i = int(idx[0])
-            d = float(A_csc[i, i])
-            rows_l.append(np.array([i], dtype=np.int64))
-            cols_l.append(np.array([i], dtype=np.int64))
-            if sym:
-                vals_l.append(np.array([1.0 / np.sqrt(abs(d)) if abs(d) > 0.0 else 1.0], dtype=np.float64))
-            else:
-                vals_l.append(np.array([1.0 / d if abs(d) > 0.0 else 1.0], dtype=np.float64))
+        idx_arr = np.asarray(idx, dtype=np.int64)
+        m = idx_arr.size
+        if m == 0:
             continue
-
-        blk = A_csc[idx, :][:, idx].toarray()
-        if sym:
-            blk = 0.5 * (blk + blk.T)
-            try:
-                Li = np.linalg.inv(np.linalg.cholesky(blk))
-            except np.linalg.LinAlgError:
-                vals, vecs = np.linalg.eigh(blk)
-                abs_vals = np.abs(vals)
-                scale = float(np.max(abs_vals)) if len(abs_vals) > 0 else 0.0
-                if scale == 0.0:
-                    Li = np.eye(m, dtype=np.float64)
-                else:
-                    inv_sqrt = np.where(
-                        abs_vals > 1e-14 * scale, 1.0 / np.sqrt(np.maximum(abs_vals, 1e-300)), 1.0 / np.sqrt(scale)
-                    )
-                    Li = (vecs * inv_sqrt[None, :]).T
+        if m == 1:
+            i = int(idx_arr[0])
+            single_list.append(i + n if i < 0 else i)
         else:
-            try:
-                Li = np.linalg.inv(blk)
-            except np.linalg.LinAlgError:
-                U, s, Vt = np.linalg.svd(blk)
-                scale = float(s[0]) if len(s) > 0 else 0.0
-                if scale == 0.0:
-                    Li = np.eye(m, dtype=np.float64)
-                else:
-                    s_inv = np.where(s > 1e-14 * scale, 1.0 / np.maximum(s, 1e-300), 1.0 / scale)
-                    Li = (Vt.T * s_inv[None, :]) @ U.T
+            if int(idx_arr.min()) < 0:
+                idx_arr = np.where(idx_arr < 0, idx_arr + n, idx_arr)
+            groups_map.setdefault(m, []).append(idx_arr)
 
-        rr, cc = np.meshgrid(idx, idx, indexing="ij")
-        rows_l.append(rr.ravel())
-        cols_l.append(cc.ravel())
-        vals_l.append(Li.ravel())
+    if single_list:
+        single_idx = np.asarray(single_list, dtype=np.int64)
+        d = A_csc.diagonal()[single_idx]
+        abs_d = np.abs(d)
+        nonzero = abs_d > 0.0
+        if sym:
+            v = np.where(nonzero, 1.0 / np.sqrt(np.where(nonzero, abs_d, 1.0)), 1.0)
+        else:
+            v = np.where(nonzero, 1.0 / np.where(nonzero, d, 1.0), 1.0)
+        rows_l.append(single_idx)
+        cols_l.append(single_idx)
+        vals_l.append(v)
 
-    P_mat = csc_matrix(
-        (np.concatenate(vals_l), (np.concatenate(rows_l), np.concatenate(cols_l))), shape=(n, n), dtype=np.float64
-    )
+    if groups_map:
+        size_groups = [(m, np.vstack(blks)) for m, blks in groups_map.items()]
+        dense_batches = _extract_diagonal_blocks_csc(A_csc, size_groups)
+
+        for (m, idx_mat), B in zip(size_groups, dense_batches):
+            k_m = idx_mat.shape[0]
+            if sym:
+                B = 0.5 * (B + np.swapaxes(B, -1, -2))
+                Li, is_lower = _invert_sym_block_batch(B)
+            else:
+                Li = _invert_nonsym_block_batch(B)
+                is_lower = False
+
+            if is_lower:
+                tril_r, tril_c = np.tril_indices(m)
+                rr = idx_mat[:, tril_r].ravel()
+                cc = idx_mat[:, tril_c].ravel()
+                vv = Li[:, tril_r, tril_c].ravel()
+            else:
+                rr = np.broadcast_to(idx_mat[:, :, None], (k_m, m, m)).ravel()
+                cc = np.broadcast_to(idx_mat[:, None, :], (k_m, m, m)).ravel()
+                vv = Li.ravel()
+
+            nz = vv != 0.0
+            if not bool(np.all(nz)):
+                rr = rr[nz]
+                cc = cc[nz]
+                vv = vv[nz]
+            rows_l.append(rr)
+            cols_l.append(cc)
+            vals_l.append(vv)
+
+    if rows_l:
+        P_mat = csc_matrix(
+            (np.concatenate(vals_l), (np.concatenate(rows_l), np.concatenate(cols_l))), shape=(n, n), dtype=np.float64
+        )
+    else:
+        P_mat = csc_matrix((n, n), dtype=np.float64)
+
     if sym:
-        A_work = (P_mat @ A_csc @ P_mat.T).tocsc()
+        P_t = P_mat.T
+        A_work = (P_mat @ A_csc @ P_t.tocsc()).tocsc()
         b_work = P_mat @ b64
-        return A_work, b_work, (lambda y, Pt=P_mat.T: Pt @ y)
+        return A_work, b_work, (lambda y, Pt=P_t: Pt @ y)
     A_work = (P_mat @ A_csc).tocsc()
     b_work = P_mat @ b64
     return A_work, b_work, (lambda y: y)
@@ -211,6 +400,9 @@ def static_condense_system(
     Returns `(S, b_s, recover_fn)` where `u_full = recover_fn(u_s)` restores all DOFs.
     """
     A_csc = A.tocsc().astype(np.float64, copy=False)
+    if not A_csc.has_canonical_format:
+        A_csc = A_csc.copy()
+        A_csc.sum_duplicates()
     b64 = np.asarray(b, dtype=np.float64)
     n = A_csc.shape[0]
     if space.element.dof_layout.discontinuous or n != space.n_dofs:
@@ -229,14 +421,27 @@ def static_condense_system(
 
     # Group interior DOFs by cell id
     cell_int_map: dict[int, list[int]] = {}
+    cell_of_dof = np.full(n, -1, dtype=np.int64)
     for g_i in np.where(is_int)[0]:
-        cell_int_map.setdefault(int(eids[g_i]), []).append(int(g_i))
+        cid = int(eids[g_i])
+        cell_int_map.setdefault(cid, []).append(int(g_i))
+        cell_of_dof[g_i] = cid
 
     A_csr = A_csc.tocsr()
-    A_ee = A_csc[ext_dofs, :][:, ext_dofs].tocsc()
+    A_ee = A_csr[ext_dofs, :].tocsc()[:, ext_dofs]
     b_cond = b64[ext_dofs].copy()
 
-    # Verify interior blocks are decoupled across cells and accumulate local Schur updates
+    csr_indptr = A_csr.indptr
+    csr_indices = A_csr.indices
+    csr_data = A_csr.data
+    csc_indptr = A_csc.indptr
+    csc_indices = A_csc.indices
+    csc_data = A_csc.data
+
+    work_int = np.full(n, -1, dtype=np.int64)
+    work_ext = np.full(n, -1, dtype=np.int64)
+
+    # Verify interior blocks are decoupled across cells and accumulate local Schur updates in O(nnz)
     schur_rows: list[np.ndarray] = []
     schur_cols: list[np.ndarray] = []
     schur_vals: list[np.ndarray] = []
@@ -244,26 +449,66 @@ def static_condense_system(
 
     for cid in sorted(cell_int_map.keys()):
         ic = np.asarray(cell_int_map[cid], dtype=np.int64)
-        # Find exterior DOFs coupled to ic via rows and cols of A
-        col_nbrs = A_csc[:, ic].indices
-        row_nbrs = A_csr[ic, :].indices
-        all_nbrs = np.unique(np.concatenate([col_nbrs, row_nbrs]))
-        ic_set = set(ic.tolist())
+        n_i = len(ic)
+
+        # Direct O(nnz_cell) lookup into CSR rows ic and CSC cols ic (no sparse slicing)
+        row_slices = [(int(csr_indptr[r]), int(csr_indptr[r + 1])) for r in ic]
+        col_slices = [(int(csc_indptr[c]), int(csc_indptr[c + 1])) for c in ic]
+        row_nbrs = np.concatenate([csr_indices[s:e] for s, e in row_slices])
+        col_nbrs = np.concatenate([csc_indices[s:e] for s, e in col_slices])
+        all_nbrs = np.concatenate([col_nbrs, row_nbrs])
+
         # If an interior DOF couples to another cell's interior DOF, bail out cleanly without condensation
-        if any(is_int[int(d)] and int(d) not in ic_set for d in all_nbrs):
+        nbr_is_int = is_int[all_nbrs]
+        if np.any(nbr_is_int & (cell_of_dof[all_nbrs] != cid)):
             return A_csc, b64, (lambda u: u)
-        ec_global = all_nbrs[~is_int[all_nbrs]]
+
+        ec_global = np.unique(all_nbrs[~nbr_is_int])
+        n_e = len(ec_global)
         ec_loc = g2ext[ec_global]
 
-        A_ii = A_csc[ic, :][:, ic].toarray()
+        work_int[ic] = np.arange(n_i, dtype=np.int64)
+        A_ii = np.zeros((n_i, n_i), dtype=np.float64)
         b_i = b64[ic]
-        if len(ec_global) == 0:
+
+        if n_e == 0:
+            for loc_r, (s, e) in enumerate(row_slices):
+                cols_r = csr_indices[s:e]
+                loc_ci = work_int[cols_r]
+                m_i = loc_ci >= 0
+                if np.any(m_i):
+                    A_ii[loc_r, loc_ci[m_i]] = csr_data[s:e][m_i]
+            work_int[ic] = -1
             y_c = np.linalg.solve(A_ii, b_i)
-            recovery_records.append((ic, ec_loc, y_c, np.zeros((len(ic), 0), dtype=np.float64)))
+            recovery_records.append((ic, ec_loc, y_c, np.zeros((n_i, 0), dtype=np.float64)))
             continue
 
-        A_ie = A_csc[ic, :][:, ec_global].toarray()
-        A_ei = A_csc[ec_global, :][:, ic].toarray()
+        work_ext[ec_global] = np.arange(n_e, dtype=np.int64)
+        A_ie = np.zeros((n_i, n_e), dtype=np.float64)
+        for loc_r, (s, e) in enumerate(row_slices):
+            cols_r = csr_indices[s:e]
+            vals_r = csr_data[s:e]
+            loc_ci = work_int[cols_r]
+            m_i = loc_ci >= 0
+            if np.any(m_i):
+                A_ii[loc_r, loc_ci[m_i]] = vals_r[m_i]
+            loc_ce = work_ext[cols_r]
+            m_e = loc_ce >= 0
+            if np.any(m_e):
+                A_ie[loc_r, loc_ce[m_e]] = vals_r[m_e]
+
+        A_ei = np.zeros((n_e, n_i), dtype=np.float64)
+        for loc_c, (s, e) in enumerate(col_slices):
+            rows_c = csc_indices[s:e]
+            vals_c = csc_data[s:e]
+            loc_re = work_ext[rows_c]
+            m_e = loc_re >= 0
+            if np.any(m_e):
+                A_ei[loc_re[m_e], loc_c] = vals_c[m_e]
+
+        work_int[ic] = -1
+        work_ext[ec_global] = -1
+
         # Solve A_ii [X_c, y_c] = [A_ie, b_i] together via one LU factorization
         rhs_blk = np.column_stack([A_ie, b_i])
         sol_blk = np.linalg.solve(A_ii, rhs_blk)
@@ -272,9 +517,10 @@ def static_condense_system(
 
         delta_S = -(A_ei @ X_c)
         b_cond[ec_loc] -= A_ei @ y_c
-        rr, cc = np.meshgrid(ec_loc, ec_loc, indexing="ij")
-        schur_rows.append(rr.ravel())
-        schur_cols.append(cc.ravel())
+        rr = np.broadcast_to(ec_loc[:, None], (n_e, n_e)).ravel()
+        cc = np.broadcast_to(ec_loc[None, :], (n_e, n_e)).ravel()
+        schur_rows.append(rr)
+        schur_cols.append(cc)
         schur_vals.append(delta_S.ravel())
         recovery_records.append((ic, ec_loc, y_c, X_c))
 

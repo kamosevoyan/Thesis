@@ -8,7 +8,7 @@ from functools import lru_cache
 import mpmath as mp
 import numpy as np
 
-from fem.elements.base import DofLayout, FiniteElement, PhysicalBasis, Tabulation
+from fem.elements.base import DofLayout, FiniteElement, PhysicalBasis, Tabulation, validate_curved_geometry_map
 from fem.elements.c2_elements import _C4_VERTEX_DOFS, _CT3_EDGE_DOFS, _CT3_EDGE_S, ZenisekP9
 from fem.reference.cells import REFERENCE_TRIANGLE
 
@@ -482,6 +482,7 @@ class _BaseCurvedC2(FiniteElement):
     def transform_matrix(self, mesh, cell_indices: np.ndarray, geometry_map=None) -> np.ndarray:
         from fem.transforms.dof_transform import bernadou_curved_c2_M
 
+        validate_curved_geometry_map(self, geometry_map, mesh=mesh, cell_indices=cell_indices)
         return bernadou_curved_c2_M(
             mesh, cell_indices, geometry_map, geo_degree=self.geo_degree, ref_degree=self.ref_degree
         )

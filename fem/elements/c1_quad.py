@@ -17,7 +17,14 @@ from functools import lru_cache
 
 import numpy as np
 
-from fem.elements.base import DofLayout, FiniteElement, PhysicalBasis, Tabulation, _eval_monomial_basis_2d
+from fem.elements.base import (
+    DofLayout,
+    FiniteElement,
+    PhysicalBasis,
+    Tabulation,
+    _eval_monomial_basis_2d,
+    validate_curved_geometry_map,
+)
 from fem.reference.cells import REFERENCE_QUAD
 from fem.transforms.dof_transform import hessian_theta_fwd, pushforward_scalar
 from fem.transforms.geometry import (
@@ -604,6 +611,7 @@ class _BaseBrennerSungQuad(FiniteElement):
         return _tabulate_tensor_bspline(ref_pts, self.bs_degree, max_deriv, subcell_ids=subcell_ids)
 
     def transform_matrix(self, mesh, cell_indices: np.ndarray, geometry_map=None) -> np.ndarray:
+        validate_curved_geometry_map(self, geometry_map, mesh=mesh, cell_indices=cell_indices)
         return _brenner_sung_M(mesh, cell_indices, self.bs_degree)
 
     def pushforward(
@@ -1287,6 +1295,7 @@ class _BaseWuXingLiuQuad(FiniteElement):
         return _eval_monomial_basis_2d(np.asarray(ref_pts, dtype=np.float64), exps, eye, max_deriv)
 
     def transform_matrix(self, mesh, cell_indices: np.ndarray, geometry_map=None) -> np.ndarray:
+        validate_curved_geometry_map(self, geometry_map, mesh=mesh, cell_indices=cell_indices)
         return _wu_xing_liu_M(
             mesh, cell_indices, with_edge_dofs=self.with_edge_dofs, geometry_map=geometry_map, ref_deg=self.ref_deg
         )
@@ -1394,6 +1403,7 @@ class _BaseCurvedBrennerSungQuad(FiniteElement):
         return Tabulation(values=vals, grads=grads, hess=hess)
 
     def transform_matrix(self, mesh, cell_indices: np.ndarray, geometry_map=None) -> np.ndarray:
+        validate_curved_geometry_map(self, geometry_map, mesh=mesh, cell_indices=cell_indices)
         return _curved_brenner_sung_M(mesh, cell_indices, self.bs_degree, geometry_map=geometry_map)
 
     def pushforward(
@@ -1683,6 +1693,7 @@ class FVSQuad(FiniteElement):
         return Tabulation(values=vals, grads=grads, hess=hess)
 
     def transform_matrix(self, mesh, cell_indices: np.ndarray, geometry_map=None) -> np.ndarray:
+        validate_curved_geometry_map(self, geometry_map, mesh=mesh, cell_indices=cell_indices)
         return _fvs_quad_M(mesh, cell_indices)
 
     def pushforward(

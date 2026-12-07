@@ -87,61 +87,10 @@ class FunctionSpace:
                 f"got '{el.name}'."
             )
 
-        # 3. IsoparametricMap high-order geometry consistency
-        if isinstance(gmap, IsoparametricMap) and gmap.use_geo_cells:
-            if mesh.geo_cells is None:
-                raise ValueError(
-                    f"IsoparametricMap(geo_element='{gmap.geo_element.name}', use_geo_cells=True) "
-                    "requires a curved mesh with `mesh.geo_cells`."
-                )
-            if mesh.geo_order != gmap.geo_element.degree:
-                raise ValueError(
-                    f"IsoparametricMap degree mismatch: geo_element '{gmap.geo_element.name}' has degree "
-                    f"{gmap.geo_element.degree}, but mesh has geo_order={mesh.geo_order}."
-                )
+        # 3 & 4. High-order / curved geometry map consistency & curved boundary degree verification
+        from fem.elements.base import validate_curved_geometry_map
 
-        # 4. BernadouCurvedMap mesh identity & exact curved boundary order correspondence
-        if isinstance(gmap, BernadouCurvedMap):
-            if gmap.mesh is not mesh:
-                raise ValueError(
-                    "BernadouCurvedMap was constructed for a different Mesh instance than the one passed to FunctionSpace."
-                )
-            supported = getattr(el, "supported_curved_degrees", None)
-            if supported is not None:
-                if len(supported) == 0:
-                    from fem.elements.registry import ELEMENTS
-
-                    companions = [
-                        cname
-                        for cname, cls in ELEMENTS.items()
-                        if cls.straight_companion is type(el)
-                        and gmap.degree in (getattr(cls, "supported_curved_degrees", None) or ())
-                    ]
-                    if not companions:
-                        companions = [cname for cname, cls in ELEMENTS.items() if cls.straight_companion is type(el)]
-                    hint = (
-                        f" Use {', '.join(repr(c) for c in companions)} instead."
-                        if companions
-                        else " This element only supports straight-edged meshes."
-                    )
-                    raise ValueError(
-                        f"Element '{el.name}' does not support curved BernadouCurvedMap(degree={gmap.degree}).{hint}"
-                    )
-                if gmap.degree not in supported:
-                    from fem.elements.registry import ELEMENTS
-
-                    alt = [
-                        cname
-                        for cname, cls in ELEMENTS.items()
-                        if el.straight_companion is not None
-                        and cls.straight_companion is el.straight_companion
-                        and gmap.degree in (getattr(cls, "supported_curved_degrees", None) or ())
-                    ]
-                    hint = f" Use {', '.join(repr(c) for c in alt)} for degree={gmap.degree}." if alt else ""
-                    raise ValueError(
-                        f"Curved boundary degree mismatch: element '{el.name}' supports BernadouCurvedMap "
-                        f"degree in {supported}, got degree={gmap.degree}.{hint}"
-                    )
+        validate_curved_geometry_map(el, gmap, mesh=mesh)
 
     @staticmethod
     def _default_geometry_map(mesh: Mesh, element: FiniteElement | None = None) -> GeometryMap:

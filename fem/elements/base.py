@@ -262,3 +262,116 @@ def solve_vandermonde_3d(exps: list[tuple[int, int, int]], functional_evals) -> 
         for j, v in enumerate(vals):
             V[i, j] = v
     return np.array(V.inv().evalf(30).tolist(), dtype=np.float64)
+
+
+def validate_curved_geometry_map(
+    element: FiniteElement, geometry_map, mesh=None, cell_indices: np.ndarray | None = None
+) -> None:
+    """Validate curved geometry-map type, mesh compatibility, and boundary polynomial degree for `element`.
+
+    Rules enforced:
+    - Straight/affine maps (`None`, `AffineMap`, `FVSDiagonalMap`, bilinear `Q1` with `degree == 1`) are
+      accepted by all matching cell-type elements (including curved elements on straight reference meshes).
+    - `IsoparametricMap` and `CubicHermiteBoundaryMap` validate mesh cell type / `geo_cells` consistency.
+    - `BernadouCurvedMap` must match the exact `mesh` instance and element `reference_cell`.
+    - Elements with `supported_curved_degrees == ()` (straight-only Hermite / C1 / C2 elements) reject any
+      curved map (`BernadouCurvedMap`, `CubicHermiteBoundaryMap`, or curved `IsoparametricMap` with degree > 1),
+      except when `cell_indices` is explicitly restricted to strictly straight interior cells of a mixed
+      `BernadouCurvedMap` mesh.
+    - Curved elements (`supported_curved_degrees` non-empty) require `BernadouCurvedMap` with
+      `degree in supported_curved_degrees` on any curved geometry (degree > 1).
+    """
+    if geometry_map is None or getattr(geometry_map, "is_affine", False):
+        return
+
+    from fem.reference.quadrature import geometry_map_degree
+    from fem.transforms.geometry import BernadouCurvedMap
+
+    if mesh is not None and hasattr(geometry_map, "validate_mesh"):
+        geometry_map.validate_mesh(mesh)
+
+    is_bernadou = isinstance(geometry_map, BernadouCurvedMap)
+    g_deg = geometry_map_degree(geometry_map)
+
+    if is_bernadou:
+        if mesh is not None and geometry_map.mesh is not mesh:
+            raise ValueError(
+                "BernadouCurvedMap was constructed for a different Mesh instance than the one passed to FunctionSpace."
+            )
+        if geometry_map.mesh.cell_type != element.reference_cell.name:
+            raise ValueError(
+                f"BernadouCurvedMap cell type mismatch: map is defined on '{geometry_map.mesh.cell_type}' mesh, "
+                f"but element '{element.name}' is defined on '{element.reference_cell.name}'."
+            )
+
+    supported = getattr(element, "supported_curved_degrees", None)
+    if supported is None:
+        return
+
+    if len(supported) == 0:
+        if is_bernadou and cell_indices is not None:
+            c_idx = np.asarray(cell_indices, dtype=np.int64)
+            if len(c_idx) == 0 or not bool(np.any(geometry_map.curved_cell_mask[c_idx])):
+                return
+        if is_bernadou or g_deg > 1:
+            from fem.elements.registry import ELEMENTS
+
+            companions = [
+                cname
+                for cname, cls in ELEMENTS.items()
+                if cls.straight_companion is type(element)
+                and (not is_bernadou or geometry_map.degree in (getattr(cls, "supported_curved_degrees", None) or ()))
+            ]
+            if not companions:
+                companions = [cname for cname, cls in ELEMENTS.items() if cls.straight_companion is type(element)]
+            if is_bernadou:
+                hint = (
+                    f" Use {', '.join(repr(c) for c in companions)} instead."
+                    if companions
+                    else " This element only supports straight-edged meshes."
+                )
+                raise ValueError(
+                    f"Element '{element.name}' does not support curved BernadouCurvedMap(degree={geometry_map.degree})."
+                    f"{hint}"
+                )
+            hint = (
+                f" Use {', '.join(repr(c) for c in companions)} with BernadouCurvedMap instead."
+                if companions
+                else " This element only supports straight-edged meshes."
+            )
+            raise ValueError(
+                f"Element '{element.name}' does not support curved {type(geometry_map).__name__} "
+                f"(degree={g_deg}).{hint}"
+            )
+        return
+
+    if is_bernadou:
+        if geometry_map.degree not in supported:
+            from fem.elements.registry import ELEMENTS
+
+            alt = [
+                cname
+                for cname, cls in ELEMENTS.items()
+                if element.straight_companion is not None
+                and cls.straight_companion is element.straight_companion
+                and geometry_map.degree in (getattr(cls, "supported_curved_degrees", None) or ())
+            ]
+            if alt:
+                hint = f" Use {', '.join(repr(c) for c in alt)} for degree={geometry_map.degree}."
+            elif len(supported) == 1:
+                hint = f" Use BernadouCurvedMap(degree={supported[0]}) instead."
+            else:
+                hint = f" Use BernadouCurvedMap with degree in {supported}."
+            req_str = f"degree={supported[0]}" if len(supported) == 1 else f"degree in {supported}"
+            raise ValueError(
+                f"Curved boundary degree mismatch: element '{element.name}' requires BernadouCurvedMap "
+                f"{req_str}, got degree={geometry_map.degree}.{hint}"
+            )
+        return
+
+    if g_deg > 1:
+        req_str = f"degree={supported[0]}" if len(supported) == 1 else f"degree in {supported}"
+        raise ValueError(
+            f"Curved element '{element.name}' requires BernadouCurvedMap({req_str}) on curved geometries, "
+            f"got {type(geometry_map).__name__} (degree={g_deg})."
+        )

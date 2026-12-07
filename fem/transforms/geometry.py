@@ -30,6 +30,7 @@ class GeometryMap(ABC):
     """Abstract mapping from reference cell coordinates to physical elements."""
 
     is_affine: bool = False
+    degree: int = 1
 
     @abstractmethod
     def evaluate(
@@ -47,6 +48,7 @@ class AffineMap(GeometryMap):
     """Exact affine mapping for triangles (2D) and tetrahedra (3D)."""
 
     is_affine = True
+    degree = 1
 
     def evaluate(
         self,
@@ -88,19 +90,33 @@ class IsoparametricMap(GeometryMap):
     """Isoparametric mapping using an arbitrary scalar Lagrange geometry element (e.g. Q1, curved P2/P3)."""
 
     def __init__(self, geo_element, use_geo_cells: bool = True) -> None:
+        deg = getattr(geo_element, "degree", None)
+        if isinstance(deg, bool) or not isinstance(deg, (int, np.integer)) or int(deg) < 1:
+            raise ValueError(
+                f"IsoparametricMap requires a geometry element with integer degree >= 1, "
+                f"got '{getattr(geo_element, 'name', type(geo_element).__name__)}' (degree={deg!r})."
+            )
+        if not use_geo_cells and int(deg) != 1:
+            raise ValueError(
+                f"IsoparametricMap(geo_element='{geo_element.name}', use_geo_cells=False) uses linear vertex "
+                f"connectivity `mesh.cells` and requires a degree-1 geometry element, got degree={int(deg)}."
+            )
         self.geo_element = geo_element
         self.use_geo_cells = use_geo_cells
         self.is_affine = False
 
-    def evaluate(
-        self,
-        mesh,
-        ref_pts: np.ndarray,
-        cell_indices: np.ndarray | None = None,
-        compute_hess: bool = False,
-        compute_d3: bool = False,
-    ) -> GeometryData:
-        ref_pts = np.asarray(ref_pts, dtype=np.float64)
+    @property
+    def degree(self) -> int:
+        return int(self.geo_element.degree)
+
+    def validate_mesh(self, mesh) -> None:
+        """Verify cell type, high-order `mesh.geo_cells`, and polynomial degree consistency."""
+        expected_cell = self.geo_element.reference_cell.name
+        if mesh.cell_type != expected_cell:
+            raise ValueError(
+                f"IsoparametricMap cell type mismatch: geo_element '{self.geo_element.name}' is defined on "
+                f"'{expected_cell}', but mesh has cell_type='{mesh.cell_type}'."
+            )
         if self.use_geo_cells:
             if mesh.geo_cells is None:
                 raise ValueError(
@@ -112,6 +128,24 @@ class IsoparametricMap(GeometryMap):
                     f"IsoparametricMap degree mismatch: geo_element '{self.geo_element.name}' has degree "
                     f"{self.geo_element.degree}, but mesh has geo_order={mesh.geo_order}."
                 )
+            if mesh.geo_cells.shape[1] != self.geo_element.n_dofs:
+                raise ValueError(
+                    f"IsoparametricMap node-count mismatch: geo_element '{self.geo_element.name}' expects "
+                    f"{self.geo_element.n_dofs} geometry nodes per cell, but mesh.geo_cells has "
+                    f"{mesh.geo_cells.shape[1]}."
+                )
+
+    def evaluate(
+        self,
+        mesh,
+        ref_pts: np.ndarray,
+        cell_indices: np.ndarray | None = None,
+        compute_hess: bool = False,
+        compute_d3: bool = False,
+    ) -> GeometryData:
+        ref_pts = np.asarray(ref_pts, dtype=np.float64)
+        self.validate_mesh(mesh)
+        if self.use_geo_cells:
             cells = mesh.geo_cells if cell_indices is None else mesh.geo_cells[cell_indices]
         else:
             cells = mesh.cells if cell_indices is None else mesh.cells[cell_indices]
@@ -173,6 +207,7 @@ class FVSDiagonalMap(GeometryMap):
     """Piecewise-affine 4-subtriangle diagonal-split map for Fraeijs de Veubeke-Sander (FVS) quads."""
 
     is_affine = False
+    degree = 1
 
     @staticmethod
     def subtriangle_jacobians(mesh, cell_indices: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
@@ -361,6 +396,8 @@ class CubicHermiteBoundaryMap(GeometryMap):
     boundary edges are all handled without element rotation or infinite loops.
     """
 
+    degree = 3
+
     def __init__(
         self,
         boundary_tangent_fn: Callable[[np.ndarray], np.ndarray] | None = None,
@@ -373,6 +410,12 @@ class CubicHermiteBoundaryMap(GeometryMap):
         self.boundary_normal_fn = boundary_normal_fn
         self.arc_scale = arc_scale
         self.is_affine = False
+
+    def validate_mesh(self, mesh) -> None:
+        if mesh.cell_type != "triangle":
+            raise ValueError(
+                f"CubicHermiteBoundaryMap only supports 2D triangular meshes, got cell_type='{mesh.cell_type}'."
+            )
 
     def _unit_tangents(self, pts: np.ndarray) -> np.ndarray:
         if self.boundary_tangent_fn is not None:
@@ -425,6 +468,7 @@ class CubicHermiteBoundaryMap(GeometryMap):
         compute_hess: bool = False,
         compute_d3: bool = False,
     ) -> GeometryData:
+        self.validate_mesh(mesh)
         ref_pts = np.asarray(ref_pts, dtype=np.float64)
         c_idx = np.arange(mesh.n_cells) if cell_indices is None else np.asarray(cell_indices)
         N, dN, ddN = _eval_cubic_hermite_10_ref(ref_pts, compute_hess=(compute_hess or compute_d3))
@@ -556,7 +600,7 @@ class BernadouCurvedMap(GeometryMap):
             if len(bad) > 0:
                 raise ValueError(
                     f"Cell {int(bad[0])} has {int(counts[bad[0]])} curved boundary edges. "
-                    "Bernadou curved C1 elements require at most 1 curved edge per triangle; "
+                    "Bernadou curved triangular maps require at most 1 curved edge per triangle; "
                     "call `split_double_boundary_cells(mesh)` first."
                 )
 

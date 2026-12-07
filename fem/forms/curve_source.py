@@ -129,16 +129,7 @@ class _BatchPointLocator:
                 ctrl = gmap.evaluate(mesh, sample_ref).phys_pts
             elif (not gmap.is_affine) and (mesh.cell_type == "quad"):
                 sample_ref = np.array(
-                    [
-                        [0.0, 0.0],
-                        [1.0, 0.0],
-                        [1.0, 1.0],
-                        [0.0, 1.0],
-                        [0.5, 0.0],
-                        [1.0, 0.5],
-                        [0.5, 1.0],
-                        [0.0, 0.5],
-                    ],
+                    [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0], [0.5, 0.0], [1.0, 0.5], [0.5, 1.0], [0.0, 0.5]],
                     dtype=np.float64,
                 )
                 ctrl = gmap.evaluate(mesh, sample_ref).phys_pts
@@ -334,9 +325,7 @@ def _macro_internal_segments_2d(mesh, el) -> tuple[np.ndarray, np.ndarray]:
     return np.concatenate(a_list, axis=0), np.concatenate(b_list, axis=0)
 
 
-def _split_segment_2d_exact(
-    p0: np.ndarray, p1: np.ndarray, seg_e0: np.ndarray, seg_e1: np.ndarray
-) -> np.ndarray:
+def _split_segment_2d_exact(p0: np.ndarray, p1: np.ndarray, seg_e0: np.ndarray, seg_e1: np.ndarray) -> np.ndarray:
     """Return sorted unique split parameters `t in [0, 1]` where straight segment `(p0, p1)` crosses edges."""
     d = p1 - p0
     d_len = float(np.linalg.norm(d))
@@ -390,10 +379,7 @@ def _split_segment_2d_exact(
 
 
 def _bisect_cell_crossings(
-    gamma: Callable,
-    t_knots: np.ndarray,
-    locator: _BatchPointLocator,
-    max_iters: int = 38,
+    gamma: Callable, t_knots: np.ndarray, locator: _BatchPointLocator, max_iters: int = 38
 ) -> np.ndarray:
     """Refine parameter knots `t_knots` by batched bisection at every mesh cell crossing."""
     t_span = float(t_knots[-1] - t_knots[0])
@@ -525,11 +511,11 @@ def _resolve_curve_deriv_spec(
     if isinstance(direction, str):
         key = direction.lower().strip()
         if key not in ("normal", "tangent"):
-            raise ValueError(
-                f"Unknown string direction '{direction}'. Use 'normal', 'tangent', or a {dim}D vector."
-            )
+            raise ValueError(f"Unknown string direction '{direction}'. Use 'normal', 'tangent', or a {dim}D vector.")
         if key == "normal" and dim != 2:
-            raise ValueError("direction='normal' along a 1D curve is only uniquely defined in 2D; pass an explicit 3D vector.")
+            raise ValueError(
+                "direction='normal' along a 1D curve is only uniquely defined in 2D; pass an explicit 3D vector."
+            )
         n = 1 if deriv_order is None else int(deriv_order)
         if isinstance(deriv_order, bool) or n < 0:
             raise ValueError(f"deriv_order must be an integer >= 0, got {deriv_order!r}.")
@@ -642,9 +628,7 @@ class CurveSourceLinearForm(LinearForm):
         if vertices is not None:
             verts = np.asarray(vertices, dtype=np.float64)
             if verts.ndim != 2 or verts.shape[0] < 2 or verts.shape[1] not in (2, 3):
-                raise ValueError(
-                    f"vertices must have shape (M, dim) with M >= 2 and dim in (2, 3), got {verts.shape}."
-                )
+                raise ValueError(f"vertices must have shape (M, dim) with M >= 2 and dim in (2, 3), got {verts.shape}.")
             if not np.all(np.isfinite(verts)):
                 raise ValueError("vertices contains NaN or Inf values.")
             if np.all(np.linalg.norm(np.diff(verts, axis=0), axis=1) <= 0.0):
@@ -684,7 +668,9 @@ class CurveSourceLinearForm(LinearForm):
         cls, p0: Sequence[float] | np.ndarray, p1: Sequence[float] | np.ndarray, g: ScalarOrFn = 1.0, **kwargs
     ) -> CurveSourceLinearForm:
         """Create a line-segment curve delta load from `p0` to `p1`."""
-        return cls(g=g, vertices=np.vstack([np.asarray(p0, dtype=np.float64), np.asarray(p1, dtype=np.float64)]), **kwargs)
+        return cls(
+            g=g, vertices=np.vstack([np.asarray(p0, dtype=np.float64), np.asarray(p1, dtype=np.float64)]), **kwargs
+        )
 
     @classmethod
     def from_polyline(

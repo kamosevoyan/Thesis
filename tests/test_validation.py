@@ -46,7 +46,7 @@ from fem.mesh import (
     structured_rectangle_tri,
 )
 from fem.reference.quadrature import gauss_legendre_1d, get_quadrature, recommended_quad_order, validate_quad_order
-from fem.transforms.geometry import AffineMap, IsoparametricMap
+from fem.transforms.geometry import AffineMap, CubicHermiteBoundaryMap, IsoparametricMap
 
 # ---------------------------------------------------------------------------
 # 1. Quadrature order validation & automatic curved defaults
@@ -109,23 +109,36 @@ def test_curved_boundary_degree_and_companion_checks():
     g5 = BernadouCurvedMap(m_tri, CircleBoundary(1.0), degree=5, tag="outer")
     g7 = BernadouCurvedMap(m_tri, CircleBoundary(1.0), degree=7, tag="outer")
 
-    # Curved triangle degree mismatches
-    with pytest.raises(ValueError, match="CurvedArgyrisP5"):
-        FunctionSpace(m_tri, create_element("CurvedArgyrisP3"), geometry_map=g5)
-    with pytest.raises(ValueError, match="CurvedArgyrisP3"):
-        FunctionSpace(m_tri, create_element("CurvedArgyrisP5"), geometry_map=g3)
-    with pytest.raises(ValueError, match="CurvedBellP5"):
-        FunctionSpace(m_tri, create_element("CurvedBellP3"), geometry_map=g5)
-    with pytest.raises(ValueError, match="CurvedZenisekP7"):
-        FunctionSpace(m_tri, create_element("CurvedZenisekP5"), geometry_map=g7)
-    with pytest.raises(ValueError, match="CurvedZenisekP5"):
-        FunctionSpace(m_tri, create_element("CurvedZenisekP7"), geometry_map=g5)
+    # Curved triangle degree mismatches (all 6 curved triangles vs degrees 3, 5, 7)
+    tri_expected = {
+        "CurvedArgyrisP3": (3, {5: "CurvedArgyrisP5", 7: "degree=3"}),
+        "CurvedArgyrisP5": (5, {3: "CurvedArgyrisP3", 7: "degree=5"}),
+        "CurvedBellP3": (3, {5: "CurvedBellP5", 7: "degree=3"}),
+        "CurvedBellP5": (5, {3: "CurvedBellP3", 7: "degree=5"}),
+        "CurvedZenisekP5": (5, {3: "degree=5", 7: "CurvedZenisekP7"}),
+        "CurvedZenisekP7": (7, {3: "degree=7", 5: "CurvedZenisekP5"}),
+    }
+    tri_maps = {3: g3, 5: g5, 7: g7}
+    for el_name, (ok_deg, bad_map) in tri_expected.items():
+        el = create_element(el_name)
+        assert el.geo_degree == ok_deg
+        assert FunctionSpace(m_tri, el, geometry_map=tri_maps[ok_deg]).n_dofs > 0
+        for bad_deg, pattern in bad_map.items():
+            with pytest.raises(ValueError, match=pattern):
+                FunctionSpace(m_tri, el, geometry_map=tri_maps[bad_deg])
+            with pytest.raises(ValueError, match=f"degree={ok_deg}"):
+                el.transform_matrix(m_tri, np.array([0]), geometry_map=tri_maps[bad_deg])
 
-    # Direct transform_matrix call also checks geometry degree mismatch
-    with pytest.raises(ValueError, match="degree=5"):
-        create_element("CurvedArgyrisP5").transform_matrix(m_tri, np.array([0]), geometry_map=g3)
-    with pytest.raises(ValueError, match="degree=7"):
-        create_element("CurvedZenisekP7").transform_matrix(m_tri, np.array([0]), geometry_map=g5)
+    # Curved factory geo_degree type & value validation
+    for family in ("CurvedArgyris", "CurvedBell", "CurvedZenisek"):
+        with pytest.raises(TypeError, match="integer"):
+            create_element(family, geo_degree=True)
+        with pytest.raises(TypeError, match="integer"):
+            create_element(family, geo_degree=5.0)
+        with pytest.raises(ValueError, match="geo_degree"):
+            create_element(family, geo_degree=4)
+    assert create_element("CurvedArgyris", geo_degree=np.int64(5)).name == "CurvedArgyrisP5"
+    assert create_element("CurvedZenisek", geo_degree=np.int64(7)).name == "CurvedZenisekP7"
 
     # Straight-only C1/C2 elements reject BernadouCurvedMap with curved companion hints
     with pytest.raises(ValueError, match="CurvedArgyrisP5"):
@@ -151,13 +164,59 @@ def test_curved_boundary_degree_and_companion_checks():
     with pytest.raises(ValueError, match="only supported on triangular"):
         BernadouCurvedMap(m_quad, CircleBoundary(1.0), degree=7, tag="outer")
 
+    gq3 = BernadouCurvedMap(m_quad, CircleBoundary(1.0), degree=3, tag="outer")
     gq5 = BernadouCurvedMap(m_quad, CircleBoundary(1.0), degree=5, tag="outer")
+
+    # C1 curved quads accept both degree=3 and degree=5
+    for el_name in ("CurvedCQ24", "CurvedCQ28", "CurvedBSQ3", "CurvedBSQ4", "CurvedBSQ5"):
+        el = create_element(el_name)
+        assert FunctionSpace(m_quad, el, geometry_map=gq3).n_dofs > 0
+        assert FunctionSpace(m_quad, el, geometry_map=gq5).n_dofs > 0
+
+    # C2 curved quads strictly require BernadouCurvedMap(degree=5) and reject degree=3
+    for el_name in ("CurvedC2Q60", "CurvedC2Q72", "CurvedKVQ7", "CurvedKVQ9"):
+        el = create_element(el_name)
+        assert el.geo_degree == 5
+        assert FunctionSpace(m_quad, el, geometry_map=gq5).n_dofs > 0
+        with pytest.raises(ValueError, match="degree=5"):
+            FunctionSpace(m_quad, el, geometry_map=gq3)
+        with pytest.raises(ValueError, match="degree=5"):
+            el.transform_matrix(m_quad, np.array([0]), geometry_map=gq3)
+
+    # Straight quad companions reject BernadouCurvedMap in FunctionSpace and on curved cells in transform_matrix
     with pytest.raises(ValueError, match="CurvedKVQ9"):
         FunctionSpace(m_quad, create_element("KVQ9"), geometry_map=gq5)
     with pytest.raises(ValueError, match="CurvedKVQ7"):
         FunctionSpace(m_quad, create_element("KVQ7"), geometry_map=gq5)
     with pytest.raises(ValueError, match="FVSDiagonalMap"):
         FunctionSpace(m_quad, create_element("C2FVS"), geometry_map=gq5)
+    cv_q = np.array([int(gq5.curved_cell_ids[0])], dtype=np.int64)
+    st_q = np.array([int(gq5.straight_cell_ids[0])], dtype=np.int64)
+    with pytest.raises(ValueError, match="CurvedCQ28"):
+        create_element("CQ28").transform_matrix(m_quad, cv_q, geometry_map=gq5)
+    assert create_element("CQ28").transform_matrix(m_quad, st_q, geometry_map=gq5).shape[0] == 1
+
+    # Non-Bernadou curved maps (IsoparametricMap P2, CubicHermiteBoundaryMap) rejected on curved & straight C1/C2
+    m_p2 = gmsh_disk(1.0, 0.5, order=2)
+    iso_p2 = IsoparametricMap(create_element("P2"), use_geo_cells=True)
+    ch_map = CubicHermiteBoundaryMap(boundary_tangent_fn=lambda p: np.stack([-p[:, 1], p[:, 0]], axis=1))
+    for el_name in ("CurvedArgyrisP5", "CurvedBellP3", "CurvedZenisekP7"):
+        el = create_element(el_name)
+        with pytest.raises(ValueError, match="requires BernadouCurvedMap"):
+            FunctionSpace(m_p2, el)  # default IsoparametricMap(P2)
+        with pytest.raises(ValueError, match="requires BernadouCurvedMap"):
+            FunctionSpace(m_tri, el, geometry_map=ch_map)
+        with pytest.raises(ValueError, match="requires BernadouCurvedMap"):
+            el.transform_matrix(m_p2, np.array([0]), geometry_map=iso_p2)
+    for el_name in ("Argyris", "Zenisek", "HCT", "C2HCT", "Hermite"):
+        with pytest.raises(ValueError, match="does not support curved"):
+            FunctionSpace(m_p2, create_element(el_name))
+        with pytest.raises(ValueError, match="does not support curved"):
+            FunctionSpace(m_tri, create_element(el_name), geometry_map=ch_map)
+
+    # General elements (P2, DG_P1, Morley) still accept high-order isoparametric maps
+    for el_name in ("P2", "DG_P1", "Morley"):
+        assert FunctionSpace(m_p2, create_element(el_name)).n_dofs > 0
 
     # Degenerate 180-degree double-boundary curved quad is rejected cleanly in BernadouCurvedMap.__init__
     m_ell_bad = gmsh_ellipse(rx=1.25, ry=0.85, mesh_size=0.45, to_quads=True)
@@ -200,6 +259,29 @@ def test_geometry_map_and_cartesian_rect_checks():
         FunctionSpace(
             m_p2, create_element("P3"), geometry_map=IsoparametricMap(create_element("P3"), use_geo_cells=True)
         )
+
+    # IsoparametricMap degree < 1, use_geo_cells=False with degree > 1, and cell-type mismatch checks
+    with pytest.raises(ValueError, match="degree >= 1"):
+        IsoparametricMap(create_element("DG_P0"))
+    with pytest.raises(ValueError, match="degree-1 geometry element"):
+        IsoparametricMap(create_element("P2"), use_geo_cells=False)
+    with pytest.raises(ValueError, match="cell type mismatch"):
+        FunctionSpace(
+            m_quad, create_element("Q1"), geometry_map=IsoparametricMap(create_element("P1"), use_geo_cells=False)
+        )
+    with pytest.raises(ValueError, match="triangular"):
+        FunctionSpace(
+            m_quad,
+            create_element("Q1"),
+            geometry_map=CubicHermiteBoundaryMap(boundary_tangent_fn=lambda p: np.stack([-p[:, 1], p[:, 0]], axis=1)),
+        )
+
+    # Consistent GeometryMap.degree across all built-in maps
+    assert AffineMap().degree == 1
+    assert FVSDiagonalMap().degree == 1
+    assert IsoparametricMap(create_element("Q1"), use_geo_cells=False).degree == 1
+    assert IsoparametricMap(create_element("P2"), use_geo_cells=True).degree == 2
+    assert CubicHermiteBoundaryMap(boundary_tangent_fn=lambda p: p).degree == 3
 
 
 # ---------------------------------------------------------------------------

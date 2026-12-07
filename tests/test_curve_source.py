@@ -95,7 +95,7 @@ def test_exact_oblique_segment_and_collinear_edge_integration(mesh_fn, el_name):
     # Choose polynomial strictly inside V: bilinear for Q1, cubic for HCT/FVS/P3/Argyris/BSQ5
     if el_name == "Q1":
         u_fn = lambda x, y: 1.5 - 2.0 * x + 0.7 * y + 1.2 * x * y
-        g_fn = lambda x, y: (1.0 + 0.5 * x - 0.3 * y)
+        g_fn = lambda x, y: 1.0 + 0.5 * x - 0.3 * y
     else:
         u_fn = lambda x, y: 1.0 + 2.0 * x - 1.5 * y + 0.8 * x**2 - 0.6 * x * y + 0.4 * y**2 + 0.3 * x**2 * y
         g_fn = lambda x, y: 1.0 + 0.4 * x * y
@@ -127,9 +127,7 @@ def test_exact_oblique_segment_and_collinear_edge_integration(mesh_fn, el_name):
         pa, pb = np.array([0.5, 0.1]), np.array([0.5, 0.9])
         b_col = assemble_vector(V, CurveSourceLinearForm.from_segment(pa, pb, g=g_fn))
         pts_c = pa[None, :] + q.points[:, 0:1] * (pb - pa)[None, :]
-        exact_c = float(
-            np.sum(q.weights * 0.8 * g_fn(pts_c[:, 0], pts_c[:, 1]) * u_fn(pts_c[:, 0], pts_c[:, 1]))
-        )
+        exact_c = float(np.sum(q.weights * 0.8 * g_fn(pts_c[:, 0], pts_c[:, 1]) * u_fn(pts_c[:, 0], pts_c[:, 1])))
         assert abs(float(b_col @ u_vec) - exact_c) < 1e-12
 
 
@@ -241,7 +239,9 @@ def test_curve_normal_and_directional_derivative_loads():
     # 4) Fixed directional derivative along a segment on Argyris
     b_dir = assemble_vector(
         V_arg,
-        CurveSourceLinearForm.from_segment(p0, p1, g=1.0, direction=(1.0, 2.0), deriv_order=2, normalize_direction=True),
+        CurveSourceLinearForm.from_segment(
+            p0, p1, g=1.0, direction=(1.0, 2.0), deriv_order=2, normalize_direction=True
+        ),
     )
     # unit d = (1, 2)/sqrt(5); d^T H d = (2*1 + 2*3*2 + (-4)*4)/5 = (2 + 12 - 16)/5 = -2/5
     assert abs(float(b_dir @ u_arg) - (-0.4 * seg_len)) < 1e-11
@@ -290,9 +290,7 @@ def test_poisson_disk_circular_ring_delta_exact_solution():
     """Solve -Delta u = delta_{r=R0} on unit disk (u=0 on r=1) and verify exact radial log solution."""
     R0 = 0.5
     u_exact = lambda x, y: np.where(
-        np.hypot(x, y) <= R0,
-        -R0 * np.log(R0),
-        -R0 * np.log(np.maximum(np.hypot(x, y), R0)),
+        np.hypot(x, y) <= R0, -R0 * np.log(R0), -R0 * np.log(np.maximum(np.hypot(x, y), R0))
     )
 
     errs = []
@@ -312,7 +310,9 @@ def test_poisson_disk_circular_ring_delta_exact_solution():
     # Also works cleanly with DGPoissonSIPGForm in assemble_system
     mesh_dg = gmsh_disk(1.0, 0.25)
     V_dg = FunctionSpace(mesh_dg, create_element("DG_P1"))
-    A_dg, b_dg = assemble_system(V_dg, DGPoissonSIPGForm(penalty=20.0), CurveSourceLinearForm.from_curve(CircleBoundary(R0)))
+    A_dg, b_dg = assemble_system(
+        V_dg, DGPoissonSIPGForm(penalty=20.0), CurveSourceLinearForm.from_curve(CircleBoundary(R0))
+    )
     u_dg = solve_linear(A_dg, b_dg)
     assert compute_errors(V_dg, u_dg, u_exact)["L2"] < 2.5e-2
 
@@ -345,9 +345,7 @@ def test_biharmonic_clamped_disk_ring_load_curved_c2():
         r = np.hypot(x, y)
         r_safe = np.maximum(r, R0)
         return np.where(
-            r <= R0,
-            A_c + B_c * r**2,
-            C_c + D_c * r**2 + E_c * np.log(r_safe) + F_c * (r_safe**2) * np.log(r_safe),
+            r <= R0, A_c + B_c * r**2, C_c + D_c * r**2 + E_c * np.log(r_safe) + F_c * (r_safe**2) * np.log(r_safe)
         )
 
     mesh = gmsh_disk(1.0, 0.35, to_quads=True)
@@ -420,9 +418,7 @@ def test_curve_source_error_handling_and_allow_outside():
 
     # With allow_outside=True, only the portion inside [0, 1]^2 (length 0.5) is integrated
     u_ones = np.ones(V.n_dofs)
-    b_clip = assemble_vector(
-        V, CurveSourceLinearForm.from_segment([0.5, 0.5], [1.5, 0.5], allow_outside=True)
-    )
+    b_clip = assemble_vector(V, CurveSourceLinearForm.from_segment([0.5, 0.5], [1.5, 0.5], allow_outside=True))
     assert abs(float(b_clip @ u_ones) - 0.5) < 1e-11
 
     # 3D mesh rejects tag mode and direction="normal"

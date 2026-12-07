@@ -452,10 +452,14 @@ class DirichletBC(BoundaryCondition):
     With ``method="auto"`` (default), automatically selects the simplest accurate variant:
     - Lagrange / Crouzeix-Raviart elements (no vertex derivative DOFs): strong scalar nodal
       elimination on boundary ``'u'`` DOFs.
-    - Hermite / C1 elements on straight axis-aligned boundaries with parallel adjacent edges
+    - Discontinuous DG elements (``DG_P1``, ``DG_P2``, ``DG_Q1``) and higher-order nonconforming
+      elements (``Morley`` when ``dof_types is None``): symmetric Nitsche enforcement
+      (``NitscheDirichletBC``, ``penalty=10.0``), or Courant penalty for piecewise-constant
+      ``DG_P0`` / ``DG_Q0``.
+    - Hermite / C1 / C2 elements on straight axis-aligned boundaries with parallel adjacent edges
       (e.g. rectangles, squares, L-shapes): strong tangential-derivative elimination
       (``PoissonHermiteBC`` with ``Q = None``, leaving the normal derivative free).
-    - Hermite / C1 elements on polygonal approximations of curved domains or angled/curved
+    - Hermite / C1 / C2 elements on polygonal approximations of curved domains or angled/curved
       boundaries: symmetric Nitsche enforcement (``NitscheDirichletBC``, ``penalty=4.0``).
 
     Explicit ``method`` choices:
@@ -529,6 +533,15 @@ class DirichletBC(BoundaryCondition):
 
         if eff_method == "auto" and space.element.dof_layout.discontinuous:
             eff_method = "nitsche" if space.element.degree >= 1 else "penalty"
+        elif (
+            eff_method == "auto" and dof_types is None and space.element.is_nonconforming and space.element.degree >= 2
+        ):
+            # Nonconforming elements like Morley (degree 2) have only vertex 'u' DOFs, so strong
+            # nodal elimination leaves quadratic edge bubbles unconstrained on boundary edges.
+            eff_method = "nitsche"
+
+        is_dg_or_nc = space.element.dof_layout.discontinuous or space.element.is_nonconforming
+        default_nitsche_pen = 10.0 if is_dg_or_nc else 4.0
 
         has_deriv_dofs = "ux" in space.element.dof_layout.vertex_dofs
         self._weak_impl = None
@@ -550,7 +563,7 @@ class DirichletBC(BoundaryCondition):
                 space,
                 value=value,
                 tag=tag,
-                penalty=4.0 if penalty is None else penalty,
+                penalty=default_nitsche_pen if penalty is None else penalty,
                 quad_order=quad_order,
                 symmetric=True,
                 **delta_kw,

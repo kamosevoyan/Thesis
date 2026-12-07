@@ -105,15 +105,20 @@ def test_robin_bc_2d_and_3d_patch_and_convergence():
     u_d = solve_linear(*rb_d.apply(A_d, b_d))
     assert compute_errors(V_p3, u_d, u_disk)["L2"] < 5e-4
 
-    # 4. DG_P1 with DGPoissonSIPGForm + RobinBC linear patch
+    # 4. DG_P1 with DGPoissonSIPGForm + CompositeBC (Dirichlet + Robin) linear patch
     u_lin = lambda x, y: 2.0 * x - 3.0 * y + 1.0
     V_dg = FunctionSpace(mesh3, create_element("DG_P1"))
-    dg_form = DGPoissonSIPGForm(
-        penalty=10.0, f=0.0, dirichlet_tags=("left", "bottom", "top"), neumann_tags=(), g_dirichlet=u_lin
+    A_dg, b_dg = assemble_system(V_dg, DGPoissonSIPGForm(penalty=10.0))
+    bc_dg = CompositeBC(
+        V_dg,
+        [
+            DirichletBC(V_dg, value=u_lin, tag="left"),
+            DirichletBC(V_dg, value=u_lin, tag="bottom"),
+            DirichletBC(V_dg, value=u_lin, tag="top"),
+            RobinBC(V_dg, alpha=2.0, value=lambda x, y: 2.0 + 2.0 * u_lin(x, y), tag="right"),
+        ],
     )
-    A_dg, b_dg = assemble_system(V_dg, dg_form)
-    rb_dg = RobinBC(V_dg, alpha=2.0, value=lambda x, y: 2.0 + 2.0 * u_lin(x, y), tag="right")
-    u_dg = solve_linear(*rb_dg.apply(A_dg, b_dg))
+    u_dg = bc_dg.recover(solve_linear(*bc_dg.apply(A_dg, b_dg)))
     assert compute_errors(V_dg, u_dg, u_lin)["L2"] < 1e-12
 
     # 5. 3D P1_3D linear patch with Robin on x1 and Dirichlet on other 5 faces

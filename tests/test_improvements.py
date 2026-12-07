@@ -290,17 +290,17 @@ def test_dg_sipg_cr_edge_length_robin_and_morley_convergence():
 
     # CR with RobinBC + length_measure='edge_length'
     V_cr = FunctionSpace(mesh, create_element("CR"))
-    dg_form = DGPoissonSIPGForm(
-        penalty=10.0,
-        f=0.0,
-        dirichlet_tags=("left", "bottom", "top"),
-        neumann_tags=(),
-        g_dirichlet=u_lin,
-        length_measure="edge_length",
+    A, b = assemble_system(V_cr, DGPoissonSIPGForm(penalty=10.0, length_measure="edge_length"))
+    bc_cr = CompositeBC(
+        V_cr,
+        [
+            DirichletBC(V_cr, value=u_lin, tag="left"),
+            DirichletBC(V_cr, value=u_lin, tag="bottom"),
+            DirichletBC(V_cr, value=u_lin, tag="top"),
+            RobinBC(V_cr, alpha=2.0, value=lambda x, y: 2.0 + 2.0 * u_lin(x, y), tag="right"),
+        ],
     )
-    A, b = assemble_system(V_cr, dg_form)
-    rb = RobinBC(V_cr, alpha=2.0, value=lambda x, y: 2.0 + 2.0 * u_lin(x, y), tag="right")
-    u_cr = solve_linear(*rb.apply(A, b))
+    u_cr = bc_cr.recover(solve_linear(*bc_cr.apply(A, b)))
     assert compute_errors(V_cr, u_cr, u_lin)["L2"] < 1e-12
 
     # Morley O(h^3) convergence on DGPoissonSIPGForm
@@ -311,16 +311,18 @@ def test_dg_sipg_cr_edge_length_robin_and_morley_convergence():
     def run_morley(h):
         n = int(round(1.0 / h))
         V = FunctionSpace(structured_rectangle_tri(n, n), create_element("Morley"))
-        fm = DGPoissonSIPGForm(
-            penalty=10.0,
-            f=f_rhs,
-            dirichlet_tags=("bottom", "top", "left"),
-            neumann_tags=("right",),
-            g_dirichlet=u_ex,
-            g_neumann=g_neu,
+        A_, b_ = assemble_system(V, DGPoissonSIPGForm(penalty=10.0), SourceLinearForm(f_rhs))
+        bc_m = CompositeBC(
+            V,
+            [
+                DirichletBC(V, value=u_ex, tag="bottom"),
+                DirichletBC(V, value=u_ex, tag="top"),
+                DirichletBC(V, value=u_ex, tag="left"),
+                NeumannBC(V, value=g_neu, tag="right"),
+            ],
         )
-        A_, b_ = assemble_system(V, fm)
-        return compute_errors(V, solve_linear(A_, b_), u_ex)
+        A_b, b_b = bc_m.apply(A_, b_)
+        return compute_errors(V, bc_m.recover(solve_linear(A_b, b_b)), u_ex)
 
     study = convergence_study([1 / 4, 1 / 8, 1 / 16], run_morley)
     assert study["rates"]["L2"][-1] >= 2.90

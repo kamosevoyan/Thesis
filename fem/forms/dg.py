@@ -45,30 +45,24 @@ def _facet_geometry_2d(
 
 
 class DGPoissonSIPGForm:
-    """Symmetric Interior Penalty Galerkin (SIPG) solver form for 2D triangular and quad Poisson problems."""
+    """BC-agnostic Symmetric Interior Penalty Galerkin (SIPG) Poisson form for 2D triangles and quads.
+
+    Assembles the volume stiffness and interior-facet consistency, symmetry, and penalty terms
+    for discontinuous (`DG_P1`, `DG_P2`, `DG_Q1`) or nonconforming (`CR`, `Morley`) elements.
+    Apply boundary conditions externally via `DirichletBC`, `NeumannBC`, `RobinBC`, or `CompositeBC`,
+    and load functionals via `SourceLinearForm` / `PointSourceLinearForm` / `CurveSourceLinearForm`
+    (or optional volume load `f`).
+    """
 
     required_deriv: int = 1
 
-    def __init__(
-        self,
-        penalty: float = 10.0,
-        f: ScalarOrFn = 0.0,
-        dirichlet_tags: tuple[str, ...] = ("boundary",),
-        neumann_tags: tuple[str, ...] = (),
-        g_dirichlet: ScalarOrFn = 0.0,
-        g_neumann: ScalarOrFn = 0.0,
-        length_measure: str = "inradius",
-    ) -> None:
+    def __init__(self, penalty: float = 10.0, f: ScalarOrFn = 0.0, length_measure: str = "inradius") -> None:
         if float(penalty) <= 0.0:
             raise ValueError(f"DGPoissonSIPGForm penalty must be > 0, got {penalty}.")
         if length_measure not in ("inradius", "edge_length"):
             raise ValueError(f"Unknown length_measure '{length_measure}'. Use 'inradius' or 'edge_length'.")
         self.penalty = float(penalty)
         self.f = f
-        self.dirichlet_tags = tuple(dirichlet_tags)
-        self.neumann_tags = tuple(neumann_tags)
-        self.g_dirichlet = g_dirichlet
-        self.g_neumann = g_neumann
         self.length_measure = length_measure
 
     def assemble(self, space, quad_order: int | None = None) -> tuple[csc_matrix, np.ndarray]:
@@ -79,16 +73,13 @@ class DGPoissonSIPGForm:
         if not (el.dof_layout.discontinuous or el.is_nonconforming):
             raise ValueError(
                 f"DGPoissonSIPGForm requires a discontinuous or nonconforming element "
-                f"(e.g. 'DG_P1', 'DG_P2', 'CR', 'Morley'), got '{el.name}'."
+                f"(e.g. 'DG_P1', 'DG_P2', 'DG_Q1', 'CR', 'Morley'), got '{el.name}'."
             )
         if el.degree < 1:
             raise ValueError(
                 f"DGPoissonSIPGForm requires element degree >= 1 (got '{el.name}' with degree={el.degree}); "
                 "use 'DGPoissonRDGP0Form' for piecewise-constant DG elements."
             )
-        for tag in (*self.dirichlet_tags, *self.neumann_tags):
-            if tag not in mesh.facet_tags:
-                raise KeyError(f"Unknown boundary tag '{tag}' in DGPoissonSIPGForm. Available: {list(mesh.facet_tags)}")
 
         is_affine = space.geometry_map.is_affine
         q_order = (
@@ -219,80 +210,6 @@ class DGPoissonSIPGForm:
                 rows_list.append(np.repeat(r_d, n_loc, axis=1).ravel())
                 cols_list.append(np.tile(c_d, (1, n_loc)).ravel())
                 vals_list.append(blk.ravel())
-
-        # 3. Dirichlet boundary facets
-        dir_mask = np.zeros(mesh.n_edges, dtype=bool)
-        for tag in self.dirichlet_tags:
-            if tag not in mesh.facet_tags:
-                raise KeyError(f"Unknown Dirichlet facet tag '{tag}'.")
-            dir_mask |= mesh.facet_tags[tag] & mesh.is_boundary_edge
-        dir_edges = np.where(dir_mask)[0]
-
-        if len(dir_edges) > 0:
-            cp = mesh.edge_to_cells[dir_edges, 0]
-            lep = mesh.edge_local_idx[dir_edges, 0]
-            chord_normals = mesh.facet_outward_normals[dir_edges]
-            chord_lengths = mesh.edge_lengths[dir_edges]
-
-            for le in range(n_le):
-                m = lep == le
-                if not np.any(m):
-                    continue
-                c_sub = cp[m]
-                ref_s = ref_cell.edge_map(le, s)
-                geom_b = space.geometry_map.evaluate(mesh, ref_s, c_sub)
-                tab_b = el.tabulate(ref_s, max_deriv=1)
-                bb = el.pushforward(tab_b, geom_b, mesh, c_sub, is_affine=is_affine, geometry_map=space.geometry_map)
-                n_sub, wm, arc_sub = _facet_geometry_2d(
-                    geom_b, le, ref_cell, chord_normals[m], chord_lengths[m], w1d, is_affine
-                )
-                hm = inradii[c_sub] if inradii is not None else arc_sub
-                pm = self.penalty / hm
-
-                vb = bb.values
-                dnb = np.einsum("eqia,eqa->eqi", bb.grads, n_sub)
-
-                K_dir = (
-                    -np.einsum("eqi,eqj,eq->eij", dnb, vb, wm)
-                    - np.einsum("eqi,eqj,eq->eij", vb, dnb, wm)
-                    + pm[:, None, None] * np.einsum("eqi,eqj,eq->eij", vb, vb, wm)
-                )
-                g_vals = eval_scalar_field(self.g_dirichlet, geom_b.phys_pts)
-                b_dir = -np.einsum("eq,eqi,eq->ei", g_vals, dnb, wm) + pm[:, None] * np.einsum(
-                    "eq,eqi,eq->ei", g_vals, vb, wm
-                )
-                d_sub = cdofs[c_sub]
-                rows_list.append(np.repeat(d_sub, n_loc, axis=1).ravel())
-                cols_list.append(np.tile(d_sub, (1, n_loc)).ravel())
-                vals_list.append(K_dir.ravel())
-                np.add.at(b, d_sub.ravel(), b_dir.ravel())
-
-        # 4. Neumann boundary facets
-        neu_mask = np.zeros(mesh.n_edges, dtype=bool)
-        for tag in self.neumann_tags:
-            if tag not in mesh.facet_tags:
-                raise KeyError(f"Unknown Neumann facet tag '{tag}'.")
-            neu_mask |= mesh.facet_tags[tag] & mesh.is_boundary_edge
-        neu_edges = np.where(neu_mask)[0]
-
-        if len(neu_edges) > 0:
-            cp = mesh.edge_to_cells[neu_edges, 0]
-            lep = mesh.edge_local_idx[neu_edges, 0]
-            chord_normals = mesh.facet_outward_normals[neu_edges]
-            chord_lengths = mesh.edge_lengths[neu_edges]
-            for le in range(n_le):
-                m = lep == le
-                if not np.any(m):
-                    continue
-                c_sub = cp[m]
-                ref_s = ref_cell.edge_map(le, s)
-                geom_b = space.geometry_map.evaluate(mesh, ref_s, c_sub)
-                tab_b = el.tabulate(ref_s, max_deriv=0)
-                bb = el.pushforward(tab_b, geom_b, mesh, c_sub, is_affine=is_affine, geometry_map=space.geometry_map)
-                _, wm, _ = _facet_geometry_2d(geom_b, le, ref_cell, chord_normals[m], chord_lengths[m], w1d, is_affine)
-                gn_vals = eval_scalar_field(self.g_neumann, geom_b.phys_pts)
-                b_neu = np.einsum("eq,eqi,eq->ei", gn_vals, bb.values, wm)
-                np.add.at(b, cdofs[c_sub].ravel(), b_neu.ravel())
 
         A = csc_matrix(
             (np.concatenate(vals_list), (np.concatenate(rows_list), np.concatenate(cols_list))),

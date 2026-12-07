@@ -307,13 +307,14 @@ def test_poisson_disk_circular_ring_delta_exact_solution():
     assert errs[-1] < 3.5e-3
     assert errs[-1] < errs[0] * 0.55
 
-    # Also works cleanly with DGPoissonSIPGForm in assemble_system
+    # Also works cleanly with BC-agnostic DGPoissonSIPGForm + DirichletBC in assemble_system
     mesh_dg = gmsh_disk(1.0, 0.25)
     V_dg = FunctionSpace(mesh_dg, create_element("DG_P1"))
     A_dg, b_dg = assemble_system(
         V_dg, DGPoissonSIPGForm(penalty=20.0), CurveSourceLinearForm.from_curve(CircleBoundary(R0))
     )
-    u_dg = solve_linear(A_dg, b_dg)
+    bc_dg = DirichletBC(V_dg, 0.0)
+    u_dg = bc_dg.recover(solve_linear(*bc_dg.apply(A_dg, b_dg)))
     assert compute_errors(V_dg, u_dg, u_exact)["L2"] < 2.5e-2
 
 

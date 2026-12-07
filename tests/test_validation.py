@@ -329,10 +329,18 @@ def test_element_form_correspondence_checks():
         DGPoissonSIPGForm(penalty=0.0)
     with pytest.raises(ValueError, match="penalty"):
         DGPoissonRDGP0Form(penalty=-5.0)
-    with pytest.raises(KeyError, match="no_such_tag"):
-        assemble_system(
-            FunctionSpace(m_tri, create_element("DG_P1")), DGPoissonSIPGForm(dirichlet_tags=("no_such_tag",))
-        )
+    # DGPoissonSIPGForm is BC-agnostic: rejects removed built-in BC kwargs and leaves constant kernel
+    with pytest.raises(TypeError):
+        DGPoissonSIPGForm(dirichlet_tags=("boundary",))  # type: ignore[call-arg]
+    V_dg1 = FunctionSpace(m_tri, create_element("DG_P1"))
+    A_dg_raw, b_dg_raw = assemble_system(V_dg1, DGPoissonSIPGForm())
+    assert np.linalg.norm(A_dg_raw @ np.ones(V_dg1.n_dofs)) < 1e-11
+    assert np.linalg.norm(b_dg_raw) == 0.0
+
+    # DirichletBC(method="auto") selects Nitsche for Morley, while SimplySupportedBC preserves strong vertex 'u'
+    V_mor = FunctionSpace(m_tri, create_element("Morley"))
+    assert DirichletBC(V_mor, 0.0, method="auto")._is_weak
+    assert not SimplySupportedBC(V_mor, 0.0)._is_weak
 
 
 def test_bc_element_correspondence_checks():

@@ -7,8 +7,11 @@ import pytest
 from scipy.spatial import Delaunay
 
 from fem import (
+    CompositeBC,
     DGPoissonSIPGForm,
+    DirichletBC,
     FunctionSpace,
+    NeumannBC,
     PointSourceLinearForm,
     SourceLinearForm,
     assemble_system,
@@ -100,9 +103,10 @@ def test_dg_sipg_curved_disk_convergence(element_name: str, min_rate: float):
     for nr in (2, 4):
         mesh = _make_curved_disk(n_rings=nr, n_sec=8)
         V = FunctionSpace(mesh, create_element(element_name))
-        dg_form = DGPoissonSIPGForm(penalty=10.0, f=1.0, dirichlet_tags=("boundary",), g_dirichlet=0.0)
-        A, b = assemble_system(V, dg_form)
-        u_h = solve_linear(A, b)
+        A, b = assemble_system(V, DGPoissonSIPGForm(penalty=10.0), SourceLinearForm(1.0))
+        bc = DirichletBC(V, 0.0, method="auto")
+        A_bc, b_bc = bc.apply(A, b)
+        u_h = bc.recover(solve_linear(A_bc, b_bc))
         errs.append(compute_errors(V, u_h, u_exact, grad_exact)["L2"])
 
     rate = np.log2(errs[0] / errs[1])
@@ -110,7 +114,7 @@ def test_dg_sipg_curved_disk_convergence(element_name: str, min_rate: float):
 
 
 def test_dg_sipg_curved_mixed_neumann_accuracy():
-    """Curved Neumann and Dirichlet facets in DGPoissonSIPGForm stay accurate on order=2 disks."""
+    """Curved Neumann and Dirichlet facets via external CompositeBC stay accurate on order=2 disks."""
     mesh = _make_curved_disk(n_rings=2, n_sec=8)
     bdry_edges = np.where(mesh.is_boundary_edge)[0]
     mids_x = 0.5 * (mesh.points[mesh.edges[bdry_edges, 0], 0] + mesh.points[mesh.edges[bdry_edges, 1], 0])
@@ -123,16 +127,10 @@ def test_dg_sipg_curved_mixed_neumann_accuracy():
     g_neu = lambda x, y: 2.0 * x - 3.0 * y
 
     V = FunctionSpace(mesh, create_element("Morley"))
-    dg_form = DGPoissonSIPGForm(
-        penalty=10.0,
-        f=0.0,
-        dirichlet_tags=("dir_half",),
-        neumann_tags=("neu_half",),
-        g_dirichlet=u_lin,
-        g_neumann=g_neu,
-    )
-    A, b = assemble_system(V, dg_form)
-    u_h = solve_linear(A, b)
+    A, b = assemble_system(V, DGPoissonSIPGForm(penalty=10.0))
+    bc = CompositeBC(V, [DirichletBC(V, u_lin, tag="dir_half"), NeumannBC(V, g_neu, tag="neu_half")])
+    A_bc, b_bc = bc.apply(A, b)
+    u_h = bc.recover(solve_linear(A_bc, b_bc))
     err = compute_errors(V, u_h, u_lin)["L2"]
     assert err < 2e-4
 
@@ -142,7 +140,7 @@ def test_dg_sipg_assemble_system_accepts_linear_forms(element_name: str):
     """assemble_system(V, dg_form, linear_form) adds PointSourceLinearForm and SourceLinearForm to b."""
     mesh = structured_rectangle_tri(6, 6)
     V = FunctionSpace(mesh, create_element(element_name))
-    dg_form = DGPoissonSIPGForm(penalty=10.0, f=0.0, dirichlet_tags=("boundary",), g_dirichlet=0.0)
+    dg_form = DGPoissonSIPGForm(penalty=10.0, f=0.0)
     pt_lf = PointSourceLinearForm([0.5, 0.5], weights=2.5)
 
     A1, b1 = assemble_system(V, dg_form, pt_lf)
@@ -154,7 +152,7 @@ def test_dg_sipg_assemble_system_accepts_linear_forms(element_name: str):
 
     # Also verify combined [SourceLinearForm, PointSourceLinearForm]
     _, b_comb = assemble_system(V, dg_form, [SourceLinearForm(1.0), pt_lf])
-    dg_f1 = DGPoissonSIPGForm(penalty=10.0, f=1.0, dirichlet_tags=("boundary",), g_dirichlet=0.0)
+    dg_f1 = DGPoissonSIPGForm(penalty=10.0, f=1.0)
     _, b_ref = assemble_system(V, dg_f1)
     pt_lf.assemble(V, b_ref)
     assert np.allclose(b_comb, b_ref)

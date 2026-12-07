@@ -43,7 +43,7 @@ def _eval_poly_dofs_2d(poly_expr, vars_xy, space):
     for d in range(space.n_dofs):
         px, py = space.dof_coords[d]
         dt = str(space.dof_types[d])
-        if dt in ("u", "u_1/3", "u_2/3", "u_center", "u0", "u1", "u2") or dt.startswith("u_"):
+        if dt in ("u", "u_1/3", "u_2/3", "u_center", "u0", "u1", "u2", "u3") or dt.startswith("u_"):
             u[d] = float(f(px, py))
         elif dt.startswith("u") and set(dt[1:]) <= {"x", "y"}:
             fn = deriv_cache.get(dt)
@@ -72,6 +72,8 @@ def test_registry_contains_all_elements():
         "P2",
         "P3",
         "Q1",
+        "DG_Q0",
+        "DG_Q1",
         "P1_3D",
         "DG_P1",
         "CR",
@@ -166,19 +168,38 @@ def test_triangle_polynomial_reproduction_ccw_and_cw(name, max_poly_deg, cw_seco
 
 
 def test_quad_and_3d_polynomial_reproduction():
-    # Q1 on skewed quad reproduces P1 (1, x, y)
+    # Q1 and DG_Q1 on skewed quad reproduce P1 (1, x, y); DG_Q1 on rectangle reproduces full Q1 (1, x, y, xy)
     mesh_q = _skewed_quad_mesh()
-    Vq = FunctionSpace(mesh_q, create_element("Q1"))
     x, y = sp.symbols("x y")
     poly1 = 1.2 - 0.5 * x + 0.8 * y
-    u_q = _eval_poly_dofs_2d(poly1, (x, y), Vq)
     qr = quad_quadrature(4)
-    geom_q = Vq.geometry_map.evaluate(mesh_q, qr.points)
-    tab_q = Vq.element.tabulate(qr.points, max_deriv=1)
-    bq = Vq.element.pushforward(tab_q, geom_q, mesh_q, np.array([0]), is_affine=False)
-    vals_q = np.einsum("ci,cqi->cq", u_q[Vq.cell_dofs], bq.values)
-    f_q = sp.lambdify((x, y), poly1, "numpy")(geom_q.phys_pts[..., 0], geom_q.phys_pts[..., 1])
-    assert np.max(np.abs(vals_q - f_q)) < 1e-12
+    for q_name in ("Q1", "DG_Q1"):
+        Vq = FunctionSpace(mesh_q, create_element(q_name))
+        u_q = _eval_poly_dofs_2d(poly1, (x, y), Vq)
+        geom_q = Vq.geometry_map.evaluate(mesh_q, qr.points)
+        tab_q = Vq.element.tabulate(qr.points, max_deriv=1)
+        bq = Vq.element.pushforward(tab_q, geom_q, mesh_q, np.array([0]), is_affine=False)
+        vals_q = np.einsum("ci,cqi->cq", u_q[Vq.cell_dofs], bq.values)
+        grads_q = np.einsum("ci,cqia->cqa", u_q[Vq.cell_dofs], bq.grads)
+        f_q = sp.lambdify((x, y), poly1, "numpy")(geom_q.phys_pts[..., 0], geom_q.phys_pts[..., 1])
+        assert np.max(np.abs(vals_q - f_q)) < 1e-12
+        assert np.max(np.abs(grads_q[..., 0] - (-0.5))) < 1e-12
+        assert np.max(np.abs(grads_q[..., 1] - 0.8)) < 1e-12
+
+    mesh_r_dg = structured_rectangle_quad(2, 2, (0.2, 1.5), (-0.3, 0.9))
+    V_dgq1 = FunctionSpace(mesh_r_dg, create_element("DG_Q1"))
+    assert V_dgq1.n_dofs == 4 * mesh_r_dg.n_cells
+    poly_q1 = 0.7 - 0.4 * x + 1.1 * y + 0.9 * x * y
+    u_dgq1 = _eval_poly_dofs_2d(poly_q1, (x, y), V_dgq1)
+    geom_dgq1 = V_dgq1.geometry_map.evaluate(mesh_r_dg, qr.points)
+    tab_dgq1 = V_dgq1.element.tabulate(qr.points, max_deriv=1)
+    b_dgq1 = V_dgq1.element.pushforward(tab_dgq1, geom_dgq1, mesh_r_dg, np.arange(mesh_r_dg.n_cells), is_affine=False)
+    vals_dgq1 = np.einsum("ci,cqi->cq", u_dgq1[V_dgq1.cell_dofs], b_dgq1.values)
+    grads_dgq1 = np.einsum("ci,cqia->cqa", u_dgq1[V_dgq1.cell_dofs], b_dgq1.grads)
+    px, py = geom_dgq1.phys_pts[..., 0], geom_dgq1.phys_pts[..., 1]
+    assert np.max(np.abs(vals_dgq1 - sp.lambdify((x, y), poly_q1, "numpy")(px, py))) < 1e-12
+    assert np.max(np.abs(grads_dgq1[..., 0] - sp.lambdify((x, y), poly_q1.diff(x), "numpy")(px, py))) < 1e-12
+    assert np.max(np.abs(grads_dgq1[..., 1] - sp.lambdify((x, y), poly_q1.diff(y), "numpy")(px, py))) < 1e-12
 
     # BicubicHermite on rectangular mesh reproduces full Q3 (x^3 y^3)
     mesh_r = structured_rectangle_quad(2, 2, (0.2, 1.5), (-0.3, 0.9))

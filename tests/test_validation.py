@@ -300,7 +300,7 @@ def test_element_form_correspondence_checks():
         V = FunctionSpace(m_tri, create_element(el_name))
         with pytest.raises(ValueError, match="H2-compatible"):
             assemble_matrix(V, BiharmonicForm())
-    for el_name in ("Q1", "DG_Q0"):
+    for el_name in ("Q1", "DG_Q0", "DG_Q1"):
         V = FunctionSpace(m_quad, create_element(el_name))
         with pytest.raises(ValueError, match="H2-compatible"):
             assemble_matrix(V, BiharmonicForm())
@@ -314,15 +314,20 @@ def test_element_form_correspondence_checks():
         assemble_matrix(FunctionSpace(m_quad, create_element("DG_Q0")), PoissonForm())
     with pytest.raises(ValueError, match="DGPoissonSIPGForm"):
         assemble_matrix(FunctionSpace(m_tri, create_element("DG_P1")), PoissonForm())
+    with pytest.raises(ValueError, match="DGPoissonSIPGForm"):
+        assemble_matrix(FunctionSpace(m_quad, create_element("DG_Q1")), PoissonForm())
 
     # MassForm IS valid on all DG elements, and PoissonForm IS valid on CR and Morley
     assert assemble_matrix(FunctionSpace(m_tri, create_element("DG_P0")), MassForm()).shape[0] == m_tri.n_cells
+    assert assemble_matrix(FunctionSpace(m_quad, create_element("DG_Q1")), MassForm()).shape[0] == 4 * m_quad.n_cells
     assert assemble_matrix(FunctionSpace(m_tri, create_element("CR")), PoissonForm()).shape[0] > 0
     assert assemble_matrix(FunctionSpace(m_tri, create_element("Morley")), BiharmonicForm()).shape[0] > 0
 
     # DG form checks
     with pytest.raises(ValueError, match="DGPoissonRDGP0Form"):
         assemble_system(FunctionSpace(m_tri, create_element("DG_P0")), DGPoissonSIPGForm())
+    with pytest.raises(ValueError, match="degree=0"):
+        assemble_system(FunctionSpace(m_quad, create_element("DG_Q1")), DGPoissonRDGP0Form())
     with pytest.raises(ValueError, match="discontinuous or nonconforming"):
         assemble_system(FunctionSpace(m_tri, create_element("P1")), DGPoissonSIPGForm())
     with pytest.raises(ValueError, match="penalty"):
@@ -350,11 +355,15 @@ def test_bc_element_correspondence_checks():
     V_dg = FunctionSpace(m_tri, create_element("DG_P1"))
     V_arg = FunctionSpace(m_tri, create_element("Argyris"))
 
-    # Strong / nodal DirichletBC rejected on discontinuous DG elements
+    # Strong / nodal DirichletBC rejected on discontinuous DG elements; auto selects Nitsche for DG_Q1
     with pytest.raises(ValueError, match="discontinuous"):
         DirichletBC(V_dg, 0.0, method="strong")
     with pytest.raises(ValueError, match="discontinuous"):
         DirichletBC(V_dg, 0.0, method="nodal")
+    V_dgq1 = FunctionSpace(structured_rectangle_quad(2, 2), create_element("DG_Q1"))
+    with pytest.raises(ValueError, match="discontinuous"):
+        DirichletBC(V_dgq1, 0.0, method="strong")
+    assert DirichletBC(V_dgq1, 0.0, method="auto")._is_weak
 
     # 4th-order plate BCs rejected on C0 / DG elements
     for bc_cls in (ClampedBC, SimplySupportedBC, BendingMomentBC, NitscheNormalSlopeBC, PlateRobinBC):

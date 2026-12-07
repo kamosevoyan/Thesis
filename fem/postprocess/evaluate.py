@@ -272,7 +272,12 @@ def compute_errors(
     l2_err = float(np.sqrt(l2_sq))
 
     # Nodal Linf error on scalar 'u' DOFs
-    u_mask = np.array([dt == "u" or str(dt).startswith("u_") or dt in ("u0", "u1", "u2") for dt in space.dof_types])
+    u_mask = np.array(
+        [
+            dt == "u" or str(dt).startswith("u_") or (len(str(dt)) >= 2 and str(dt)[0] == "u" and str(dt)[1:].isdigit())
+            for dt in space.dof_types
+        ]
+    )
     if np.any(u_mask):
         pts_u = space.dof_coords[u_mask]
         u_ex_nodal = np.asarray(u_exact(*[pts_u[:, d] for d in range(mesh.dim)]), dtype=np.float64)

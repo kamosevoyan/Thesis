@@ -29,7 +29,7 @@ from functools import lru_cache
 import mpmath as mp
 import numpy as np
 
-from fem.elements.base import DofLayout, FiniteElement, PhysicalBasis, Tabulation
+from fem.elements.base import DofLayout, FiniteElement, PhysicalBasis, Tabulation, validate_curved_geometry_map
 from fem.elements.c1_quad import _FVS_DL_DXI, _ensure_bilinear_hess
 from fem.elements.c2_elements import (
     _C3_VERTEX_DOFS,
@@ -358,6 +358,7 @@ class BiquinticHermiteQuad(_BaseTensorRectC2Quad):
     dof_layout = DofLayout(vertex_dofs=_BIQUINTIC_VERTEX_DOFS)
 
     def transform_matrix(self, mesh, cell_indices: np.ndarray, geometry_map=None) -> np.ndarray:
+        validate_curved_geometry_map(self, geometry_map, mesh=mesh, cell_indices=cell_indices)
         return _biquintic_hermite_M(mesh, cell_indices)
 
 
@@ -378,6 +379,7 @@ class FerreiraBittencourtQ6(_BaseTensorRectC2Quad):
     )
 
     def transform_matrix(self, mesh, cell_indices: np.ndarray, geometry_map=None) -> np.ndarray:
+        validate_curved_geometry_map(self, geometry_map, mesh=mesh, cell_indices=cell_indices)
         return _ferreira_bittencourt_q6_M(mesh, cell_indices)
 
 
@@ -646,6 +648,7 @@ class _BaseBilinearC2Quad(FiniteElement):
         return _tensor_product_from_1d_d3(b1_0, b1_1, b1_2, b1_3, b2_0, b2_1, b2_2, b2_3, max_deriv)
 
     def transform_matrix(self, mesh, cell_indices: np.ndarray, geometry_map=None) -> np.ndarray:
+        validate_curved_geometry_map(self, geometry_map, mesh=mesh, cell_indices=cell_indices)
         return _c2_quad_bilinear_M(
             mesh, cell_indices, with_edge_dofs=self.with_edge_dofs, with_interior_bubbles=self.with_interior_bubbles
         )
@@ -1214,11 +1217,13 @@ class _BaseCurvedC2Quad(_BaseBilinearC2Quad):
     """Base class for curved C2-compatible quadrilaterals on BernadouCurvedMap (degree=5 -> B17 x B17)."""
 
     ref_deg = 17
+    geo_degree = 5
     uses_geometry_map_in_transform = True
-    supported_curved_degrees = (3, 5)
+    supported_curved_degrees = (5,)
     default_quad_order = 26
 
     def transform_matrix(self, mesh, cell_indices: np.ndarray, geometry_map=None) -> np.ndarray:
+        validate_curved_geometry_map(self, geometry_map, mesh=mesh, cell_indices=cell_indices)
         return _c2_quad_curved_M(
             mesh,
             cell_indices,
@@ -1629,6 +1634,7 @@ class C2FVSQuad(FiniteElement):
         return Tabulation(values=vals, grads=grads, hess=hess, d3=d3)
 
     def transform_matrix(self, mesh, cell_indices: np.ndarray, geometry_map=None) -> np.ndarray:
+        validate_curved_geometry_map(self, geometry_map, mesh=mesh, cell_indices=cell_indices)
         return _c2fvs_quad_M(mesh, cell_indices)
 
     def pushforward(
@@ -2368,6 +2374,7 @@ class KaplVitrihQ7(_BaseMacroBsplineC2Quad):
     default_quad_order = 14
 
     def transform_matrix(self, mesh, cell_indices: np.ndarray, geometry_map=None) -> np.ndarray:
+        validate_curved_geometry_map(self, geometry_map, mesh=mesh, cell_indices=cell_indices)
         return _kvq7_bilinear_M(mesh, cell_indices)
 
 
@@ -2376,10 +2383,12 @@ class CurvedKaplVitrihQ7(_BaseMacroBsplineC2Quad):
 
     name = "CurvedKVQ7"
     straight_companion = KaplVitrihQ7
+    geo_degree = 5
     uses_geometry_map_in_transform = True
-    supported_curved_degrees = (3, 5)
+    supported_curved_degrees = (5,)
     ref_deg = 15
     default_quad_order = 20
 
     def transform_matrix(self, mesh, cell_indices: np.ndarray, geometry_map=None) -> np.ndarray:
+        validate_curved_geometry_map(self, geometry_map, mesh=mesh, cell_indices=cell_indices)
         return _kvq7_curved_M(mesh, cell_indices, geometry_map=geometry_map)

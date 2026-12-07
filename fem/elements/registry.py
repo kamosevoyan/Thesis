@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import numbers
+
 from fem.elements.base import FiniteElement
 from fem.elements.c1_curved import CurvedArgyrisP3, CurvedArgyrisP5, CurvedBellP3, CurvedBellP5, FullHepticP7
 from fem.elements.c1_elements import ArgyrisP5, BellP5, HCTMacroCubic, ReducedHCTMacroCubic
@@ -119,15 +121,23 @@ def create_element(name: str, **kwargs) -> FiniteElement:
     """Instantiate a finite element by canonical registry name."""
     if name in ("CurvedArgyris", "CurvedBell"):
         geo_degree = kwargs.pop("geo_degree", 5)
-        if geo_degree not in (3, 5):
-            raise ValueError(f"Curved C1 element `geo_degree` must be 3 or 5, got {geo_degree}.")
-        cls_name = f"{name}P{geo_degree}"
+        if isinstance(geo_degree, bool) or not isinstance(geo_degree, numbers.Integral):
+            raise TypeError(
+                f"Curved C1 element `geo_degree` must be an integer (3 or 5), got {type(geo_degree).__name__}."
+            )
+        deg_i = int(geo_degree)
+        if deg_i not in (3, 5):
+            raise ValueError(f"Curved C1 element `geo_degree` must be 3 or 5, got {deg_i}.")
+        cls_name = f"{name}P{deg_i}"
         return ELEMENTS[cls_name](**kwargs)
     if name == "CurvedZenisek":
         geo_degree = kwargs.pop("geo_degree", 7)
-        if geo_degree not in (5, 7):
-            raise ValueError(f"CurvedZenisek `geo_degree` must be 5 or 7, got {geo_degree}.")
-        cls_name = f"{name}P{geo_degree}"
+        if isinstance(geo_degree, bool) or not isinstance(geo_degree, numbers.Integral):
+            raise TypeError(f"CurvedZenisek `geo_degree` must be an integer (5 or 7), got {type(geo_degree).__name__}.")
+        deg_i = int(geo_degree)
+        if deg_i not in (5, 7):
+            raise ValueError(f"CurvedZenisek `geo_degree` must be 5 or 7, got {deg_i}.")
+        cls_name = f"{name}P{deg_i}"
         return ELEMENTS[cls_name](**kwargs)
     canonical = _ELEMENT_ALIASES.get(name, name)
     if canonical not in ELEMENTS:

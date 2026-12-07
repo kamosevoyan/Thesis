@@ -907,7 +907,7 @@ def bernadou_curved_M(
     Bell (21/28 DOFs) data into the basic P7 (36 DOFs, degree=3) or P9 (55 DOFs, degree=5)
     reference space without collinearity divisions.
     """
-    from fem.transforms.geometry import AffineMap
+    from fem.transforms.geometry import AffineMap, BernadouCurvedMap
 
     if degree not in (3, 5):
         raise ValueError(f"Bernadou curved degree must be 3 or 5, got {degree}.")
@@ -918,11 +918,21 @@ def bernadou_curved_M(
     c_idx = np.asarray(cell_indices, dtype=np.int64)
     n_c = len(c_idx)
     active_map = geom_map if geom_map is not None else AffineMap()
-    if hasattr(active_map, "degree") and int(active_map.degree) != degree:
-        raise ValueError(
-            f"Curved C1 element ({family}, geo_degree={degree}) requires BernadouCurvedMap(degree={degree}), "
-            f"got degree={active_map.degree}."
-        )
+    if not getattr(active_map, "is_affine", False):
+        if not isinstance(active_map, BernadouCurvedMap):
+            raise ValueError(
+                f"Curved C1 element ({family}, geo_degree={degree}) requires BernadouCurvedMap(degree={degree}) "
+                f"on curved geometries, got {type(active_map).__name__}."
+            )
+        if active_map.mesh is not mesh:
+            raise ValueError(
+                "BernadouCurvedMap was constructed for a different Mesh instance than the one passed to bernadou_curved_M."
+            )
+        if int(active_map.degree) != degree:
+            raise ValueError(
+                f"Curved C1 element ({family}, geo_degree={degree}) requires BernadouCurvedMap(degree={degree}), "
+                f"got degree={active_map.degree}."
+            )
 
     n_ref = 36 if degree == 3 else 55
     n_int = 3 if degree == 3 else 10
@@ -1421,7 +1431,7 @@ def bernadou_curved_c2_M(
 ) -> np.ndarray:
     """Build exact Zenisek/Bernadou transition matrix M_K `(N_c, N_phys, N_ref)` for curved C2 triangles."""
     from fem.elements.c2_curved import _exact_1d_hermite_c2_mats
-    from fem.transforms.geometry import AffineMap
+    from fem.transforms.geometry import AffineMap, BernadouCurvedMap
 
     if geo_degree not in (5, 7):
         raise ValueError(f"Curved C2 geometry degree must be 5 or 7, got {geo_degree}.")
@@ -1430,11 +1440,21 @@ def bernadou_curved_c2_M(
     c_idx = np.asarray(cell_indices, dtype=np.int64)
     n_c = len(c_idx)
     active_map = geom_map if geom_map is not None else AffineMap()
-    if hasattr(active_map, "degree") and int(active_map.degree) != geo_degree:
-        raise ValueError(
-            f"CurvedZenisekP{geo_degree} requires BernadouCurvedMap(degree={geo_degree}), "
-            f"got degree={active_map.degree}."
-        )
+    if not getattr(active_map, "is_affine", False):
+        if not isinstance(active_map, BernadouCurvedMap):
+            raise ValueError(
+                f"CurvedZenisekP{geo_degree} requires BernadouCurvedMap(degree={geo_degree}) "
+                f"on curved geometries, got {type(active_map).__name__}."
+            )
+        if active_map.mesh is not mesh:
+            raise ValueError(
+                "BernadouCurvedMap was constructed for a different Mesh instance than the one passed to bernadou_curved_c2_M."
+            )
+        if int(active_map.degree) != geo_degree:
+            raise ValueError(
+                f"CurvedZenisekP{geo_degree} requires BernadouCurvedMap(degree={geo_degree}), "
+                f"got degree={active_map.degree}."
+            )
 
     n_u_e = ref_degree - 9
     n_dn_e = ref_degree - 8

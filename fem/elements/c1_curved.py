@@ -6,7 +6,7 @@ from functools import lru_cache
 
 import numpy as np
 
-from fem.elements.base import DofLayout, FiniteElement, Tabulation
+from fem.elements.base import DofLayout, FiniteElement, Tabulation, validate_curved_geometry_map
 from fem.elements.c1_elements import ArgyrisP5, BellP5
 from fem.elements.c2_curved import _dubiner_derivs_mp, dubiner_derivs_batch
 from fem.reference.cells import REFERENCE_TRIANGLE
@@ -163,6 +163,7 @@ class _BaseCurvedC1(FiniteElement):
         return _eval_dubiner_basis_2d(9, C_dub, ref_pts, max_deriv)
 
     def transform_matrix(self, mesh, cell_indices: np.ndarray, geometry_map=None) -> np.ndarray:
+        validate_curved_geometry_map(self, geometry_map, mesh=mesh, cell_indices=cell_indices)
         return bernadou_curved_M(mesh, cell_indices, geometry_map, degree=self.geo_degree, family=self.family)
 
 

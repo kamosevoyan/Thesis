@@ -417,6 +417,36 @@ def _cell_wireframe_coords(space, cell_index: int, samples_per_edge: int = 16) -
     return np.concatenate(xs), np.concatenate(ys)
 
 
+def _eval_cell_basis_component(
+    space, grp, cell_index: int, ref_pts: np.ndarray, subcell_ids: np.ndarray | None, component: str
+) -> tuple[np.ndarray, np.ndarray]:
+    """Evaluate physical coords `(N_q, 2)` and basis component array `(N_q, N_dofs)` on one cell."""
+    el_c = grp.element
+    max_deriv = _SOLUTION_COMPONENT_LABELS[component][0]
+    c_arr = np.array([cell_index], dtype=np.int64)
+    geom = space.geometry_map.evaluate(
+        space.mesh,
+        ref_pts,
+        c_arr,
+        compute_hess=(max_deriv >= 2 and not grp.is_affine),
+        compute_d3=(max_deriv >= 3 and not grp.is_affine),
+    )
+    tab = el_c.tabulate(ref_pts, max_deriv=max_deriv, subcell_ids=subcell_ids)
+    basis = el_c.pushforward(tab, geom, space.mesh, c_arr, is_affine=grp.is_affine, geometry_map=space.geometry_map)
+    if max_deriv >= 2 and basis.hess is None:
+        raise ValueError(f"Element '{el_c.name}' did not produce 2nd derivatives needed for '{component}'.")
+    if max_deriv >= 3 and basis.d3 is None:
+        raise ValueError(f"Element '{el_c.name}' did not produce 3rd derivatives needed for '{component}'.")
+    fields = _extract_component_array(
+        component,
+        basis.values[0],
+        basis.grads[0] if basis.grads is not None else None,
+        basis.hess[0] if basis.hess is not None else None,
+        basis.d3[0] if basis.d3 is not None else None,
+    )
+    return geom.phys_pts[0], fields
+
+
 def _build_basis_plot_data(
     element: "str | FiniteElement",
     basis_indices: Iterable[int] | None,
@@ -424,6 +454,7 @@ def _build_basis_plot_data(
     mesh,
     cell_index: int,
     component: str,
+    weld: bool | None = None,
 ):
     from fem.mesh.mesh import Mesh
     from fem.space.function_space import FunctionSpace
@@ -449,36 +480,16 @@ def _build_basis_plot_data(
     )
     max_deriv = _SOLUTION_COMPONENT_LABELS[component][0]
     c_arr = np.array([cell_index], dtype=np.int64)
-    geom = space.geometry_map.evaluate(
-        mesh,
-        ref_pts,
-        c_arr,
-        compute_hess=(max_deriv >= 2 and not grp.is_affine),
-        compute_d3=(max_deriv >= 3 and not grp.is_affine),
-    )
-    tab = el_c.tabulate(ref_pts, max_deriv=max_deriv, subcell_ids=subcell_ids)
-    basis = el_c.pushforward(tab, geom, mesh, c_arr, is_affine=grp.is_affine, geometry_map=space.geometry_map)
-    if max_deriv >= 2 and basis.hess is None:
-        raise ValueError(f"Element '{el_c.name}' did not produce 2nd derivatives needed for '{component}'.")
-    if max_deriv >= 3 and basis.d3 is None:
-        raise ValueError(f"Element '{el_c.name}' did not produce 3rd derivatives needed for '{component}'.")
-
-    px = geom.phys_pts[0, :, 0]
-    py = geom.phys_pts[0, :, 1]
+    phys_pts, fields = _eval_cell_basis_component(space, grp, cell_index, ref_pts, subcell_ids, component)
+    px = phys_pts[:, 0]
+    py = phys_pts[:, 1]
 
     indices = list(range(el_c.n_dofs)) if basis_indices is None else [int(i) for i in basis_indices]
     labels = _local_dof_labels(el_c)
     cell_dof_pts = space.dof_coords[grp.cell_dofs[loc]]
 
-    fields = _extract_component_array(
-        component,
-        basis.values[0],
-        basis.grads[0] if basis.grads is not None else None,
-        basis.hess[0] if basis.hess is not None else None,
-        basis.d3[0] if basis.d3 is not None else None,
-    )
-
-    if el_c.is_macro and max_deriv < 3:
+    do_weld = (el_c.is_macro and max_deriv < 3) if weld is None else bool(weld)
+    if do_weld:
         # Weld internal macro-cell vertices for smooth lighting on continuous derivatives
         px, py, local_tris, fields = _weld_surface_mesh(px, py, local_tris, fields)
 
@@ -517,9 +528,14 @@ def _build_basis_plot_data(
 
     return {
         "element": el,
+        "element_cell": el_c,
+        "space": space,
+        "group": grp,
+        "cell_index": cell_index,
         "px": px,
         "py": py,
         "tris": local_tris,
+        "subcell_ids": None if do_weld else subcell_ids,
         "fields": fields,
         "indices": indices,
         "labels": labels,
@@ -867,82 +883,266 @@ def plot_basis_plotly(
     element: "str | FiniteElement",
     basis_indices: Iterable[int] | None = None,
     subdivisions: int = 12,
-    cols: int = 3,
     mesh=None,
     cell_index: int = 0,
     component: str = "value",
     colorscale: str = "RdBu",
     title: str | None = None,
+    separate_subtriangles: bool = False,
+    subtriangle_shrink: float = 0.0,
+    element_colors: Iterable[str] | None = None,
+    show_element_edges: bool = False,
 ):
-    """Plot interactive 3D Plotly subplots of finite element basis functions."""
+    """Plot an interactive 3D Plotly viewer with dropdown & slider for finite element basis functions.
+
+    Parameters
+    ----------
+    element : str or FiniteElement
+        Element name or instance.
+    basis_indices : iterable of int, optional
+        Local basis indices to include in the slider/dropdown (defaults to all DOFs).
+    subdivisions : int
+        Per-cell subdivision count for smooth rendering.
+    mesh : Mesh, optional
+        Optional physical mesh (defaults to the reference triangle/quad).
+    cell_index : int
+        Cell index within ``mesh`` when ``mesh`` is provided.
+    component : str
+        Field or derivative component to visualize (see `plot_solution_plotly`).
+    colorscale : str
+        Plotly colorscale used when ``separate_subtriangles=False``.
+    title : str, optional
+        Custom figure title prefix.
+    separate_subtriangles : bool
+        If True (or when ``subtriangle_shrink > 0``) and the element is a macro element,
+        plots each macro subtriangle/subcell as an independent colored ``go.Mesh3d`` trace
+        (e.g. 3 for HCT/rHCT/C2HCT, 12 for C2PS12, 4 for FVS/C2FVS/BSQ4/KVQ7, 9 for
+        BSQ3/BSQ5/KVQ9). Ignored gracefully on non-macro elements. Default False.
+    subtriangle_shrink : float
+        Shrink factor in ``[0, 1)`` pulling each macro subcell toward its own centroid
+        (automatically enables ``separate_subtriangles`` when > 0). Default 0.0.
+    element_colors : iterable of str, optional
+        Custom color sequence cycled across macro subcells when ``separate_subtriangles`` is active.
+    show_element_edges : bool
+        If True, overlays 3D boundary curves of each macro subcell (when macro) or the element
+        directly on the basis function surface, updating dynamically with the slider. Default False.
+    """
     import plotly.graph_objects as go
-    from plotly.subplots import make_subplots
 
-    data = _build_basis_plot_data(element, basis_indices, subdivisions, mesh, cell_index, component)
-    el = data["element"]
-    indices = data["indices"]
-    n_plots = len(indices)
-    ncols = min(max(1, cols), n_plots)
-    nrows = math.ceil(n_plots / ncols)
+    if not (0.0 <= subtriangle_shrink < 1.0):
+        raise ValueError(f"subtriangle_shrink must satisfy 0 <= subtriangle_shrink < 1, got {subtriangle_shrink}.")
 
-    subplot_titles = [f"phi_{k} ({data['labels'][k]})" for k in indices]
-    fig = make_subplots(
-        rows=nrows,
-        cols=ncols,
-        specs=[[{"type": "scene"} for _ in range(ncols)] for _ in range(nrows)],
-        subplot_titles=subplot_titles,
+    eff_sep_sub = bool(separate_subtriangles or subtriangle_shrink > 0.0)
+    data = _build_basis_plot_data(
+        element, basis_indices, subdivisions, mesh, cell_index, component, weld=False if eff_sep_sub else None
     )
-
+    el = data["element"]
+    el_c = data["element_cell"]
+    space = data["space"]
+    grp = data["group"]
+    eff_cell = data["cell_index"]
+    indices = data["indices"]
     px, py, tris = data["px"], data["py"], data["tris"]
+    subcell_ids = data["subcell_ids"]
+    fields = data["fields"]
     wx, wy = data["wire"]
 
-    for slot, k in enumerate(indices):
-        r = slot // ncols + 1
-        c = slot % ncols + 1
-        z = data["fields"][:, k]
+    first_k = indices[0]
+    comp_label = "" if component == "value" else f" [{component}]"
+    base_title = title or f"{el.name} Basis Functions (degree {el.degree}){comp_label}"
+
+    split_subcells = bool(eff_sep_sub and subcell_ids is not None)
+    eff_sub_shrink = subtriangle_shrink if split_subcells else 0.0
+
+    fig = go.Figure()
+    patch_specs: list[tuple[int | None, np.ndarray | slice, np.ndarray]] = []
+    sub_centroids: dict[int | None, tuple[float, float]] = {}
+
+    if split_subcells:
+        assert subcell_ids is not None
+        n_sub = int(subcell_ids.max()) + 1
+        colors = _distinct_element_colors(n_sub, element_colors)
+        show_leg = n_sub <= 30
+        for sid in range(n_sub):
+            pt_mask = subcell_ids == sid
+            tri_mask = subcell_ids[tris[:, 0]] == sid
+            old_to_new = np.cumsum(pt_mask) - 1
+            tris_sub = old_to_new[tris[tri_mask]]
+            patch_specs.append((sid, pt_mask, tris_sub))
+
+            px_raw = px[pt_mask]
+            py_raw = py[pt_mask]
+            scx, scy = float(px_raw.mean()), float(py_raw.mean())
+            sub_centroids[sid] = (scx, scy)
+            px_s = scx + (1.0 - eff_sub_shrink) * (px_raw - scx) if eff_sub_shrink > 0.0 else px_raw
+            py_s = scy + (1.0 - eff_sub_shrink) * (py_raw - scy) if eff_sub_shrink > 0.0 else py_raw
+            pz_s = fields[pt_mask, first_k]
+            label_s = f"Subcell {sid}"
+            fig.add_trace(
+                go.Mesh3d(
+                    x=px_s,
+                    y=py_s,
+                    z=pz_s,
+                    i=tris_sub[:, 0],
+                    j=tris_sub[:, 1],
+                    k=tris_sub[:, 2],
+                    color=colors[sid],
+                    name=label_s,
+                    hovertemplate=(
+                        f"{label_s}<br>x: %{{x:.4g}}<br>y: %{{y:.4g}}<br>{component}: %{{z:.4g}}<extra></extra>"
+                    ),
+                    flatshading=False,
+                    lighting=dict(ambient=0.55, diffuse=0.75, specular=0.2, roughness=0.6),
+                    showscale=False,
+                    showlegend=show_leg,
+                )
+            )
+    else:
+        first_z = fields[:, first_k]
+        patch_specs.append((None, slice(None), tris))
         fig.add_trace(
             go.Mesh3d(
                 x=px,
                 y=py,
-                z=z,
+                z=first_z,
                 i=tris[:, 0],
                 j=tris[:, 1],
                 k=tris[:, 2],
-                intensity=z,
+                intensity=first_z,
                 colorscale=colorscale,
+                cmid=0,  # Center diverging colorscale at 0
                 flatshading=False,
                 lighting=dict(ambient=0.55, diffuse=0.75, specular=0.2, roughness=0.6),
-                showscale=False,
-            ),
-            row=r,
-            col=c,
+                showscale=True,
+                colorbar=dict(title=component, len=0.75),
+            )
         )
+
+    n_surf_traces = len(patch_specs)
+
+    # Optional dynamic 3D edge overlay directly on the basis surface (subcell or element borders)
+    edge_trace_idx: int | None = None
+    edge_z_by_k: dict[int, list[float | None]] = {}
+    if show_element_edges:
+        use_macro_borders = bool(el_c.is_macro)
+        if use_macro_borders:
+            sub_polys = _macro_subcell_polygons(space.mesh.cell_type, el_c.macro_mode)
+            border_specs = [
+                (sid, _closed_polygon_ref_samples(poly, max(2, int(subdivisions) // 2)))
+                for sid, poly in enumerate(sub_polys)
+            ]
+        else:
+            border_specs = [(None, _closed_polygon_ref_samples(space.mesh.ref_cell.vertices, subdivisions))]
+
+        ex_all: list[float | None] = []
+        ey_all: list[float | None] = []
+        edge_segments_fields: list[np.ndarray] = []
+        for sid, border_ref in border_specs:
+            sub_arg = np.full(len(border_ref), sid, dtype=np.int64) if sid is not None else None
+            edge_phys, edge_fields = _eval_cell_basis_component(space, grp, eff_cell, border_ref, sub_arg, component)
+            ex = edge_phys[:, 0]
+            ey = edge_phys[:, 1]
+            if eff_sub_shrink > 0.0 and sid in sub_centroids:
+                scx, scy = sub_centroids[sid]
+                ex = scx + (1.0 - eff_sub_shrink) * (ex - scx)
+                ey = scy + (1.0 - eff_sub_shrink) * (ey - scy)
+            ex_all.extend(ex.tolist())
+            ey_all.extend(ey.tolist())
+            ex_all.append(None)
+            ey_all.append(None)
+            edge_segments_fields.append(edge_fields)
+
+        for k in indices:
+            ez_k: list[float | None] = []
+            for seg_f in edge_segments_fields:
+                ez_k.extend(seg_f[:, k].tolist())
+                ez_k.append(None)
+            edge_z_by_k[k] = ez_k
+
+        edge_trace_idx = len(fig.data)
         fig.add_trace(
             go.Scatter3d(
-                x=wx, y=wy, z=np.zeros_like(wx), mode="lines", line=dict(color="black", width=3), showlegend=False
-            ),
-            row=r,
-            col=c,
-        )
-        for rx, ry in data["macro_rays"]:
-            fig.add_trace(
-                go.Scatter3d(
-                    x=rx,
-                    y=ry,
-                    z=np.zeros_like(rx),
-                    mode="lines",
-                    line=dict(color="black", width=2, dash="dash"),
-                    showlegend=False,
-                ),
-                row=r,
-                col=c,
+                x=ex_all,
+                y=ey_all,
+                z=edge_z_by_k[first_k],
+                mode="lines",
+                line=dict(color="black", width=2),
+                name="Subtriangle edges" if use_macro_borders else "Element edges",
+                showlegend=False,
+                hoverinfo="skip",
             )
+        )
 
-    comp_label = "" if component == "value" else f" [{component}]"
+    # Static element wireframe on z=0 reference plane
+    wz = [0.0 if v is not None else None for v in wx]
+    fig.add_trace(
+        go.Scatter3d(
+            x=wx, y=wy, z=wz, mode="lines", line=dict(color="black", width=4), showlegend=False, hoverinfo="skip"
+        )
+    )
+
+    # Static macro subcell rays merged into a single trace on z=0
+    ray_x, ray_y, ray_z = [], [], []
+    for rx, ry in data["macro_rays"]:
+        ray_x.extend([*rx, None])
+        ray_y.extend([*ry, None])
+        ray_z.extend([0.0] * len(rx) + [None])
+
+    if ray_x:
+        fig.add_trace(
+            go.Scatter3d(
+                x=ray_x,
+                y=ray_y,
+                z=ray_z,
+                mode="lines",
+                line=dict(color="black", width=2, dash="dash"),
+                showlegend=False,
+                hoverinfo="skip",
+            )
+        )
+
+    # Build dropdown buttons & slider steps mutating only the active surface (and optional 3D edge) traces
+    dynamic_indices = list(range(n_surf_traces))
+    if edge_trace_idx is not None:
+        dynamic_indices.append(edge_trace_idx)
+
+    buttons = []
+    steps = []
+    for k in indices:
+        raw_label = data["labels"][k]
+        label = f"phi_{int(k)} ({str(raw_label)})"
+        if split_subcells:
+            z_updates: list = [fields[pt_mask, k] for _, pt_mask, _ in patch_specs]
+            if edge_trace_idx is not None:
+                z_updates.append(edge_z_by_k[k])
+            trace_updates: dict = {"z": z_updates}
+        else:
+            z_k = fields[:, k]
+            if edge_trace_idx is not None:
+                trace_updates = {"z": [z_k, edge_z_by_k[k]], "intensity": [z_k, None]}
+            else:
+                trace_updates = {"z": [z_k], "intensity": [z_k]}
+
+        restyle_args = [trace_updates, {"title.text": f"{base_title} — {label}"}, dynamic_indices]
+        buttons.append(dict(label=label, method="update", args=restyle_args))
+        steps.append(dict(label=f"phi_{int(k)}", method="update", args=restyle_args))
+
     fig.update_layout(
-        title=title or f"{el.name} Basis Functions (degree {el.degree}){comp_label}",
-        height=max(380, 340 * nrows),
-        margin=dict(l=10, r=10, b=10, t=60),
+        title=dict(text=f"{base_title} — phi_{int(first_k)} ({str(data['labels'][first_k])})", y=0.96),
+        height=700,
+        margin=dict(l=10, r=10, b=80, t=100),
+        scene=dict(
+            aspectmode="manual",
+            aspectratio=dict(x=1, y=1, z=0.7),
+            xaxis_title="x",
+            yaxis_title="y",
+            zaxis_title=component,
+            camera=dict(projection=dict(type="orthographic")),
+        ),
+        updatemenus=[
+            dict(buttons=buttons, direction="down", showactive=True, x=0.02, xanchor="left", y=1.02, yanchor="top")
+        ],
+        sliders=[dict(active=0, currentvalue={"prefix": "Basis: "}, pad={"t": 30}, steps=steps)],
     )
     return fig
 

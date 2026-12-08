@@ -122,10 +122,12 @@ def test_plot_basis_matplotlib_and_plotly_features():
     fig_grad = plot_basis_matplotlib(
         "HCT", basis_indices=[0, 9], mesh=skew, component="grad_norm", subdivisions=8, cols=2
     )
-    pfig = plot_basis_plotly("Bell", basis_indices=[0, 3], mesh=skew, subdivisions=6, cols=2)
+    pfig = plot_basis_plotly("Bell", basis_indices=[0, 3], mesh=skew, subdivisions=6)
     assert len(fig_arg.axes) == 3
     assert len(fig_grad.axes) == 2
-    assert len(pfig.data) > 2
+    assert len(pfig.data) == 2
+    assert len(pfig.layout.sliders[0].steps) == 2
+    assert len(pfig.layout.updatemenus[0].buttons) == 2
     plt.close(fig_arg)
     plt.close(fig_grad)
 
@@ -271,3 +273,71 @@ def test_plot_solution_plotly_separate_subtriangles(el_name, to_quads, expected_
             plot_solution_plotly(V, u_h, subtriangle_shrink=-0.1)
         with pytest.raises(ValueError):
             plot_solution_plotly(V, u_h, subtriangle_shrink=1.0)
+
+
+@pytest.mark.parametrize("el_name,expected_sub", [("HCT", 3), ("C2PS12", 12), ("FVS", 4), ("BSQ3", 9), ("P2", 1)])
+def test_plot_basis_plotly_macro_structure_and_slider(el_name, expected_sub):
+    """Verify plot_basis_plotly separates macro subcells, applies shrink/edges, and updates all traces on slider."""
+    fig_sep = plot_basis_plotly(el_name, basis_indices=[0, 1], subdivisions=6, separate_subtriangles=True)
+    # Surface traces (expected_sub) + static wireframe + optional static macro_rays
+    n_static = 2 if expected_sub > 1 else 1
+    assert len(fig_sep.data) == expected_sub + n_static
+    mesh_traces = [tr for tr in fig_sep.data if tr.type == "mesh3d"]
+    assert len(mesh_traces) == expected_sub
+    if expected_sub > 1:
+        assert len({tr.color for tr in mesh_traces}) == expected_sub
+        assert [tr.name for tr in mesh_traces] == [f"Subcell {i}" for i in range(expected_sub)]
+
+    # Slider steps update all surface traces cleanly
+    steps = fig_sep.layout.sliders[0].steps
+    assert len(steps) == 2
+    for step in steps:
+        updates, _, target_ids = step.args
+        assert list(target_ids) == list(range(expected_sub))
+        assert len(updates["z"]) == expected_sub
+
+    # subtriangle_shrink + show_element_edges: shrink each macro subcell toward centroid & update 3D edge overlay
+    fig_sh = plot_basis_plotly(
+        el_name,
+        basis_indices=[0, 1],
+        subdivisions=6,
+        subtriangle_shrink=0.2,
+        show_element_edges=True,
+        component="dxxx" if el_name == "C2PS12" else "value",
+    )
+    assert len(fig_sh.data) == expected_sub + 1 + n_static
+    edge_tr = fig_sh.data[expected_sub]
+    assert edge_tr.type == "scatter3d"
+    assert edge_tr.name == ("Subtriangle edges" if expected_sub > 1 else "Element edges")
+    assert edge_tr.x.count(None) == expected_sub
+
+    for step in fig_sh.layout.sliders[0].steps:
+        updates, _, target_ids = step.args
+        assert list(target_ids) == list(range(expected_sub)) + [expected_sub]
+        assert len(updates["z"]) == expected_sub + 1
+
+    # Verify shrink math on each macro subcell
+    for sid in range(expected_sub):
+        tr0 = fig_sep.data[sid]
+        tr_sh = fig_sh.data[sid]
+        scx = float(np.mean(tr0.x))
+        scale = 0.8 if expected_sub > 1 else 1.0
+        assert np.allclose(tr_sh.x - scx, scale * (tr0.x - scx))
+        if el_name != "C2PS12":
+            assert np.allclose(tr_sh.z, tr0.z)
+
+    # show_element_edges without separate_subtriangles keeps RdBu single surface + dynamic 3D edges
+    fig_edges_only = plot_basis_plotly(el_name, basis_indices=[0, 1], subdivisions=6, show_element_edges=True)
+    assert len(fig_edges_only.data) == 1 + 1 + n_static
+    assert fig_edges_only.data[1].type == "scatter3d"
+    for step in fig_edges_only.layout.sliders[0].steps:
+        updates, _, target_ids = step.args
+        assert list(target_ids) == [0, 1]
+        assert len(updates["z"]) == 2
+        assert len(updates["intensity"]) == 2 and updates["intensity"][1] is None
+
+    if el_name == "HCT":
+        with pytest.raises(ValueError, match="subtriangle_shrink"):
+            plot_basis_plotly("HCT", subtriangle_shrink=-0.1)
+        with pytest.raises(ValueError, match="subtriangle_shrink"):
+            plot_basis_plotly("HCT", subtriangle_shrink=1.0)

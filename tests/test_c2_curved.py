@@ -580,5 +580,5 @@ def test_curved_c2_poisson_eigenvalues_jets_point_source_and_viz():
 
     b_m = plot_basis_matplotlib("CurvedZenisekP5", basis_indices=[0, 45], subdivisions=3, cols=2, component="dxxx")
     plt.close(b_m)
-    b_p = plot_basis_plotly("CurvedZenisekP5", basis_indices=[0], subdivisions=3, cols=1, component="dxxx")
+    b_p = plot_basis_plotly("CurvedZenisekP5", basis_indices=[0], subdivisions=3, component="dxxx")
     assert len(b_p.data) >= 2

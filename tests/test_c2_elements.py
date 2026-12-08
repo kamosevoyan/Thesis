@@ -258,7 +258,7 @@ def test_c2_evaluate_at_points_jets_and_viz_d3(name):
     for comp in ("dxx", "dxxx", "d_lap_x", "grad_lap_norm"):
         b_m = plot_basis_matplotlib(name, basis_indices=[0, 6], subdivisions=4, cols=2, component=comp)
         plt.close(b_m)
-        b_p = plot_basis_plotly(name, basis_indices=[0], subdivisions=4, cols=1, component=comp)
+        b_p = plot_basis_plotly(name, basis_indices=[0], subdivisions=4, component=comp)
         assert len(b_p.data) >= 2
 
 

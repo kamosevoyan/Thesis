@@ -9,7 +9,7 @@ from scipy.sparse import csc_matrix
 
 from fem.forms.bilinear import BiharmonicForm, BilinearForm, PoissonForm
 from fem.forms.curve_source import CurveSourceLinearForm
-from fem.forms.dg import DGPoissonRDGP0Form, DGPoissonSIPGForm
+from fem.forms.dg import DGInterfaceJumpLinearForm, DGPoissonRDGP0Form, DGPoissonSIPGForm
 from fem.forms.linear import LinearForm, SourceLinearForm
 from fem.reference.quadrature import get_quadrature, minimum_quad_order, recommended_quad_order, validate_quad_order
 from fem.transforms.geometry import AffineMap
@@ -196,6 +196,17 @@ def assemble_system(
                         np.add.at(b, space.cell_dofs.ravel(), b_elem.ravel())
                     if lf.has_point_source:
                         lf.assemble_point_sources(space, b, quad_order=q_used)
+                elif isinstance(lf, DGInterfaceJumpLinearForm):
+                    if isinstance(bilinear_form, DGPoissonSIPGForm):
+                        lf.assemble(
+                            space,
+                            b,
+                            quad_order=q_used,
+                            penalty=bilinear_form.penalty,
+                            length_measure=bilinear_form.length_measure,
+                        )
+                    else:
+                        lf.assemble(space, b, quad_order=q_used)
                 else:
                     lf.assemble(space, b, quad_order=quad_order if isinstance(lf, CurveSourceLinearForm) else q_used)
         return A, b

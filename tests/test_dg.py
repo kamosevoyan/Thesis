@@ -4,11 +4,13 @@ Reconstructed DG (P0-P1 RDG-SIPG) tests for DG_P0 with external boundary conditi
 """
 
 import numpy as np
+import pytest
 
 from fem import (
     BernadouCurvedMap,
     CircleBoundary,
     CompositeBC,
+    DGInterfaceJumpLinearForm,
     DGPoissonRDGP0Form,
     DGPoissonSIPGForm,
     DirichletBC,
@@ -24,6 +26,7 @@ from fem import (
     solve_linear,
 )
 from fem.mesh import gmsh_disk, structured_rectangle_quad, structured_rectangle_tri
+from fem.transforms.geometry import IsoparametricMap
 
 
 def test_dg_sipg_linear_patch_mixed_bc_exact():
@@ -359,3 +362,136 @@ def test_dg_sipg_q1_quad_patch_convergence_and_curved_disk():
     pts = np.column_stack([0.999999 * np.cos(thetas), 0.999999 * np.sin(thetas)])
     vals = evaluate_at_points(Vd, u_sign, pts)["values"]
     assert np.allclose(vals, np.sign(pts[:, 0]), atol=1e-3)
+
+
+def test_dg_interface_jump_exact_step_and_polynomial_patch():
+    """Verify DGInterfaceJumpLinearForm reproduces exact step, flux jump, and piecewise-P2 jumps to machine zero."""
+    # 1. Exact u(x, y) = sign(x) across embedded diameter on DG_P1, DG_P2 (tri) and DG_Q1 (quad)
+    m_tri = gmsh_disk(radius=1.0, mesh_size=0.25, embed_curves={"diameter": ([(0.0, 1.0), (0.0, -1.0)], 0.1)})
+    m_quad = gmsh_disk(
+        radius=1.0, mesh_size=0.25, embed_curves={"diameter": ([(0.0, 1.0), (0.0, -1.0)], 0.12)}, to_quads="recombine"
+    )
+
+    for mesh, el_name, pen, lm in [
+        (m_tri, "DG_P1", 10.0, "inradius"),
+        (m_tri, "DG_P2", 25.0, "inradius"),
+        (m_tri, "DG_P2", 15.0, "edge_length"),
+        (m_quad, "DG_Q1", 18.0, "inradius"),
+    ]:
+        V = FunctionSpace(mesh, create_element(el_name))
+        # penalty=None and length_measure=None inherit automatically from DGPoissonSIPGForm
+        A, b = assemble_system(
+            V, DGPoissonSIPGForm(penalty=pen, length_measure=lm), DGInterfaceJumpLinearForm("diameter", jump=2.0)
+        )
+        bc = DirichletBC(V, value=lambda x, y: np.sign(x), method="auto")
+        u_h = bc.recover(solve_linear(*bc.apply(A, b), preconditioner="block_cholesky", space=V))
+        assert compute_errors(V, u_h, lambda x, y: np.sign(x))["L2"] < 1e-12
+
+    # Reversed explicit normal (-1, 0) with jump=-2.0 reproduces the exact same sign(x)
+    V2 = FunctionSpace(m_tri, create_element("DG_P2"))
+    A_r, b_r = assemble_system(
+        V2, DGPoissonSIPGForm(penalty=12.0), DGInterfaceJumpLinearForm("diameter", jump=-2.0, normal=(-1.0, 0.0))
+    )
+    bc_r = DirichletBC(V2, value=lambda x, y: np.sign(x), method="auto")
+    u_r = bc_r.recover(solve_linear(*bc_r.apply(A_r, b_r)))
+    assert compute_errors(V2, u_r, lambda x, y: np.sign(x))["L2"] < 1e-12
+
+    # 2. Pure normal-flux jump: u(x, y) = -0.5 * |x| (jump=0, flux_jump=-1, f=0) -> exact in DG_P1
+    V1 = FunctionSpace(m_tri, create_element("DG_P1"))
+    u_abs = lambda x, y: -0.5 * np.abs(x)
+    A_f, b_f = assemble_system(
+        V1, DGPoissonSIPGForm(penalty=10.0), DGInterfaceJumpLinearForm("diameter", jump=0.0, flux_jump=-1.0)
+    )
+    bc_f = DirichletBC(V1, value=u_abs, method="auto")
+    u_hf = bc_f.recover(solve_linear(*bc_f.apply(A_f, b_f)))
+    assert compute_errors(V1, u_hf, u_abs)["L2"] < 1e-12
+
+    # 3. Combined spatially varying jump & flux jump: piecewise-P2 exact on DG_P2
+    # u-(x,y) = x^2 + y (-Delta = -2), u+(x,y) = 2x^2 + 3x + y + 5 + y^2 (-Delta = -6)
+    # On x=0 (n=(+1,0)): g_J = 5 + y^2, g_F = 3
+    u_pw = lambda x, y: np.where(x < 0.0, x**2 + y, 2.0 * x**2 + 3.0 * x + y + 5.0 + y**2)
+    f_pw = lambda x, y: np.where(x < 0.0, -2.0, -6.0)
+    A_p, b_p = assemble_system(
+        V2,
+        DGPoissonSIPGForm(penalty=15.0),
+        [SourceLinearForm(f_pw), DGInterfaceJumpLinearForm("diameter", jump=lambda x, y: 5.0 + y**2, flux_jump=3.0)],
+    )
+    bc_p = DirichletBC(V2, value=u_pw, method="auto")
+    u_hp = bc_p.recover(solve_linear(*bc_p.apply(A_p, b_p)))
+    assert compute_errors(V2, u_hp, u_pw)["L2"] < 1e-12
+
+
+def test_dg_interface_jump_closed_ring_curved_and_validation():
+    """Verify auto-outward closed-loop orientation, curved P2 ring interface, and validation errors."""
+    ring = CircleBoundary(0.5)
+    m_ring = gmsh_disk(radius=1.0, mesh_size=0.22, order=2, embed_curves={"ring": (ring, 0.12)})
+    gmap = IsoparametricMap(create_element("P2"), use_geo_cells=True)
+    V = FunctionSpace(m_ring, create_element("DG_P2"), geometry_map=gmap)
+
+    # 1. Piecewise-constant radial step (u=-1 inside r<0.5, u=+2 outside r>0.5 => jump=+3 outward)
+    # Verify auto shoelace orientation (normal=None), BoundaryCurve normal, and callable normal all match exactly
+    u_step = lambda x, y: np.where(x**2 + y**2 < 0.25, -1.0, 2.0)
+    for norm_spec in (None, ring, lambda x, y: (x, y)):
+        A, b = assemble_system(
+            V, DGPoissonSIPGForm(penalty=15.0), DGInterfaceJumpLinearForm("ring", jump=3.0, normal=norm_spec)
+        )
+        bc = DirichletBC(V, value=2.0, method="auto")
+        u_h = bc.recover(solve_linear(*bc.apply(A, b), preconditioner="block_cholesky", space=V))
+        assert compute_errors(V, u_h, u_step)["L2"] < 1e-12
+
+    # 2. Curved radial interface with both value jump (2.25) and flux jump (+3.0):
+    # u-(r) = 1 - r^2 (-Delta = 4) for r < 0.5; u+(r) = 3 + 2*(r^2 - 0.25) (-Delta = -8) for r > 0.5
+    # Verify optimal O(h^3) curved isoparametric DG_P2 convergence across the curved jump interface
+    u_rad = lambda x, y: np.where(x**2 + y**2 < 0.25, 1.0 - (x**2 + y**2), 3.0 + 2.0 * (x**2 + y**2 - 0.25))
+    f_rad = lambda x, y: np.where(x**2 + y**2 < 0.25, 4.0, -8.0)
+
+    def _run_curved_ring(h: float) -> float:
+        m_c = gmsh_disk(radius=1.0, mesh_size=h, order=2, embed_curves={"ring": (ring, 0.6 * h)})
+        V_c = FunctionSpace(m_c, create_element("DG_P2"), geometry_map=gmap)
+        A_r, b_r = assemble_system(
+            V_c,
+            DGPoissonSIPGForm(penalty=20.0),
+            [SourceLinearForm(f_rad), DGInterfaceJumpLinearForm("ring", jump=2.25, flux_jump=3.0)],
+        )
+        bc_r = DirichletBC(V_c, value=4.5, method="auto")
+        u_hr = bc_r.recover(solve_linear(*bc_r.apply(A_r, b_r), preconditioner="block_cholesky", space=V_c))
+        return compute_errors(V_c, u_hr, u_rad)["L2"]
+
+    e_coarse = _run_curved_ring(0.28)
+    e_fine = _run_curved_ring(0.14)
+    rate_ring = float(np.log2(e_coarse / e_fine))
+    assert e_fine < 5e-5
+    assert rate_ring >= 2.7
+
+    # 3. Validation errors
+    with pytest.raises(ValueError, match="non-empty string"):
+        DGInterfaceJumpLinearForm("")
+    with pytest.raises(ValueError, match="penalty must be > 0"):
+        DGInterfaceJumpLinearForm("ring", jump=1.0, penalty=0.0)
+    with pytest.raises(ValueError, match="length_measure"):
+        DGInterfaceJumpLinearForm("ring", jump=1.0, length_measure="bad")
+
+    m_d = gmsh_disk(radius=1.0, mesh_size=0.3, embed_curves={"diameter": [(0.0, 1.0), (0.0, -1.0)]})
+    V_p1 = FunctionSpace(m_d, create_element("P1"))
+    V_dg0 = FunctionSpace(m_d, create_element("DG_P0"))
+    V_dg1 = FunctionSpace(m_d, create_element("DG_P1"))
+
+    with pytest.raises(ValueError, match="discontinuous DG element"):
+        DGInterfaceJumpLinearForm("diameter", jump=1.0).assemble(V_p1, np.zeros(V_p1.n_dofs))
+    with pytest.raises(ValueError, match="discontinuous DG element"):
+        DGInterfaceJumpLinearForm("diameter", jump=1.0).assemble(V_dg0, np.zeros(V_dg0.n_dofs))
+    with pytest.raises(KeyError, match="missing"):
+        DGInterfaceJumpLinearForm("missing", jump=1.0).assemble(V_dg1, np.zeros(V_dg1.n_dofs))
+    with pytest.raises(ValueError, match="exterior boundary edges"):
+        DGInterfaceJumpLinearForm("outer", jump=1.0).assemble(V_dg1, np.zeros(V_dg1.n_dofs))
+    with pytest.raises(ValueError, match="tangent"):
+        DGInterfaceJumpLinearForm("diameter", jump=1.0, normal=(0.0, 1.0)).assemble(V_dg1, np.zeros(V_dg1.n_dofs))
+
+    # Non-collinear open polyline requires explicit normal
+    m_v = gmsh_disk(radius=1.0, mesh_size=0.3, embed_curves={"vpoly": [(-0.5, -0.3), (0.0, 0.3), (0.5, -0.3)]})
+    V_v = FunctionSpace(m_v, create_element("DG_P1"))
+    with pytest.raises(ValueError, match="non-collinear open interface"):
+        DGInterfaceJumpLinearForm("vpoly", jump=1.0).assemble(V_v, np.zeros(V_v.n_dofs))
+    b_v = np.zeros(V_v.n_dofs)
+    DGInterfaceJumpLinearForm("vpoly", jump=1.0, normal=(0.0, 1.0)).assemble(V_v, b_v)
+    assert np.linalg.norm(b_v) > 0.0

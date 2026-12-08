@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+from typing import Any
+
 import numpy as np
 from scipy.sparse import coo_matrix, csc_matrix
 
 from fem.forms.bilinear import PoissonForm
-from fem.forms.linear import ScalarOrFn, SourceLinearForm, eval_scalar_field
+from fem.forms.linear import LinearForm, ScalarOrFn, SourceLinearForm, eval_scalar_field
 from fem.reference.quadrature import gauss_legendre_1d, get_quadrature, recommended_quad_order, validate_quad_order
 
 
@@ -460,3 +462,312 @@ class DGPoissonRDGP0Form:
         A = (P.T @ A1 @ P).tocsc()
         b = P.T @ b1
         return A, b
+
+
+def _orient_interface_normals(
+    mesh, tagged_edges: np.ndarray, chord_normals: np.ndarray, normal: Any, tag: str
+) -> np.ndarray:
+    """Return per-edge sign `s_e in {+1.0, -1.0}` so `n_Gamma = s_e * chord_normals` points from `-` to `+`."""
+    from fem.transforms.curves import BoundaryCurve
+
+    n_e = len(tagged_edges)
+    ev = mesh.edges[tagged_edges]
+    mids = 0.5 * (mesh.points[ev[:, 0]] + mesh.points[ev[:, 1]])
+
+    if normal is not None:
+        if isinstance(normal, BoundaryCurve):
+            n_ref = np.empty((n_e, 2), dtype=np.float64)
+            for k in range(n_e):
+                _, n_k, _ = normal.vertex_geometry(mids[k])
+                n_ref[k] = n_k
+        elif callable(normal):
+            raw = normal(mids[:, 0], mids[:, 1])
+            if isinstance(raw, tuple) and len(raw) == 2:
+                nx = np.broadcast_to(np.asarray(raw[0], dtype=np.float64), (n_e,))
+                ny = np.broadcast_to(np.asarray(raw[1], dtype=np.float64), (n_e,))
+                n_ref = np.column_stack([nx, ny])
+            else:
+                arr = np.asarray(raw, dtype=np.float64)
+                if arr.shape == (2,):
+                    n_ref = np.broadcast_to(arr[None, :], (n_e, 2))
+                elif arr.shape == (n_e, 2):
+                    n_ref = arr
+                elif arr.shape == (2, n_e) and n_e != 2:
+                    n_ref = arr.T
+                else:
+                    raise ValueError(
+                        f"Callable `normal(x, y)` for tag '{tag}' must return (nx, ny) or shape ({n_e}, 2), "
+                        f"got shape {arr.shape}."
+                    )
+        else:
+            vec = np.asarray(normal, dtype=np.float64)
+            if vec.shape != (2,) or not np.all(np.isfinite(vec)) or float(np.linalg.norm(vec)) <= 0.0:
+                raise ValueError(
+                    f"`normal` must be a non-zero 2D vector, callable(x, y), BoundaryCurve, or None; got {normal!r}."
+                )
+            n_ref = np.broadcast_to(vec[None, :], (n_e, 2))
+
+        if not np.all(np.isfinite(n_ref)):
+            raise ValueError(f"Interface normal on tag '{tag}' contains NaN or Inf values.")
+        norms = np.linalg.norm(n_ref, axis=1)
+        if np.any(norms <= 0.0):
+            raise ValueError(f"Interface normal on tag '{tag}' has zero magnitude on at least one edge.")
+        dots = np.sum(chord_normals * n_ref, axis=1)
+        if np.any(np.abs(dots) <= 1e-10 * norms):
+            raise ValueError(
+                f"Reference `normal` is tangent to at least one edge of interface '{tag}', "
+                "making the +/- side orientation ambiguous."
+            )
+        return np.where(dots > 0.0, 1.0, -1.0)
+
+    # Automatic orientation when `normal is None`:
+    # 1. Straight / collinear interface: canonical half-plane normal (+x, or +y if horizontal)
+    tangents = mesh.edge_tangents[tagged_edges]
+    cross = np.abs(tangents[:, 0] * tangents[0, 1] - tangents[:, 1] * tangents[0, 0])
+    if bool(np.all(cross <= 1e-8)):
+        n0 = chord_normals[0].copy()
+        if n0[0] < -1e-12 or (abs(n0[0]) <= 1e-12 and n0[1] < 0.0):
+            n0 = -n0
+        dots = chord_normals @ n0
+        return np.where(dots >= 0.0, 1.0, -1.0)
+
+    # 2. Disjoint simple closed loop(s): orient strictly outward via exact signed shoelace area
+    adj: dict[int, list[tuple[int, int]]] = {}
+    for loc_k, (u, v) in enumerate(ev):
+        ui, vi = int(u), int(v)
+        adj.setdefault(ui, []).append((vi, loc_k))
+        adj.setdefault(vi, []).append((ui, loc_k))
+
+    if all(len(nbrs) == 2 for nbrs in adj.values()):
+        visited_edges = np.zeros(n_e, dtype=bool)
+        side_sign = np.ones(n_e, dtype=np.float64)
+        for start_k in range(n_e):
+            if visited_edges[start_k]:
+                continue
+            cyc_verts: list[int] = [int(ev[start_k, 0])]
+            cyc_edges: list[int] = [start_k]
+            visited_edges[start_k] = True
+            cur = int(ev[start_k, 1])
+            while cur != cyc_verts[0]:
+                cyc_verts.append(cur)
+                nxt_v, nxt_k = next((nb, ek) for nb, ek in adj[cur] if not visited_edges[ek])
+                visited_edges[nxt_k] = True
+                cyc_edges.append(nxt_k)
+                cur = nxt_v
+            pts_cyc = mesh.points[cyc_verts]
+            xs, ys = pts_cyc[:, 0], pts_cyc[:, 1]
+            area2 = float(np.sum(xs * np.roll(ys, -1) - np.roll(xs, -1) * ys))
+            if abs(area2) <= 1e-14:
+                break
+            ccw = area2 > 0.0
+            n_cyc = len(cyc_verts)
+            for idx_c, loc_k in enumerate(cyc_edges):
+                d = pts_cyc[(idx_c + 1) % n_cyc] - pts_cyc[idx_c]
+                n_out = np.array([d[1], -d[0]], dtype=np.float64) if ccw else np.array([-d[1], d[0]], dtype=np.float64)
+                side_sign[loc_k] = 1.0 if float(np.dot(chord_normals[loc_k], n_out)) >= 0.0 else -1.0
+        else:
+            return side_sign
+
+    raise ValueError(
+        f"Cannot automatically infer a unique normal orientation for non-collinear open interface '{tag}'. "
+        "Pass `normal=(nx, ny)`, a callable `normal(x, y)`, or a `BoundaryCurve`."
+    )
+
+
+class DGInterfaceJumpLinearForm(LinearForm):
+    """Consistent SIPG interior-interface jump functional for discontinuous Galerkin Poisson problems.
+
+    Prescribes value and/or normal-flux jumps across a tagged interior interface ``Gamma`` with
+    unit normal ``n_Gamma`` pointing from side ``-`` into side ``+``:
+
+        u^+ - u^- = jump,      (grad u^+ - grad u^-) . n_Gamma = flux_jump
+
+    Assembles the exact SIPG interface RHS functional:
+
+        b_Gamma(v) = int_Gamma [ -flux_jump * {{v}}
+                                 + jump * {{grad v . n_Gamma}}
+                                 + (penalty / h_e) * jump * (v^+ - v^-) ] ds
+
+    When passed to `assemble_system(V, DGPoissonSIPGForm(...), jump_form)` with ``penalty=None``
+    or ``length_measure=None`` (defaults), those parameters are automatically inherited from
+    `DGPoissonSIPGForm` so the jump penalty matches the bilinear form exactly.
+
+    Parameters
+    ----------
+    tag : str
+        Interior facet tag name present in ``mesh.facet_tags`` (e.g. from ``gmsh_disk(..., embed_curves=...)``).
+    jump : float or callable(x, y), default 0.0
+        Prescribed solution jump ``g_J = u^+ - u^-`` across the interface along ``+n_Gamma``.
+    flux_jump : float or callable(x, y), default 0.0
+        Prescribed normal-flux jump ``g_F = (grad u^+ - grad u^-) . n_Gamma`` across the interface.
+    normal : tuple[float, float], callable(x, y), BoundaryCurve, or None, default None
+        Reference orientation vector/field defining the ``- -> +`` normal direction ``n_Gamma``.
+        When ``None``, automatically orients straight lines toward ``+x`` (or ``+y`` if horizontal)
+        and simple closed loops strictly outward (``-`` inside, ``+`` outside).
+    penalty : float, optional
+        SIPG penalty parameter matching `DGPoissonSIPGForm.penalty`. Defaults to inheriting from
+        `DGPoissonSIPGForm` in `assemble_system`, or ``10.0`` when assembled standalone.
+    length_measure : {"inradius", "edge_length"}, optional
+        Characteristic edge length measure matching `DGPoissonSIPGForm.length_measure`. Defaults
+        to inheriting from `DGPoissonSIPGForm` in `assemble_system`, or ``"inradius"`` standalone.
+    """
+
+    def __init__(
+        self,
+        tag: str,
+        jump: ScalarOrFn = 0.0,
+        flux_jump: ScalarOrFn = 0.0,
+        *,
+        normal: Any = None,
+        penalty: float | None = None,
+        length_measure: str | None = None,
+    ) -> None:
+        if not isinstance(tag, str) or not tag.strip():
+            raise ValueError(f"DGInterfaceJumpLinearForm tag must be a non-empty string, got {tag!r}.")
+        if penalty is not None and (isinstance(penalty, bool) or float(penalty) <= 0.0):
+            raise ValueError(f"DGInterfaceJumpLinearForm penalty must be > 0, got {penalty!r}.")
+        if length_measure is not None and length_measure not in ("inradius", "edge_length"):
+            raise ValueError(f"Unknown length_measure '{length_measure}'. Use 'inradius' or 'edge_length'.")
+        self.tag = tag
+        self.jump = jump
+        self.flux_jump = flux_jump
+        self.normal = normal
+        self.penalty = None if penalty is None else float(penalty)
+        self.length_measure = length_measure
+
+    def assemble(
+        self,
+        space,
+        b: np.ndarray,
+        quad_order: int | None = None,
+        *,
+        penalty: float | None = None,
+        length_measure: str | None = None,
+    ) -> None:
+        mesh = space.mesh
+        el = space.element
+        if mesh.dim != 2 or mesh.cell_type not in ("triangle", "quad"):
+            raise NotImplementedError("DGInterfaceJumpLinearForm currently supports 2D triangles and quads.")
+        if not el.dof_layout.discontinuous or el.degree < 1:
+            raise ValueError(
+                f"DGInterfaceJumpLinearForm requires a discontinuous DG element of degree >= 1 "
+                f"(e.g. 'DG_P1', 'DG_P2', 'DG_Q1') paired with DGPoissonSIPGForm, got '{el.name}'."
+            )
+        if self.tag not in mesh.facet_tags:
+            raise KeyError(f"Unknown facet tag '{self.tag}'. Available: {list(mesh.facet_tags)}")
+
+        tagged_edges = np.where(mesh.facet_tags[self.tag])[0]
+        if len(tagged_edges) == 0:
+            raise ValueError(f"Facet tag '{self.tag}' matches no edges in the mesh.")
+        if np.any(mesh.is_boundary_edge[tagged_edges]):
+            raise ValueError(
+                f"DGInterfaceJumpLinearForm tag '{self.tag}' contains exterior boundary edges; "
+                "use interior interface edges (and DirichletBC/NeumannBC for exterior boundaries)."
+            )
+
+        eff_penalty = self.penalty if self.penalty is not None else (float(penalty) if penalty is not None else 10.0)
+        eff_measure = (
+            self.length_measure
+            if self.length_measure is not None
+            else (length_measure if length_measure is not None else "inradius")
+        )
+        if eff_penalty <= 0.0:
+            raise ValueError(f"DGInterfaceJumpLinearForm penalty must be > 0, got {eff_penalty}.")
+        if eff_measure not in ("inradius", "edge_length"):
+            raise ValueError(f"Unknown length_measure '{eff_measure}'. Use 'inradius' or 'edge_length'.")
+
+        is_affine = space.geometry_map.is_affine
+        q_order = (
+            validate_quad_order(quad_order, min_order=1, context="DGInterfaceJumpLinearForm.assemble")
+            if quad_order is not None
+            else recommended_quad_order(
+                el, required_deriv=1, geometry_map=space.geometry_map, base_order=max(2 * el.degree + 1, 4)
+            )
+        )
+        q1d = gauss_legendre_1d(q_order)
+        s = q1d.points[:, 0]
+        w1d = q1d.weights
+        ref_cell = mesh.ref_cell
+        n_le = ref_cell.n_edges
+        n_loc = el.n_dofs
+        cdofs = space.cell_dofs
+
+        cp = mesh.edge_to_cells[tagged_edges, 0]
+        cn = mesh.edge_to_cells[tagged_edges, 1]
+        lep = mesh.edge_local_idx[tagged_edges, 0]
+        len_ = mesh.edge_local_idx[tagged_edges, 1]
+        chord_normals = mesh.facet_outward_normals[tagged_edges]
+        chord_lengths = mesh.edge_lengths[tagged_edges]
+        side_sign = _orient_interface_normals(mesh, tagged_edges, chord_normals, self.normal, self.tag)
+
+        sp_sign = mesh.cell_edge_signs[cp, lep]
+        sn_sign = mesh.cell_edge_signs[cn, len_]
+        flip_n = sp_sign != sn_sign
+
+        n_int = len(tagged_edges)
+        n_q1 = len(s)
+        vp = np.empty((n_int, n_q1, n_loc), dtype=np.float64)
+        gp = np.empty((n_int, n_q1, n_loc, 2), dtype=np.float64)
+        vn = np.empty((n_int, n_q1, n_loc), dtype=np.float64)
+        gn = np.empty((n_int, n_q1, n_loc, 2), dtype=np.float64)
+        pts_q = np.empty((n_int, n_q1, 2), dtype=np.float64)
+        n_q = np.empty((n_int, n_q1, 2), dtype=np.float64)
+        w_ds = np.empty((n_int, n_q1), dtype=np.float64)
+        arc_lengths = np.empty(n_int, dtype=np.float64)
+
+        for le in range(n_le):
+            ref_s = ref_cell.edge_map(le, s)
+            ref_s_rev = ref_cell.edge_map(le, 1.0 - s)
+
+            mp = lep == le
+            if np.any(mp):
+                c_sub = cp[mp]
+                g_p = space.geometry_map.evaluate(mesh, ref_s, c_sub)
+                t_p = el.tabulate(ref_s, max_deriv=1)
+                bp = el.pushforward(t_p, g_p, mesh, c_sub, is_affine=is_affine, geometry_map=space.geometry_map)
+                vp[mp] = bp.values
+                gp[mp] = bp.grads
+                pts_q[mp] = g_p.phys_pts
+                n_sub, w_sub, arc_sub = _facet_geometry_2d(
+                    g_p, le, ref_cell, chord_normals[mp], chord_lengths[mp], w1d, is_affine
+                )
+                n_q[mp] = n_sub
+                w_ds[mp] = w_sub
+                arc_lengths[mp] = arc_sub
+
+            for flipped, r_pts in ((False, ref_s), (True, ref_s_rev)):
+                mn = (len_ == le) & (flip_n == flipped)
+                if np.any(mn):
+                    c_sub = cn[mn]
+                    g_n = space.geometry_map.evaluate(mesh, r_pts, c_sub)
+                    t_n = el.tabulate(r_pts, max_deriv=1)
+                    bn = el.pushforward(t_n, g_n, mesh, c_sub, is_affine=is_affine, geometry_map=space.geometry_map)
+                    vn[mn] = bn.values
+                    gn[mn] = bn.grads
+
+        if eff_measure == "inradius":
+            inradii = _cell_inradii_2d(mesh)
+            h_e = np.minimum(inradii[cp], inradii[cn])
+        else:
+            h_e = arc_lengths
+
+        pen = eff_penalty / h_e
+        dnp = np.einsum("eqia,eqa->eqi", gp, n_q)
+        dnn = np.einsum("eqia,eqa->eqi", gn, n_q)
+
+        g_j = np.broadcast_to(np.asarray(eval_scalar_field(self.jump, pts_q), dtype=np.float64), (n_int, n_q1))
+        g_f = np.broadcast_to(np.asarray(eval_scalar_field(self.flux_jump, pts_q), dtype=np.float64), (n_int, n_q1))
+        sg_j = side_sign[:, None] * g_j
+
+        # b_e(v) = int_e [ -g_F * 0.5*(v_p + v_n)
+        #                  + 0.5 * s_e * g_J * (dnp + dnn)
+        #                  - pen * s_e * g_J * (v_p - v_n) ] ds
+        bp_loc = np.einsum("eq,eqi,eq->ei", -0.5 * g_f - pen[:, None] * sg_j, vp, w_ds) + np.einsum(
+            "eq,eqi,eq->ei", 0.5 * sg_j, dnp, w_ds
+        )
+        bn_loc = np.einsum("eq,eqi,eq->ei", -0.5 * g_f + pen[:, None] * sg_j, vn, w_ds) + np.einsum(
+            "eq,eqi,eq->ei", 0.5 * sg_j, dnn, w_ds
+        )
+
+        np.add.at(b, cdofs[cp].ravel(), bp_loc.ravel())
+        np.add.at(b, cdofs[cn].ravel(), bn_loc.ravel())

@@ -514,7 +514,16 @@ class DirichletBC(BoundaryCondition):
         self.value = value
         self.tag = tag
         self.method = method
-        self.dof_types = self._DEFAULT_DOF_TYPES if dof_types is None else tuple(dof_types)
+        if dof_types is None:
+            layout = space.element.dof_layout
+            val_types = [
+                dt
+                for dt in (*layout.vertex_dofs, *layout.edge_dofs, *layout.face_dofs)
+                if dt == "u" or str(dt).startswith("u_")
+            ]
+            self.dof_types = tuple(dict.fromkeys((*self._DEFAULT_DOF_TYPES, *val_types)))
+        else:
+            self.dof_types = tuple(dof_types)
         self.bc_dofs = space.boundary_dofs(tag=tag, dof_types=self.dof_types)
 
         has_delta = (points is not None) or isinstance(value, PointSourceLinearForm)

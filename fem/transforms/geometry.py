@@ -87,23 +87,52 @@ class AffineMap(GeometryMap):
 
 
 class IsoparametricMap(GeometryMap):
-    """Isoparametric mapping using an arbitrary scalar Lagrange geometry element (e.g. Q1, curved P2/P3)."""
+    """Unified arbitrary-order isoparametric mapping using any continuous scalar Lagrange element (`P{n}`, `Q{n}`, `P{n}_3D`)."""
 
-    def __init__(self, geo_element, use_geo_cells: bool = True) -> None:
+    def __init__(self, geo_element, use_geo_cells: bool | None = None) -> None:
+        if isinstance(geo_element, str):
+            from fem.elements.registry import create_element
+
+            geo_element = create_element(geo_element)
         deg = getattr(geo_element, "degree", None)
         if isinstance(deg, bool) or not isinstance(deg, (int, np.integer)) or int(deg) < 1:
             raise ValueError(
                 f"IsoparametricMap requires a geometry element with integer degree >= 1, "
                 f"got '{getattr(geo_element, 'name', type(geo_element).__name__)}' (degree={deg!r})."
             )
-        if not use_geo_cells and int(deg) != 1:
+        layout = getattr(geo_element, "dof_layout", None)
+        if layout is not None and layout.discontinuous:
+            raise ValueError(
+                f"IsoparametricMap requires a continuous scalar Lagrange element, got discontinuous '{geo_element.name}'."
+            )
+        if getattr(geo_element, "value_shape", ()) != ():
+            raise ValueError(
+                f"IsoparametricMap requires a scalar geometry element, got value_shape={geo_element.value_shape}."
+            )
+        use_gc = (int(deg) > 1) if use_geo_cells is None else bool(use_geo_cells)
+        if not use_gc and int(deg) != 1:
             raise ValueError(
                 f"IsoparametricMap(geo_element='{geo_element.name}', use_geo_cells=False) uses linear vertex "
                 f"connectivity `mesh.cells` and requires a degree-1 geometry element, got degree={int(deg)}."
             )
         self.geo_element = geo_element
-        self.use_geo_cells = use_geo_cells
+        self.use_geo_cells = use_gc
         self.is_affine = False
+
+    @classmethod
+    def for_mesh(cls, mesh) -> IsoparametricMap:
+        """Build the matching IsoparametricMap for `mesh` (`triangle`, `quad`, or `tetra`, order 1..10+)."""
+        from fem.elements.lagrange import LagrangeQuad, LagrangeTetra, LagrangeTriangle
+
+        has_high = mesh.geo_cells is not None and int(mesh.geo_order) >= 2
+        order = int(mesh.geo_order) if has_high else 1
+        if mesh.cell_type == "triangle":
+            return cls(LagrangeTriangle(order), use_geo_cells=has_high)
+        if mesh.cell_type == "quad":
+            return cls(LagrangeQuad(order), use_geo_cells=has_high)
+        if mesh.cell_type == "tetra":
+            return cls(LagrangeTetra(order), use_geo_cells=has_high)
+        raise ValueError(f"IsoparametricMap.for_mesh unsupported for cell_type '{mesh.cell_type}'.")
 
     @property
     def degree(self) -> int:

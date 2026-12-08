@@ -53,6 +53,10 @@ class Mesh:
             )
         if self.geo_cells is not None:
             self.geo_cells = np.asarray(self.geo_cells, dtype=np.int64)
+            if self.geo_cells.ndim != 2 or self.geo_cells.shape[0] != self.cells.shape[0]:
+                raise ValueError(
+                    f"geo_cells must have shape ({self.cells.shape[0]}, n_geo_nodes), got {self.geo_cells.shape}."
+                )
         self.boundary_facets = {
             k: np.asarray(v, dtype=np.int64).reshape(-1, self.dim) for k, v in self.boundary_facets.items()
         }
@@ -77,6 +81,8 @@ class Mesh:
 
     def _ensure_positive_orientation(self) -> None:
         """Ensure every cell has positive orientation without sorting vertex IDs globally."""
+        from fem.elements.lagrange import lagrange_orientation_flip_perm
+
         pts = self.points[self.cells]
         if self.cell_type == "triangle":
             v1 = pts[:, 1] - pts[:, 0]
@@ -85,15 +91,9 @@ class Mesh:
             neg = signed < 0.0
             if np.any(neg):
                 self.cells[neg, 1], self.cells[neg, 2] = (self.cells[neg, 2].copy(), self.cells[neg, 1].copy())
-                if self.geo_cells is not None:
-                    n_geo = self.geo_cells.shape[1]
-                    if n_geo == 6:
-                        # Canonical P2: [v0, v1, v2, e0(1-2), e1(0-2), e2(0-1)]
-                        perm = [0, 2, 1, 3, 5, 4]
-                        self.geo_cells[neg] = self.geo_cells[neg][:, perm]
-                    elif n_geo == 10:
-                        # Canonical P3: [v0, v1, v2, e0a, e0b, e1a, e1b, e2a, e2b, c]
-                        perm = [0, 2, 1, 4, 3, 7, 8, 5, 6, 9]
+                if self.geo_cells is not None and self.geo_order >= 2:
+                    perm = lagrange_orientation_flip_perm("triangle", self.geo_order)
+                    if self.geo_cells.shape[1] == len(perm):
                         self.geo_cells[neg] = self.geo_cells[neg][:, perm]
         elif self.cell_type == "quad":
             v1 = pts[:, 1] - pts[:, 0]
@@ -102,6 +102,10 @@ class Mesh:
             neg = signed < 0.0
             if np.any(neg):
                 self.cells[neg] = self.cells[neg][:, [0, 3, 2, 1]]
+                if self.geo_cells is not None and self.geo_order >= 2:
+                    perm = lagrange_orientation_flip_perm("quad", self.geo_order)
+                    if self.geo_cells.shape[1] == len(perm):
+                        self.geo_cells[neg] = self.geo_cells[neg][:, perm]
         elif self.cell_type == "tetra":
             d1 = pts[:, 1] - pts[:, 0]
             d2 = pts[:, 2] - pts[:, 0]
@@ -110,6 +114,10 @@ class Mesh:
             neg = dets < 0.0
             if np.any(neg):
                 self.cells[neg, 2], self.cells[neg, 3] = (self.cells[neg, 3].copy(), self.cells[neg, 2].copy())
+                if self.geo_cells is not None and self.geo_order >= 2:
+                    perm = lagrange_orientation_flip_perm("tetra", self.geo_order)
+                    if self.geo_cells.shape[1] == len(perm):
+                        self.geo_cells[neg] = self.geo_cells[neg][:, perm]
 
     def _build_topology(self) -> None:
         """Build canonical edge/face incidence tables, signs, normals, and facet tags."""
@@ -372,11 +380,16 @@ class Mesh:
         n_edges = self.n_edges
         n_cells = self.n_cells
 
-        if self.geo_cells is not None and self.geo_order == 2 and self.geo_cells.shape[1] == 6:
-            c0 = self.edge_to_cells[:, 0]
-            le0 = self.edge_local_idx[:, 0]
-            mid_nodes = self.geo_cells[c0, 3 + le0]
-            edge_mids = self.points[mid_nodes]
+        if self.geo_cells is not None and self.geo_order >= 2 and self.geo_order % 2 == 0:
+            p_g = self.geo_order
+            if self.geo_cells.shape[1] == (p_g + 1) * (p_g + 2) // 2:
+                c0 = self.edge_to_cells[:, 0]
+                le0 = self.edge_local_idx[:, 0]
+                mid_offset = p_g // 2 - 1
+                mid_nodes = self.geo_cells[c0, 3 + le0 * (p_g - 1) + mid_offset]
+                edge_mids = self.points[mid_nodes]
+            else:
+                edge_mids = 0.5 * (self.points[self.edges[:, 0]] + self.points[self.edges[:, 1]])
         else:
             edge_mids = 0.5 * (self.points[self.edges[:, 0]] + self.points[self.edges[:, 1]])
 

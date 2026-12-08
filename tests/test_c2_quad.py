@@ -292,7 +292,7 @@ def test_c2_quad_evaluate_at_points_jets_and_viz_d3(name):
     if name in ("BiquinticHermite", "C2Q60"):
         bm = plot_basis_matplotlib(name, basis_indices=[0], subdivisions=3, cols=1, component="dxxx")
         plt.close(bm)
-        bp = plot_basis_plotly(name, basis_indices=[0], subdivisions=3, cols=1, component="dxxx")
+        bp = plot_basis_plotly(name, basis_indices=[0], subdivisions=3, component="dxxx")
         assert len(bp.data) >= 2
 
 

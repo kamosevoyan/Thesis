@@ -9,6 +9,62 @@ import numpy as np
 
 from fem.mesh.mesh import Mesh
 
+GMSH_MAX_ORDER: int = 10
+
+
+def _validate_gmsh_order(order: int) -> int:
+    """Validate that geometric mesh `order` is an integer supported by Gmsh (`1..10`)."""
+    if isinstance(order, bool) or not isinstance(order, (int, np.integer)):
+        raise TypeError(f"Gmsh mesh `order` must be an integer in 1..{GMSH_MAX_ORDER}, got {type(order).__name__}.")
+    ord_i = int(order)
+    if ord_i < 1 or ord_i > GMSH_MAX_ORDER:
+        raise ValueError(f"Gmsh supports geometric element orders 1..{GMSH_MAX_ORDER}, got order={ord_i}.")
+    return ord_i
+
+
+def _apply_gmsh_high_order(gmsh, order: int, cell_type: str) -> None:
+    """Elevate an active Gmsh mesh to geometric `order > 1` with fast high-order curving optimization."""
+    if order <= 1:
+        return
+    gmsh.option.setNumber("Mesh.SecondOrderLinear", 0)
+    gmsh.model.mesh.setOrder(order)
+    use_full_opt = (
+        (cell_type == "triangle" and order <= 5)
+        or (cell_type == "quad" and order <= 4)
+        or (cell_type == "tetra" and order <= 2)
+    )
+    gmsh.model.mesh.optimize("HighOrder" if use_full_opt else "HighOrderFastCurving")
+
+
+def _gmsh_to_canonical_perm(gmsh, cell_type: str, order: int) -> tuple[int, int, np.ndarray]:
+    """Return `(gmsh_etype, n_nodes, perm)` mapping Gmsh node ordering to canonical Lagrange ordering."""
+    from fem.elements.lagrange import lagrange_reference_nodes
+
+    fam_map = {"triangle": "Triangle", "quad": "Quadrangle", "tetra": "Tetrahedron"}
+    if cell_type not in fam_map:
+        raise ValueError(f"Unsupported Gmsh cell_type '{cell_type}'.")
+    etype = int(gmsh.model.mesh.getElementType(fam_map[cell_type], order))
+    _, dim, _, n_nodes, coords, _ = gmsh.model.mesh.getElementProperties(etype)
+    gmsh_pts = np.asarray(coords, dtype=np.float64).reshape(int(n_nodes), int(dim))
+    if cell_type == "quad":
+        gmsh_pts = 0.5 * (gmsh_pts + 1.0)
+
+    gmsh_key_to_idx: dict[tuple[int, ...], int] = {}
+    for idx, pt in enumerate(gmsh_pts):
+        key = tuple(int(round(float(v) * order)) for v in pt)
+        gmsh_key_to_idx[key] = idx
+
+    canon_pts = lagrange_reference_nodes(cell_type, order)
+    perm = np.empty(len(canon_pts), dtype=np.int64)
+    for c_idx, pt in enumerate(canon_pts):
+        key = tuple(int(round(float(v) * order)) for v in pt)
+        if key not in gmsh_key_to_idx:
+            raise RuntimeError(
+                f"Failed to match canonical {cell_type} order-{order} node {key} against Gmsh etype {etype}."
+            )
+        perm[c_idx] = gmsh_key_to_idx[key]
+    return etype, int(n_nodes), perm
+
 
 def structured_rectangle_tri(
     nx: int,
@@ -145,48 +201,27 @@ def structured_box_tet(
 def _extract_gmsh_2d_mesh(
     physical_curve_groups: dict[str, int], surface_group: int, order: int = 1, recombine: bool = False
 ) -> Mesh:
-    """Safely extract 2D Mesh from active Gmsh model using explicit node-tag mapping."""
+    """Safely extract 2D Mesh (orders 1..10, triangles or quads) from active Gmsh model."""
     import gmsh
 
-    # Extract all nodes belonging to the surface physical group (or entire mesh for high order)
-    # Note: gmsh.model.mesh.getNodes() includes geometry-only nodes if unused; filter via elements!
+    order = _validate_gmsh_order(order)
     node_tags, node_coords, _ = gmsh.model.mesh.getNodes()
     coords_all = np.asarray(node_coords, dtype=np.float64).reshape(-1, 3)[:, :2]
     tag_to_global = {int(t): i for i, t in enumerate(node_tags)}
 
     element_types, _, element_node_tags = gmsh.model.mesh.getElements(dim=2)
+    cell_type = "quad" if recombine else "triangle"
+    n_primary = 4 if recombine else 3
+    target_etype, n_nodes, perm = _gmsh_to_canonical_perm(gmsh, cell_type, order)
 
-    if recombine:
-        target_etype = {1: 3, 2: 10}[order] if order in (1, 2) else 3
-        if target_etype not in element_types and 3 in element_types:
-            target_etype = 3
-        if target_etype not in element_types:
-            raise RuntimeError(f"Expected quads (etype {target_etype}) from recombined Gmsh mesh, got {element_types}.")
-        raw = next(nodes for et, nodes in zip(element_types, element_node_tags) if et == target_etype)
-        n_nodes = 9 if target_etype == 10 else 4
-        raw = np.asarray([tag_to_global[int(t)] for t in raw], dtype=np.int64).reshape(-1, n_nodes)
-        cell_type = "quad"
-        cells = raw[:, :4].copy()
-        geo_cells = raw if target_etype == 10 else None
-    else:
-        target_etype = {1: 2, 2: 9, 3: 21}[order]
-        if target_etype not in element_types:
-            raise RuntimeError(f"Expected Gmsh element type {target_etype} for order={order}, got {element_types}.")
-        raw = next(nodes for et, nodes in zip(element_types, element_node_tags) if et == target_etype)
-        n_nodes = {1: 3, 2: 6, 3: 10}[order]
-        raw = np.asarray([tag_to_global[int(t)] for t in raw], dtype=np.int64).reshape(-1, n_nodes)
-        cell_type = "triangle"
-        cells = raw[:, :3].copy()
-        if order == 1:
-            geo_cells = None
-        elif order == 2:
-            # Gmsh tri6: [0,1,2, 3:(0.5,0), 4:(0.5,0.5), 5:(0,0.5)]
-            # Canonical: [0,1,2, e0(4), e1(5), e2(3)]
-            geo_cells = raw[:, [0, 1, 2, 4, 5, 3]].copy()
-        elif order == 3:
-            # Gmsh tri10: [0,1,2, 3:(1/3,0), 4:(2/3,0), 5:(2/3,1/3), 6:(1/3,2/3), 7:(0,2/3), 8:(0,1/3), 9:(1/3,1/3)]
-            # Canonical: [0,1,2, e0a(5), e0b(6), e1a(8), e1b(7), e2a(3), e2b(4), center(9)]
-            geo_cells = raw[:, [0, 1, 2, 5, 6, 8, 7, 3, 4, 9]].copy()
+    if target_etype not in element_types:
+        raise RuntimeError(
+            f"Expected Gmsh {cell_type} elements (etype {target_etype}, order={order}), got {list(element_types)}."
+        )
+    raw = next(nodes for et, nodes in zip(element_types, element_node_tags) if int(et) == target_etype)
+    raw = np.asarray([tag_to_global[int(t)] for t in raw], dtype=np.int64).reshape(-1, n_nodes)
+    cells = raw[:, :n_primary].copy()
+    geo_cells = raw[:, perm].copy() if order > 1 else None
 
     # Compact point array so unused points (e.g., circle center geo point) are removed cleanly
     used_indices = np.unique(geo_cells if geo_cells is not None else cells)
@@ -197,7 +232,7 @@ def _extract_gmsh_2d_mesh(
     if geo_cells is not None:
         geo_cells = old_to_new[geo_cells]
 
-    # Extract 1D boundary line facets per physical group using primary vertex endpoints
+    # Extract 1D boundary line facets per physical group using primary vertex endpoints (works for all orders 1..10)
     boundary_facets: dict[str, np.ndarray] = {}
     for name, pg_tag in physical_curve_groups.items():
         entities = gmsh.model.getEntitiesForPhysicalGroup(dim=1, tag=pg_tag)
@@ -205,11 +240,10 @@ def _extract_gmsh_2d_mesh(
         for ent in entities:
             etypes, _, enodes = gmsh.model.mesh.getElements(dim=1, tag=ent)
             for et, nodes in zip(etypes, enodes):
-                # et=1: 2-node line, et=8: 3-node line, et=26: 4-node line -> first 2 nodes are endpoints
-                stride = {1: 2, 8: 3, 26: 4}.get(int(et))
-                if stride is None:
+                _, d_e, _, stride, _, n_prim_e = gmsh.model.mesh.getElementProperties(int(et))
+                if int(d_e) != 1 or int(n_prim_e) != 2:
                     continue
-                arr = np.asarray([tag_to_global[int(t)] for t in nodes], dtype=np.int64).reshape(-1, stride)
+                arr = np.asarray([tag_to_global[int(t)] for t in nodes], dtype=np.int64).reshape(-1, int(stride))
                 segs.append(old_to_new[arr[:, :2]])
         boundary_facets[name] = np.concatenate(segs, axis=0) if segs else np.zeros((0, 2), dtype=np.int64)
 
@@ -217,6 +251,55 @@ def _extract_gmsh_2d_mesh(
         points=points,
         cells=cells,
         cell_type=cell_type,
+        boundary_facets=boundary_facets,
+        geo_cells=geo_cells,
+        geo_order=order,
+    )
+
+
+def _extract_gmsh_3d_mesh(bnd_face_entities: dict[str, list[int]], order: int = 1) -> Mesh:
+    """Safely extract 3D tetrahedral Mesh (orders 1..10) from active Gmsh model."""
+    import gmsh
+
+    order = _validate_gmsh_order(order)
+    node_tags, node_coords, _ = gmsh.model.mesh.getNodes()
+    coords_all = np.asarray(node_coords, dtype=np.float64).reshape(-1, 3)
+    tag_to_global = {int(t): i for i, t in enumerate(node_tags)}
+
+    etypes3, _, enodes3 = gmsh.model.mesh.getElements(dim=3)
+    target_etype, n_nodes, perm = _gmsh_to_canonical_perm(gmsh, "tetra", order)
+    if target_etype not in etypes3:
+        raise RuntimeError(f"Expected Gmsh tetra elements (etype {target_etype}, order={order}), got {list(etypes3)}.")
+    raw = next(nodes for et, nodes in zip(etypes3, enodes3) if int(et) == target_etype)
+    raw = np.asarray([tag_to_global[int(t)] for t in raw], dtype=np.int64).reshape(-1, n_nodes)
+    cells = raw[:, :4].copy()
+    geo_cells = raw[:, perm].copy() if order > 1 else None
+
+    used_indices = np.unique(geo_cells if geo_cells is not None else cells)
+    old_to_new = np.full(coords_all.shape[0], -1, dtype=np.int64)
+    old_to_new[used_indices] = np.arange(len(used_indices), dtype=np.int64)
+    points = coords_all[used_indices]
+    cells = old_to_new[cells]
+    if geo_cells is not None:
+        geo_cells = old_to_new[geo_cells]
+
+    boundary_facets: dict[str, np.ndarray] = {}
+    for name, surf_tags in bnd_face_entities.items():
+        faces = []
+        for s_tag in surf_tags:
+            etypes2, _, enodes2 = gmsh.model.mesh.getElements(dim=2, tag=s_tag)
+            for et, nodes in zip(etypes2, enodes2):
+                _, d_f, _, stride, _, n_prim_f = gmsh.model.mesh.getElementProperties(int(et))
+                if int(d_f) != 2 or int(n_prim_f) != 3:
+                    continue
+                arr = np.asarray([tag_to_global[int(t)] for t in nodes], dtype=np.int64).reshape(-1, int(stride))
+                faces.append(old_to_new[arr[:, :3]])
+        boundary_facets[name] = np.concatenate(faces, axis=0) if faces else np.zeros((0, 3), dtype=np.int64)
+
+    return Mesh(
+        points=points,
+        cells=cells,
+        cell_type="tetra",
         boundary_facets=boundary_facets,
         geo_cells=geo_cells,
         geo_order=order,
@@ -882,6 +965,7 @@ def gmsh_disk(
     """
     import gmsh
 
+    order = _validate_gmsh_order(order)
     if boundary_split is None:
         boundary_split = {"outer": [0, 1, 2, 3]}
 
@@ -891,6 +975,11 @@ def gmsh_disk(
 
     use_recombine = to_quads is True or to_quads == "recombine"
     use_split = to_quads == "split"
+    if use_split and order > 1:
+        raise ValueError(
+            f"gmsh_disk(..., order={order}, to_quads='split') is unsupported; use to_quads=True ('recombine') "
+            "or gmsh_disk_quad(..., order=...) for high-order curved quads."
+        )
 
     gmsh.initialize()
     try:
@@ -953,12 +1042,8 @@ def gmsh_disk(
             }
             surf_group = gmsh.model.addPhysicalGroup(2, [plane], name="surface")
 
-        if order > 1:
-            gmsh.option.setNumber("Mesh.SecondOrderLinear", 0)
         gmsh.model.mesh.generate(2)
-        if order > 1:
-            gmsh.model.mesh.setOrder(order)
-            gmsh.model.mesh.optimize("HighOrder")
+        _apply_gmsh_high_order(gmsh, order, "quad" if use_recombine else "triangle")
 
         mesh = _extract_gmsh_2d_mesh(curve_groups, surf_group, order=order, recombine=use_recombine)
         if use_split:
@@ -1024,6 +1109,7 @@ def gmsh_disk_quad(
     """
     import gmsh
 
+    order = _validate_gmsh_order(order)
     if boundary_split is None:
         boundary_split = {"outer": [0, 1, 2, 3]}
 
@@ -1107,12 +1193,8 @@ def gmsh_disk_quad(
             }
             surf_group = gmsh.model.addPhysicalGroup(2, [plane], name="surface")
 
-        if order > 1:
-            gmsh.option.setNumber("Mesh.SecondOrderLinear", 0)
         gmsh.model.mesh.generate(2)
-        if order > 1:
-            gmsh.model.mesh.setOrder(order)
-            gmsh.model.mesh.optimize("HighOrder")
+        _apply_gmsh_high_order(gmsh, order, "quad")
 
         return _extract_gmsh_2d_mesh(curve_groups, surf_group, order=order, recombine=True)
     finally:
@@ -1127,15 +1209,21 @@ def gmsh_rectangle(
     embed_points: list[tuple[float, float, float]] | None = None,
     embed_curves: Any = None,
     to_quads: bool | str = False,
+    order: int = 1,
 ) -> Mesh:
-    """Generate a 2D unstructured/recombined/split mesh on a rectangle using Gmsh."""
+    """Generate a 2D unstructured/recombined/split mesh on a rectangle using Gmsh (orders 1..10)."""
     import gmsh
 
+    order = _validate_gmsh_order(order)
     x0, x1 = float(x_bounds[0]), float(x_bounds[1])
     y0, y1 = float(y_bounds[0]), float(y_bounds[1])
     norm_curves = _normalize_embed_curves(embed_curves, reserved_tags={"bottom", "right", "top", "left"})
     use_recombine = recombine or (to_quads is True) or (to_quads == "recombine")
     use_split = to_quads == "split"
+    if use_split and order > 1:
+        raise ValueError(
+            f"gmsh_rectangle(..., order={order}, to_quads='split') is unsupported; use to_quads=True ('recombine') instead."
+        )
 
     if norm_curves:
         gmsh.initialize()
@@ -1153,7 +1241,8 @@ def gmsh_rectangle(
                 curve_groups[tag] = gmsh.model.addPhysicalGroup(1, c_ids, name=tag)
             surf_group = gmsh.model.addPhysicalGroup(2, surfs, name="surface")
             gmsh.model.mesh.generate(2)
-            mesh = _extract_gmsh_2d_mesh(curve_groups, surf_group, order=1, recombine=use_recombine)
+            _apply_gmsh_high_order(gmsh, order, "quad" if use_recombine else "triangle")
+            mesh = _extract_gmsh_2d_mesh(curve_groups, surf_group, order=order, recombine=use_recombine)
             if use_split:
                 mesh = mesh.to_quads()
             return mesh
@@ -1234,7 +1323,8 @@ def gmsh_rectangle(
         surf_group = gmsh.model.addPhysicalGroup(2, [plane], name="surface")
 
         gmsh.model.mesh.generate(2)
-        mesh = _extract_gmsh_2d_mesh(curve_groups, surf_group, order=1, recombine=use_recombine)
+        _apply_gmsh_high_order(gmsh, order, "quad" if use_recombine else "triangle")
+        mesh = _extract_gmsh_2d_mesh(curve_groups, surf_group, order=order, recombine=use_recombine)
         if use_split:
             mesh = mesh.to_quads()
         return mesh
@@ -1242,9 +1332,17 @@ def gmsh_rectangle(
         gmsh.finalize()
 
 
-def gmsh_lshape(mesh_size: float = 0.15, recombine: bool = False, to_quads: bool | str = False) -> Mesh:
-    r"""Generate an L-shaped domain [0,2]^2 \ (1,2]^2 using Gmsh (optionally as quads)."""
+def gmsh_lshape(mesh_size: float = 0.15, recombine: bool = False, to_quads: bool | str = False, order: int = 1) -> Mesh:
+    r"""Generate an L-shaped domain [0,2]^2 \ (1,2]^2 using Gmsh (optionally as quads, orders 1..10)."""
     import gmsh
+
+    order = _validate_gmsh_order(order)
+    use_recombine = recombine or (to_quads is True) or (to_quads == "recombine")
+    use_split = to_quads == "split"
+    if use_split and order > 1:
+        raise ValueError(
+            f"gmsh_lshape(..., order={order}, to_quads='split') is unsupported; use to_quads=True ('recombine') instead."
+        )
 
     gmsh.initialize()
     try:
@@ -1257,8 +1355,6 @@ def gmsh_lshape(mesh_size: float = 0.15, recombine: bool = False, to_quads: bool
         plane = gmsh.model.geo.addPlaneSurface([loop])
         gmsh.model.geo.synchronize()
 
-        use_recombine = recombine or (to_quads is True) or (to_quads == "recombine")
-        use_split = to_quads == "split"
         if use_recombine:
             gmsh.model.mesh.setRecombine(2, plane)
             gmsh.option.setNumber("Mesh.RecombinationAlgorithm", 1)
@@ -1266,7 +1362,8 @@ def gmsh_lshape(mesh_size: float = 0.15, recombine: bool = False, to_quads: bool
         curve_groups = {"outer": gmsh.model.addPhysicalGroup(1, lines, name="outer")}
         surf_group = gmsh.model.addPhysicalGroup(2, [plane], name="surface")
         gmsh.model.mesh.generate(2)
-        mesh = _extract_gmsh_2d_mesh(curve_groups, surf_group, order=1, recombine=use_recombine)
+        _apply_gmsh_high_order(gmsh, order, "quad" if use_recombine else "triangle")
+        mesh = _extract_gmsh_2d_mesh(curve_groups, surf_group, order=order, recombine=use_recombine)
         if use_split:
             mesh = mesh.to_quads()
         return mesh
@@ -1275,11 +1372,15 @@ def gmsh_lshape(mesh_size: float = 0.15, recombine: bool = False, to_quads: bool
 
 
 def gmsh_sphere(
-    radius: float = 1.0, mesh_size: float = 0.35, embed_points: list[tuple[float, float, float, float]] | None = None
+    radius: float = 1.0,
+    mesh_size: float = 0.35,
+    embed_points: list[tuple[float, float, float, float]] | None = None,
+    order: int = 1,
 ) -> Mesh:
-    """Generate a 3D tetrahedral mesh of a ball of given radius using Gmsh."""
+    """Generate a 3D tetrahedral mesh of a ball of given radius using Gmsh (orders 1..10)."""
     import gmsh
 
+    order = _validate_gmsh_order(order)
     gmsh.initialize()
     try:
         gmsh.option.setNumber("General.Terminal", 0)
@@ -1320,31 +1421,8 @@ def gmsh_sphere(
             gmsh.option.setNumber("Mesh.MeshSizeExtendFromBoundary", 0)
             gmsh.option.setNumber("Mesh.MeshSizeFromPoints", 0)
         gmsh.model.mesh.generate(3)
-
-        node_tags, node_coords, _ = gmsh.model.mesh.getNodes()
-        points = np.asarray(node_coords, dtype=np.float64).reshape(-1, 3)
-        tag_to_idx = {int(t): i for i, t in enumerate(node_tags)}
-
-        etypes3, _, enodes3 = gmsh.model.mesh.getElements(dim=3)
-        raw_tets = next(nodes for et, nodes in zip(etypes3, enodes3) if et == 4)
-        cells = np.asarray([tag_to_idx[int(t)] for t in raw_tets], dtype=np.int64).reshape(-1, 4)
-
-        bnd_faces = []
-        for tag in bnd_tags:
-            etypes2, _, enodes2 = gmsh.model.mesh.getElements(dim=2, tag=tag)
-            for et, nodes in zip(etypes2, enodes2):
-                if et == 2:
-                    arr = np.asarray([tag_to_idx[int(t)] for t in nodes], dtype=np.int64).reshape(-1, 3)
-                    bnd_faces.append(arr)
-
-        return Mesh(
-            points=points,
-            cells=cells,
-            cell_type="tetra",
-            boundary_facets={
-                "outer": np.concatenate(bnd_faces, axis=0) if bnd_faces else np.zeros((0, 3), dtype=np.int64)
-            },
-        )
+        _apply_gmsh_high_order(gmsh, order, "tetra")
+        return _extract_gmsh_3d_mesh({"outer": bnd_tags}, order=order)
     finally:
         gmsh.finalize()
 
@@ -1353,6 +1431,7 @@ def gmsh_ellipse(
     rx: float = 1.5,
     ry: float = 1.0,
     mesh_size: float = 0.25,
+    order: int = 1,
     transfinite_n: int | None = None,
     embed_points: list[tuple[float, float, float]] | None = None,
     embed_curves: Any = None,
@@ -1360,15 +1439,20 @@ def gmsh_ellipse(
     transfinite_radial_n: int | None = None,
     transfinite_arrangement: str = "Alternate",
 ) -> Mesh:
-    """Generate a triangular (or quad) ellipse mesh `(x/rx)^2 + (y/ry)^2 <= 1` using Gmsh."""
+    """Generate a triangular (or quad) ellipse mesh `(x/rx)^2 + (y/ry)^2 <= 1` using Gmsh (orders 1..10)."""
     import gmsh
 
+    order = _validate_gmsh_order(order)
     norm_curves = _normalize_embed_curves(embed_curves, reserved_tags={"outer"})
     if transfinite_n is not None and norm_curves:
         raise ValueError("`transfinite_n` O-grid structured meshing is incompatible with `embed_curves`.")
 
     use_recombine = to_quads is True or to_quads == "recombine"
     use_split = to_quads == "split"
+    if use_split and order > 1:
+        raise ValueError(
+            f"gmsh_ellipse(..., order={order}, to_quads='split') is unsupported; use to_quads=True ('recombine') instead."
+        )
 
     gmsh.initialize()
     try:
@@ -1424,7 +1508,8 @@ def gmsh_ellipse(
             curve_groups = {"outer": gmsh.model.addPhysicalGroup(1, all_arcs, name="outer")}
             surf_group = gmsh.model.addPhysicalGroup(2, [plane], name="surface")
         gmsh.model.mesh.generate(2)
-        mesh = _extract_gmsh_2d_mesh(curve_groups, surf_group, order=1, recombine=use_recombine)
+        _apply_gmsh_high_order(gmsh, order, "quad" if use_recombine else "triangle")
+        mesh = _extract_gmsh_2d_mesh(curve_groups, surf_group, order=order, recombine=use_recombine)
         if use_split:
             mesh = mesh.to_quads()
             # Project newly inserted chord midpoints onto exact ellipse (x/rx)^2 + (y/ry)^2 = 1

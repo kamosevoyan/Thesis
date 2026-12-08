@@ -7,7 +7,7 @@ from dataclasses import dataclass
 import numpy as np
 
 from fem.elements.base import FiniteElement
-from fem.elements.lagrange import LagrangeP2, LagrangeP3, LagrangeQ1
+from fem.elements.lagrange import LagrangeQuad, LagrangeTetra, LagrangeTriangle, lagrange_tri_face_lattice
 from fem.mesh.mesh import Mesh
 from fem.transforms.geometry import (
     AffineMap,
@@ -97,11 +97,14 @@ class FunctionSpace:
         if mesh.cell_type == "quad":
             if element is not None and getattr(element, "macro_mode", None) == "quad_diag":
                 return FVSDiagonalMap()
-            return IsoparametricMap(LagrangeQ1(), use_geo_cells=False)
-        if mesh.geo_cells is not None and mesh.geo_order == 2:
-            return IsoparametricMap(LagrangeP2(), use_geo_cells=True)
-        if mesh.geo_cells is not None and mesh.geo_order == 3:
-            return IsoparametricMap(LagrangeP3(), use_geo_cells=True)
+            if mesh.geo_cells is not None and mesh.geo_order >= 2:
+                return IsoparametricMap(LagrangeQuad(mesh.geo_order), use_geo_cells=True)
+            return IsoparametricMap(LagrangeQuad(1), use_geo_cells=False)
+        if mesh.geo_cells is not None and mesh.geo_order >= 2:
+            if mesh.cell_type == "triangle":
+                return IsoparametricMap(LagrangeTriangle(mesh.geo_order), use_geo_cells=True)
+            if mesh.cell_type == "tetra":
+                return IsoparametricMap(LagrangeTetra(mesh.geo_order), use_geo_cells=True)
         return AffineMap()
 
     def _build_dofmap(self) -> None:
@@ -121,11 +124,6 @@ class FunctionSpace:
                 self.dof_coords = self.geometry_map.evaluate(mesh, ref_c).phys_pts.reshape(-1, dim)
             elif n_local == mesh.ref_cell.n_vertices:
                 self.dof_coords = mesh.points[mesh.cells].reshape(-1, dim)
-            elif mesh.cell_type == "triangle" and n_local == 6:
-                ref_p2 = np.array(
-                    [[0.0, 0.0], [1.0, 0.0], [0.0, 1.0], [0.5, 0.5], [0.0, 0.5], [0.5, 0.0]], dtype=np.float64
-                )
-                self.dof_coords = self.geometry_map.evaluate(mesh, ref_p2).phys_pts.reshape(-1, dim)
             else:
                 if not self.geometry_map.is_affine:
                     c_ref = mesh.ref_cell.vertices.mean(axis=0, keepdims=True)
@@ -140,6 +138,8 @@ class FunctionSpace:
             self.dof_entity_id = np.repeat(np.arange(n_cells, dtype=np.int64), n_local)
             self.vertex_dof_map = np.full((mesh.n_points, 0), -1, dtype=np.int64)
             self.edge_dof_map = np.full((mesh.n_edges, 0), -1, dtype=np.int64)
+            n_faces_0 = mesh.faces.shape[0] if dim == 3 else 0
+            self.face_dof_map = np.full((n_faces_0, 0), -1, dtype=np.int64)
             self.active_vertices = np.unique(mesh.cells)
             self.is_mixed = False
             self._cell_to_group = np.zeros((n_cells, 2), dtype=np.int64)
@@ -201,6 +201,7 @@ class FunctionSpace:
 
         self.vertex_dof_map = np.full((mesh.n_points, k_v), -1, dtype=np.int64)
         self.edge_dof_map = np.full((mesh.n_edges, k_e), -1, dtype=np.int64)
+        self.face_dof_map = np.full((mesh.faces.shape[0] if dim == 3 else 0, k_f), -1, dtype=np.int64)
 
         ve_cols = []
 
@@ -239,10 +240,21 @@ class FunctionSpace:
                 self.dof_entity_kind[idx] = "edge"
                 self.dof_entity_id[idx] = e_ids
 
-            if (not self.geometry_map.is_affine) and dim == 2:
-                # Update edge DOF coordinates using physical curvilinear mapping
-                c0 = mesh.edge_to_cells[:, 0]
-                le0 = mesh.edge_local_idx[:, 0]
+            if not self.geometry_map.is_affine:
+                # Update edge DOF coordinates using physical curvilinear mapping (2D & 3D)
+                if dim == 2:
+                    c0 = mesh.edge_to_cells[:, 0]
+                    le0 = mesh.edge_local_idx[:, 0]
+                else:
+                    # Pick one incident (cell, local_edge) per global 3D edge
+                    c0 = np.empty(mesh.n_edges, dtype=np.int64)
+                    le0 = np.empty(mesh.n_edges, dtype=np.int64)
+                    n_le = mesh.ref_cell.n_edges
+                    flat_e = mesh.cell_to_edges.ravel()
+                    flat_c = np.repeat(np.arange(n_cells, dtype=np.int64), n_le)
+                    flat_le = np.tile(np.arange(n_le, dtype=np.int64), n_cells)
+                    c0[flat_e] = flat_c
+                    le0[flat_e] = flat_le
                 signs0 = mesh.cell_edge_signs[c0, le0]
                 for le in range(mesh.ref_cell.n_edges):
                     mask_le = le0 == le
@@ -277,16 +289,77 @@ class FunctionSpace:
         if k_f > 0 and dim == 3:
             n_faces = mesh.faces.shape[0]
             f_ids = np.arange(n_faces, dtype=np.int64)
-            f_centroids = mesh.points[mesh.faces].mean(axis=1)
-            for d, dtype_name in enumerate(layout.face_dofs):
-                idx = f_base + f_ids * k_f + d
-                self.dof_types[idx] = dtype_name
-                self.dof_coords[idx] = f_centroids
-                self.dof_entity_kind[idx] = "face"
-                self.dof_entity_id[idx] = f_ids
-            cell_f_dofs = (f_base + mesh.cell_to_faces[:, :, None] * k_f + np.arange(k_f)[None, None, :]).reshape(
-                n_cells, -1
-            )
+            f_dofs = f_base + f_ids[:, None] * k_f + np.arange(k_f, dtype=np.int64)[None, :]
+            self.face_dof_map = f_dofs
+            p_el = self.element.degree
+            face_lat = lagrange_tri_face_lattice(p_el) if k_f == max(0, (p_el - 1) * (p_el - 2) // 2) else ()
+            if len(face_lat) == k_f and k_f > 0:
+                fp = mesh.points[mesh.faces]  # (N_f, 3, 3)
+                for d, dtype_name in enumerate(layout.face_dofs):
+                    b0, b1, b2 = face_lat[d]
+                    idx = f_dofs[:, d]
+                    self.dof_types[idx] = dtype_name
+                    self.dof_coords[idx] = (b0 * fp[:, 0] + b1 * fp[:, 1] + b2 * fp[:, 2]) / float(p_el)
+                    self.dof_entity_kind[idx] = "face"
+                    self.dof_entity_id[idx] = f_ids
+
+                # Compute exact 6-way orientation permutation from local face vertices to canonical sorted global face
+                lat_idx = {tup: pos for pos, tup in enumerate(face_lat)}
+                n_lf = mesh.ref_cell.n_faces
+                local_faces_arr = np.asarray(mesh.ref_cell.local_faces, dtype=np.int64)
+                face_offsets = np.empty((n_cells, n_lf, k_f), dtype=np.int64)
+                perm_cache: dict[tuple[int, int, int], np.ndarray] = {}
+                for r0 in range(3):
+                    for r1 in range(3):
+                        for r2 in range(3):
+                            if len({r0, r1, r2}) == 3:
+                                perm_arr = np.empty(k_f, dtype=np.int64)
+                                for d, (b0, b1, b2) in enumerate(face_lat):
+                                    gb = [0, 0, 0]
+                                    gb[r0], gb[r1], gb[r2] = b0, b1, b2
+                                    perm_arr[d] = lat_idx[(gb[0], gb[1], gb[2])]
+                                perm_cache[(r0, r1, r2)] = perm_arr
+
+                for lf in range(n_lf):
+                    lv = mesh.cells[:, local_faces_arr[lf]]  # (N_c, 3)
+                    r0 = (lv[:, 0] > lv[:, 1]).astype(np.int64) + (lv[:, 0] > lv[:, 2]).astype(np.int64)
+                    r1 = (lv[:, 1] > lv[:, 0]).astype(np.int64) + (lv[:, 1] > lv[:, 2]).astype(np.int64)
+                    r2 = 3 - r0 - r1
+                    for key, perm_arr in perm_cache.items():
+                        mask = (r0 == key[0]) & (r1 == key[1]) & (r2 == key[2])
+                        if np.any(mask):
+                            face_offsets[mask, lf, :] = perm_arr[None, :]
+
+                cell_f_dofs = (f_base + mesh.cell_to_faces[:, :, None] * k_f + face_offsets).reshape(n_cells, -1)
+
+                if not self.geometry_map.is_affine:
+                    fc0 = mesh.face_to_cells[:, 0]
+                    flf0 = mesh.face_local_idx[:, 0]
+                    xi_eta_face = np.array(
+                        [[b1 / float(p_el), b2 / float(p_el)] for _, b1, b2 in face_lat], dtype=np.float64
+                    )
+                    for lf in range(n_lf):
+                        mask = flf0 == lf
+                        if not np.any(mask):
+                            continue
+                        c_sub = fc0[mask]
+                        f_sub = f_ids[mask]
+                        ref_pts = mesh.ref_cell.face_map(lf, xi_eta_face)
+                        phys = self.geometry_map.evaluate(mesh, ref_pts, c_sub).phys_pts  # (N_sub, k_f, 3)
+                        offs = face_offsets[c_sub, lf, :]  # (N_sub, k_f)
+                        for d in range(k_f):
+                            self.dof_coords[f_dofs[f_sub, offs[:, d]]] = phys[:, d, :]
+            else:
+                f_centroids = mesh.points[mesh.faces].mean(axis=1)
+                for d, dtype_name in enumerate(layout.face_dofs):
+                    idx = f_dofs[:, d]
+                    self.dof_types[idx] = dtype_name
+                    self.dof_coords[idx] = f_centroids
+                    self.dof_entity_kind[idx] = "face"
+                    self.dof_entity_id[idx] = f_ids
+                cell_f_dofs = (f_base + mesh.cell_to_faces[:, :, None] * k_f + np.arange(k_f)[None, None, :]).reshape(
+                    n_cells, -1
+                )
             ve_cols.append(cell_f_dofs)
 
         ve_cell_dofs = np.concatenate(ve_cols, axis=1) if ve_cols else np.zeros((n_cells, 0), dtype=np.int64)
@@ -407,6 +480,11 @@ class FunctionSpace:
                 e_ids = np.unique(order[pos[valid]])
                 dofs.append(self.edge_dof_map[e_ids].ravel())
 
+        # Face DOFs on 3D boundary faces
+        if mesh.dim == 3 and self.face_dof_map.shape[1] > 0:
+            fd = self.face_dof_map[f_mask]
+            dofs.append(fd.ravel())
+
         if not dofs:
             return np.zeros(0, dtype=np.int64)
         all_dofs = np.unique(np.concatenate(dofs))
@@ -506,7 +584,11 @@ class FunctionSpace:
         ref_init = (
             np.array([0.5, 0.5], dtype=np.float64)
             if mesh.cell_type == "quad"
-            else np.array([1.0 / 3.0, 1.0 / 3.0], dtype=np.float64)
+            else (
+                np.array([0.25, 0.25, 0.25], dtype=np.float64)
+                if mesh.cell_type == "tetra"
+                else np.array([1.0 / 3.0, 1.0 / 3.0], dtype=np.float64)
+            )
         )
         phys_tol = max(1e-7, 10.0 * tol)
         for cid in cand_ids:
@@ -534,6 +616,8 @@ class FunctionSpace:
                 continue
             if mesh.cell_type == "quad":
                 is_in = (-tol <= ref[0] <= 1.0 + tol) and (-tol <= ref[1] <= 1.0 + tol)
+            elif mesh.cell_type == "tetra":
+                is_in = (ref[0] >= -tol) and (ref[1] >= -tol) and (ref[2] >= -tol) and (1.0 - np.sum(ref) >= -tol)
             else:
                 is_in = (ref[0] >= -tol) and (ref[1] >= -tol) and (1.0 - ref[0] - ref[1] >= -tol)
             if is_in:

@@ -48,12 +48,14 @@ from fem.postprocess import (
 from fem.solvers import precondition_system, solve_eigenproblem, solve_linear, static_condense_system
 from fem.space import CellGroup, FunctionSpace
 from fem.transforms import (
+    AffineMap,
     BernadouCurvedMap,
     BoundaryCurve,
     CircleBoundary,
     EllipseBoundary,
     FVSDiagonalMap,
     ImplicitBoundary,
+    IsoparametricMap,
     ParametricBoundary,
 )
 
@@ -67,6 +69,8 @@ __all__ = [
     "EllipseBoundary",
     "ParametricBoundary",
     "ImplicitBoundary",
+    "AffineMap",
+    "IsoparametricMap",
     "BernadouCurvedMap",
     "FVSDiagonalMap",
     "assemble_matrix",

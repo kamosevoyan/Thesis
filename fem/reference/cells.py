@@ -115,6 +115,14 @@ class ReferenceTetrahedron(ReferenceCell):
             edge_normals=None,
         )
 
+    def edge_map(self, local_edge: int, s: np.ndarray) -> np.ndarray:
+        """Map 1D parameter s in [0, 1] along local edge v_a -> v_b to (N_q, 3) ref coords."""
+        s = np.asarray(s, dtype=np.float64)
+        a, b = self.local_edges[local_edge]
+        va = self.vertices[a]
+        vb = self.vertices[b]
+        return (1.0 - s[:, None]) * va[None, :] + s[:, None] * vb[None, :]
+
     def face_map(self, local_face: int, xi_eta: np.ndarray) -> np.ndarray:
         """Map 2D ref triangle points (N_q, 2) onto local face (N_q, 3)."""
         xi_eta = np.asarray(xi_eta, dtype=np.float64)

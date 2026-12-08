@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import numbers
+import re
 
 from fem.elements.base import FiniteElement
 from fem.elements.c1_curved import CurvedArgyrisP3, CurvedArgyrisP5, CurvedBellP3, CurvedBellP5, FullHepticP7
@@ -40,27 +41,43 @@ from fem.elements.lagrange import (
     DiscontinuousLagrangeP0,
     DiscontinuousLagrangeP1,
     DiscontinuousLagrangeP2,
+    DiscontinuousLagrangeP3,
     DiscontinuousLagrangeQ0,
     DiscontinuousLagrangeQ1,
+    DiscontinuousLagrangeQ2,
+    DiscontinuousLagrangeQ3,
     LagrangeP1,
     LagrangeP1_3D,
     LagrangeP2,
     LagrangeP3,
     LagrangeQ1,
+    LagrangeQ2,
+    LagrangeQ3,
+    LagrangeQuad,
+    LagrangeTetra,
+    LagrangeTriangle,
 )
 from fem.elements.nonconforming import CrouzeixRaviartP1, MorleyP2
+
+_LAGRANGE_NAME_RE = re.compile(r"^(DG_)?([PQ])(\d+)(_3D)?$")
+_LAGRANGE_FAMILY_RE = re.compile(r"^(DG_)?([PQ])(_3D)?$")
 
 ELEMENTS: dict[str, type[FiniteElement]] = {
     "P1": LagrangeP1,
     "P2": LagrangeP2,
     "P3": LagrangeP3,
     "Q1": LagrangeQ1,
+    "Q2": LagrangeQ2,
+    "Q3": LagrangeQ3,
     "DG_Q0": DiscontinuousLagrangeQ0,
     "DG_Q1": DiscontinuousLagrangeQ1,
+    "DG_Q2": DiscontinuousLagrangeQ2,
+    "DG_Q3": DiscontinuousLagrangeQ3,
     "P1_3D": LagrangeP1_3D,
     "DG_P0": DiscontinuousLagrangeP0,
     "DG_P1": DiscontinuousLagrangeP1,
     "DG_P2": DiscontinuousLagrangeP2,
+    "DG_P3": DiscontinuousLagrangeP3,
     "CR": CrouzeixRaviartP1,
     "Morley": MorleyP2,
     "Hermite": CubicHermiteTriangle,
@@ -120,7 +137,13 @@ _ELEMENT_ALIASES: dict[str, str] = {
 
 
 def create_element(name: str, **kwargs) -> FiniteElement:
-    """Instantiate a finite element by canonical registry name."""
+    """Instantiate a finite element by canonical registry name or unified `(DG_)?(P|Q){n}(_3D)?` spec.
+
+    Also supports family-with-degree form:
+    - ``create_element("P", degree=4)`` / ``create_element("DG_P", degree=4)``
+    - ``create_element("Q", degree=3)`` / ``create_element("DG_Q", degree=3)``
+    - ``create_element("P_3D", degree=2)`` / ``create_element("DG_P_3D", degree=2)``
+    """
     if name in ("CurvedArgyris", "CurvedBell"):
         geo_degree = kwargs.pop("geo_degree", 5)
         if isinstance(geo_degree, bool) or not isinstance(geo_degree, numbers.Integral):
@@ -141,10 +164,52 @@ def create_element(name: str, **kwargs) -> FiniteElement:
             raise ValueError(f"CurvedZenisek `geo_degree` must be 5 or 7, got {deg_i}.")
         cls_name = f"{name}P{deg_i}"
         return ELEMENTS[cls_name](**kwargs)
+
+    # Family-with-degree form: ("P", degree=4), ("DG_Q", degree=2), ("P_3D", degree=2)
+    m_fam = _LAGRANGE_FAMILY_RE.match(name)
+    if m_fam is not None:
+        if "degree" not in kwargs:
+            raise ValueError(
+                f"Lagrange family '{name}' requires specifying `degree=<int>` (or use e.g. '{name}1', '{name}2')."
+            )
+        deg = kwargs.pop("degree")
+        if kwargs:
+            raise TypeError(f"Unexpected keyword arguments for '{name}': {list(kwargs)}")
+        disc = m_fam.group(1) is not None
+        fam = m_fam.group(2)
+        is_3d = m_fam.group(3) is not None
+        if is_3d:
+            if fam != "P":
+                raise ValueError(f"3D hexahedral elements '{name}' are not implemented; use 'P_3D' or 'DG_P_3D'.")
+            return LagrangeTetra(deg, discontinuous=disc)
+        if fam == "P":
+            return LagrangeTriangle(deg, discontinuous=disc)
+        return LagrangeQuad(deg, discontinuous=disc)
+
     canonical = _ELEMENT_ALIASES.get(name, name)
-    if canonical not in ELEMENTS:
-        raise KeyError(f"Unknown finite element '{name}'. Available: {list_elements()}")
-    return ELEMENTS[canonical](**kwargs)
+    if canonical in ELEMENTS:
+        return ELEMENTS[canonical](**kwargs)
+
+    # Unified arbitrary-degree (DG_)?(P|Q){n}(_3D)? parser
+    m_lag = _LAGRANGE_NAME_RE.match(canonical)
+    if m_lag is not None:
+        if kwargs:
+            raise TypeError(f"Unexpected keyword arguments for '{name}': {list(kwargs)}")
+        disc = m_lag.group(1) is not None
+        fam = m_lag.group(2)
+        deg = int(m_lag.group(3))
+        is_3d = m_lag.group(4) is not None
+        if is_3d:
+            if fam != "P":
+                raise ValueError(
+                    f"3D hexahedral element '{name}' is not implemented; use 'P{deg}_3D' or 'DG_P{deg}_3D'."
+                )
+            return LagrangeTetra(deg, discontinuous=disc)
+        if fam == "P":
+            return LagrangeTriangle(deg, discontinuous=disc)
+        return LagrangeQuad(deg, discontinuous=disc)
+
+    raise KeyError(f"Unknown finite element '{name}'. Available: {list_elements()} (plus any (DG_)?(P|Q){{n}}[_3D])")
 
 
 def list_elements() -> list[str]:

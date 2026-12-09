@@ -57,7 +57,7 @@ from fem.elements.lagrange import (
     LagrangeTetra,
     LagrangeTriangle,
 )
-from fem.elements.nonconforming import CrouzeixRaviartP1, MorleyP2
+from fem.elements.nonconforming import CrouzeixRaviartP1, MorleyP2, RannacherTurekQuad, ZienkiewiczTriangle
 
 _LAGRANGE_NAME_RE = re.compile(r"^(DG_)?([PQ])(\d+)(_3D)?$")
 _LAGRANGE_FAMILY_RE = re.compile(r"^(DG_)?([PQ])(_3D)?$")
@@ -79,7 +79,9 @@ ELEMENTS: dict[str, type[FiniteElement]] = {
     "DG_P2": DiscontinuousLagrangeP2,
     "DG_P3": DiscontinuousLagrangeP3,
     "CR": CrouzeixRaviartP1,
+    "RannacherTurek": RannacherTurekQuad,
     "Morley": MorleyP2,
+    "Zienkiewicz": ZienkiewiczTriangle,
     "Hermite": CubicHermiteTriangle,
     "HermiteFull": CubicHermiteTriangleFull,
     "BicubicHermite": BicubicHermiteQuad,
@@ -124,6 +126,11 @@ ELEMENTS: dict[str, type[FiniteElement]] = {
 _ELEMENT_ALIASES: dict[str, str] = {
     "BrennerSung": "BSQ5",
     "Veubeke": "FVS",
+    "Q1rot": "RannacherTurek",
+    "RTQ1": "RannacherTurek",
+    "NCQ1": "RannacherTurek",
+    "BCIZ": "Zienkiewicz",
+    "BCIZTriangle": "Zienkiewicz",
     "BFSQ5": "BiquinticHermite",
     "C2BSQ7": "KVQ7",
     "KaplVitrihQ7": "KVQ7",
@@ -185,6 +192,11 @@ def create_element(name: str, **kwargs) -> FiniteElement:
         if fam == "P":
             return LagrangeTriangle(deg, discontinuous=disc)
         return LagrangeQuad(deg, discontinuous=disc)
+
+    if name == "RannacherTurekMidpoint":
+        if kwargs:
+            raise TypeError(f"Unexpected keyword arguments for '{name}': {list(kwargs)}")
+        return RannacherTurekQuad(variant="midpoint")
 
     canonical = _ELEMENT_ALIASES.get(name, name)
     if canonical in ELEMENTS:

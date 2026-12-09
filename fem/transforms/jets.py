@@ -513,6 +513,27 @@ def _reference_basis_phys_dof_jet(
     spec = _poly_spec(dim, order)
     c_arr = np.array([cid], dtype=np.int64)
 
+    from fem.elements.nonconforming import RannacherTurekQuad
+
+    if isinstance(el, RannacherTurekQuad):
+        geom = (
+            AffineMap().evaluate(mesh, ref_pt[None, :], c_arr)
+            if geometry_map is None
+            else geometry_map.evaluate(mesh, ref_pt[None, :], c_arr)
+        )
+        tab = el.tabulate(ref_pt[None, :], max_deriv=min(order, 2))
+        basis = el.pushforward(tab, geom, mesh, c_arr, is_affine=False, geometry_map=geometry_map)
+        phys_jet = np.zeros((4, spec.n_terms), dtype=np.float64)
+        phys_jet[:, 0] = basis.values[0, 0]
+        if order >= 1 and basis.grads is not None:
+            phys_jet[:, spec.exp_to_idx[(1, 0)]] = basis.grads[0, 0, :, 0]
+            phys_jet[:, spec.exp_to_idx[(0, 1)]] = basis.grads[0, 0, :, 1]
+        if order >= 2 and basis.hess is not None:
+            phys_jet[:, spec.exp_to_idx[(2, 0)]] = 0.5 * basis.hess[0, 0, :, 0, 0]
+            phys_jet[:, spec.exp_to_idx[(1, 1)]] = basis.hess[0, 0, :, 0, 1]
+            phys_jet[:, spec.exp_to_idx[(0, 2)]] = 0.5 * basis.hess[0, 0, :, 1, 1]
+        return phys_jet, True
+
     if isinstance(el, SympyPolynomialElement):
         exps, C = el._ensure_coeffs()
         ref_jet = C @ _shift_monomials(exps, ref_pt, spec)

@@ -56,7 +56,7 @@ from fem.elements.lagrange import (
     LagrangeTetra,
     LagrangeTriangle,
 )
-from fem.elements.nonconforming import CrouzeixRaviartP1, MorleyP2
+from fem.elements.nonconforming import CrouzeixRaviartP1, MorleyP2, RannacherTurekQuad, ZienkiewiczTriangle
 from fem.elements.registry import ELEMENTS, create_element, list_elements
 
 __all__ = [
@@ -87,7 +87,9 @@ __all__ = [
     "DiscontinuousLagrangeP0_3D",
     "DiscontinuousLagrangeP1_3D",
     "CrouzeixRaviartP1",
+    "RannacherTurekQuad",
     "MorleyP2",
+    "ZienkiewiczTriangle",
     "CubicHermiteTriangle",
     "CubicHermiteTriangleFull",
     "BicubicHermiteQuad",

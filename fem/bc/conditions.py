@@ -33,8 +33,9 @@ def _validate_plate_bc_space(space, bc_name: str) -> None:
     el = space.element
     if not getattr(el, "is_h2_compatible", False) or el.max_supported_deriv < 2:
         raise ValueError(
-            f"{bc_name} requires an H2-compatible C1/C2 or Morley plate element "
-            f"(e.g. 'Argyris', 'Bell', 'HCT', 'Morley', 'BSQ5', 'C2Q60', 'KVQ7', 'C2FVS'), got '{el.name}'."
+            f"{bc_name} requires an H2-compatible C1/C2 or nonconforming plate element "
+            f"(e.g. 'Argyris', 'Bell', 'HCT', 'Morley', 'Zienkiewicz', 'BSQ5', 'C2Q60', 'KVQ7', 'C2FVS'), "
+            f"got '{el.name}'."
         )
 
 
@@ -540,10 +541,15 @@ class DirichletBC(BoundaryCondition):
             if eff_method == "auto":
                 eff_method = "nitsche" if space.element.max_supported_deriv >= 1 else "penalty"
 
+        has_deriv_dofs = "ux" in space.element.dof_layout.vertex_dofs
         if eff_method == "auto" and space.element.dof_layout.discontinuous:
             eff_method = "nitsche" if space.element.degree >= 1 else "penalty"
         elif (
-            eff_method == "auto" and dof_types is None and space.element.is_nonconforming and space.element.degree >= 2
+            eff_method == "auto"
+            and dof_types is None
+            and space.element.is_nonconforming
+            and space.element.degree >= 2
+            and not has_deriv_dofs
         ):
             # Nonconforming elements like Morley (degree 2) have only vertex 'u' DOFs, so strong
             # nodal elimination leaves quadratic edge bubbles unconstrained on boundary edges.
@@ -552,7 +558,6 @@ class DirichletBC(BoundaryCondition):
         is_dg_or_nc = space.element.dof_layout.discontinuous or space.element.is_nonconforming
         default_nitsche_pen = 10.0 if is_dg_or_nc else 4.0
 
-        has_deriv_dofs = "ux" in space.element.dof_layout.vertex_dofs
         self._weak_impl = None
         self._strong_impl: PoissonHermiteBC | None = None
         self._saddle_impl: LagrangeMultiplierDirichletBC | None = None

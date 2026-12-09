@@ -32,8 +32,8 @@ def validate_form_element_compatibility(space, bilinear_form) -> None:
                 raise ValueError(f"BiharmonicForm requires a 2D mesh, got dim={mesh.dim}.")
             if not getattr(el, "is_h2_compatible", False) or el.max_supported_deriv < 2:
                 raise ValueError(
-                    f"BiharmonicForm requires an H2-compatible C1/C2 or Morley element "
-                    f"(e.g. 'Argyris', 'Bell', 'HCT', 'Morley', 'BSQ5', 'C2Q60', 'KVQ7', 'C2FVS'), "
+                    f"BiharmonicForm requires an H2-compatible C1/C2 or nonconforming plate element "
+                    f"(e.g. 'Argyris', 'Bell', 'HCT', 'Morley', 'Zienkiewicz', 'BSQ5', 'C2Q60', 'KVQ7', 'C2FVS'), "
                     f"got '{el.name}'."
                 )
         elif isinstance(bilinear_form, PoissonForm):

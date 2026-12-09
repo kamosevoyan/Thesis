@@ -515,6 +515,7 @@ class DirichletBC(BoundaryCondition):
         self.value = value
         self.tag = tag
         self.method = method
+        self.corner_angle_deg = float(corner_angle_deg)
         if dof_types is None:
             layout = space.element.dof_layout
             val_types = [
@@ -1022,8 +1023,10 @@ class SimplySupportedBC(BoundaryCondition):
         if quad_order is not None:
             quad_order = validate_quad_order(quad_order, min_order=1, context="SimplySupportedBC")
         self.space = space
+        self.u_val = u_val
         self.tag = tag
         self.method = method
+        self.corner_angle_deg = float(corner_angle_deg)
         v_types = space.element.dof_layout.vertex_dofs
         if "ux" in v_types and "uy" in v_types:
             if method == "strong" or (method == "auto" and _can_use_strong_tangential(space, tag)):
@@ -1133,6 +1136,7 @@ class ClampedBC(BoundaryCondition):
         self.u_val = u_val
         self.grad_val = grad_val
         self.hess_val = hess_val
+        self.dn_val = dn_val
         self.tag = tag
         self.constrain_hessian = constrain_hessian
         self.corner_angle_deg = corner_angle_deg

@@ -12,6 +12,13 @@ from fem.forms.linear import (
     PointSourceLinearForm,
     SourceLinearForm,
 )
+from fem.forms.ultra_weak import (
+    UltraWeakBiharmonicForm,
+    UltraWeakPoissonForm,
+    UltraWeakResult,
+    VeryWeakBiharmonicForm,
+    VeryWeakPoissonForm,
+)
 
 __all__ = [
     "BilinearForm",
@@ -30,4 +37,9 @@ __all__ = [
     "DGInterfaceJumpLinearForm",
     "DGPoissonSIPGForm",
     "DGPoissonRDGP0Form",
+    "UltraWeakResult",
+    "UltraWeakPoissonForm",
+    "UltraWeakBiharmonicForm",
+    "VeryWeakPoissonForm",
+    "VeryWeakBiharmonicForm",
 ]

@@ -11,17 +11,42 @@ from fem.forms.bilinear import BiharmonicForm, BilinearForm, PoissonForm
 from fem.forms.curve_source import CurveSourceLinearForm
 from fem.forms.dg import DGInterfaceJumpLinearForm, DGPoissonRDGP0Form, DGPoissonSIPGForm
 from fem.forms.linear import LinearForm, SourceLinearForm
+from fem.forms.ultra_weak import UltraWeakBiharmonicForm, UltraWeakPoissonForm
 from fem.reference.quadrature import get_quadrature, minimum_quad_order, recommended_quad_order, validate_quad_order
 from fem.transforms.geometry import AffineMap
 
 
+def _unpack_ultra_weak_spaces(space, bilinear_form):
+    """Unpack `(trial_space, test_space)` or `(u_trial_space, w_trial_space, test_space)` for ultra-weak forms."""
+    if isinstance(bilinear_form, UltraWeakPoissonForm):
+        if not isinstance(space, (tuple, list)) or len(space) != 2:
+            raise ValueError("UltraWeakPoissonForm requires passing a 2-tuple `(trial_space, test_space)` as `space`.")
+        return space[0], space[1], None
+    if isinstance(bilinear_form, UltraWeakBiharmonicForm):
+        if not isinstance(space, (tuple, list)) or len(space) not in (2, 3):
+            raise ValueError(
+                "UltraWeakBiharmonicForm requires passing `(trial_space, test_space)` or "
+                "`(u_trial_space, w_trial_space, test_space)` as `space`."
+            )
+        if len(space) == 2:
+            return space[0], space[1], None
+        return space[0], space[2], space[1]
+    raise TypeError(f"Expected an ultra-weak form, got {type(bilinear_form).__name__}.")
+
+
 def validate_form_element_compatibility(space, bilinear_form) -> None:
     """Validate that `bilinear_form` is mathematically compatible with `space.element` and `space.mesh`."""
-    if not isinstance(bilinear_form, (BilinearForm, DGPoissonSIPGForm, DGPoissonRDGP0Form)):
+    if not isinstance(
+        bilinear_form,
+        (BilinearForm, DGPoissonSIPGForm, DGPoissonRDGP0Form, UltraWeakPoissonForm, UltraWeakBiharmonicForm),
+    ):
         raise TypeError(
-            f"Expected a BilinearForm, DGPoissonSIPGForm, or DGPoissonRDGP0Form, got {type(bilinear_form).__name__}."
+            "Expected a BilinearForm, DGPoissonSIPGForm, DGPoissonRDGP0Form, "
+            f"UltraWeakPoissonForm, or UltraWeakBiharmonicForm, got {type(bilinear_form).__name__}."
         )
-    if isinstance(bilinear_form, (DGPoissonSIPGForm, DGPoissonRDGP0Form)):
+    if isinstance(
+        bilinear_form, (DGPoissonSIPGForm, DGPoissonRDGP0Form, UltraWeakPoissonForm, UltraWeakBiharmonicForm)
+    ):
         return
 
     mesh = space.mesh
@@ -73,11 +98,25 @@ def _resolve_quad_order(
     )
 
 
-def assemble_matrix(space, bilinear_form: BilinearForm, quad_order: int | None = None) -> csc_matrix:
+def assemble_matrix(space, bilinear_form: BilinearForm, quad_order: int | None = None, *, bc=None) -> csc_matrix:
     """Assemble global sparse bilinear matrix in float64 CSC format."""
     validate_form_element_compatibility(space, bilinear_form)
     if quad_order is not None:
         quad_order = validate_quad_order(quad_order, min_order=1, context="assemble_matrix")
+
+    if isinstance(bilinear_form, UltraWeakPoissonForm):
+        u_space, v_space, _ = _unpack_ultra_weak_spaces(space, bilinear_form)
+        K, _, _ = bilinear_form.assemble(u_space, v_space, bc=bc, quad_order=quad_order)
+        return K
+    if isinstance(bilinear_form, UltraWeakBiharmonicForm):
+        u_space, v_space, w_space = _unpack_ultra_weak_spaces(space, bilinear_form)
+        K, _, _ = bilinear_form.assemble(u_space, v_space, bc=bc, w_trial_space=w_space, quad_order=quad_order)
+        return K
+    if bc is not None:
+        raise ValueError(
+            "assemble_matrix(..., bc=...) is only supported for ultra-weak forms; "
+            "for Galerkin forms, apply BCs via `bc.apply(A, b)` or `bc.apply_matrix(A)`."
+        )
 
     if isinstance(bilinear_form, (DGPoissonSIPGForm, DGPoissonRDGP0Form)):
         A, _ = bilinear_form.assemble(space, quad_order=quad_order)
@@ -139,14 +178,32 @@ def assemble_vector(space, linear_form: LinearForm, quad_order: int | None = Non
 
 def assemble_system(
     space,
-    bilinear_form: BilinearForm | DGPoissonSIPGForm,
+    bilinear_form: BilinearForm | DGPoissonSIPGForm | UltraWeakPoissonForm | UltraWeakBiharmonicForm,
     linear_form: LinearForm | list[LinearForm] | tuple[LinearForm, ...] | None = None,
     quad_order: int | None = None,
+    *,
+    bc=None,
 ) -> tuple[csc_matrix, np.ndarray]:
     """Assemble global `(A, b)` linear system in float64."""
     validate_form_element_compatibility(space, bilinear_form)
     if quad_order is not None:
         quad_order = validate_quad_order(quad_order, min_order=1, context="assemble_system")
+
+    if isinstance(bilinear_form, UltraWeakPoissonForm):
+        u_space, v_space, _ = _unpack_ultra_weak_spaces(space, bilinear_form)
+        K, rhs, _ = bilinear_form.assemble(u_space, v_space, linear_forms=linear_form, bc=bc, quad_order=quad_order)
+        return K, rhs
+    if isinstance(bilinear_form, UltraWeakBiharmonicForm):
+        u_space, v_space, w_space = _unpack_ultra_weak_spaces(space, bilinear_form)
+        K, rhs, _ = bilinear_form.assemble(
+            u_space, v_space, linear_forms=linear_form, bc=bc, w_trial_space=w_space, quad_order=quad_order
+        )
+        return K, rhs
+    if bc is not None:
+        raise ValueError(
+            "assemble_system(..., bc=...) is only supported for ultra-weak forms; "
+            "for Galerkin forms, apply BCs externally via `bc.apply(A, b)`."
+        )
 
     forms = (
         (list(linear_form) if isinstance(linear_form, (list, tuple)) else [linear_form])

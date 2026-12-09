@@ -32,6 +32,11 @@ from fem.forms import (
     PointSourceLinearForm,
     PoissonForm,
     SourceLinearForm,
+    UltraWeakBiharmonicForm,
+    UltraWeakPoissonForm,
+    UltraWeakResult,
+    VeryWeakBiharmonicForm,
+    VeryWeakPoissonForm,
 )
 from fem.postprocess import (
     compute_domain_measure,
@@ -88,6 +93,11 @@ __all__ = [
     "DGInterfaceJumpLinearForm",
     "DGPoissonSIPGForm",
     "DGPoissonRDGP0Form",
+    "UltraWeakResult",
+    "UltraWeakPoissonForm",
+    "UltraWeakBiharmonicForm",
+    "VeryWeakPoissonForm",
+    "VeryWeakBiharmonicForm",
     "DirichletBC",
     "LagrangeMultiplierDirichletBC",
     "PoissonHermiteBC",

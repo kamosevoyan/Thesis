@@ -13,6 +13,8 @@ from fem.postprocess.viz import (
     plot_convergence_matplotlib,
     plot_solution_matplotlib,
     plot_solution_plotly,
+    plot_time_series_matplotlib,
+    plot_time_series_plotly,
 )
 
 __all__ = [
@@ -26,4 +28,6 @@ __all__ = [
     "plot_basis_plotly",
     "plot_basis_matplotlib",
     "plot_convergence_matplotlib",
+    "plot_time_series_plotly",
+    "plot_time_series_matplotlib",
 ]

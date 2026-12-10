@@ -1,6 +1,6 @@
 """Variational bilinear, linear, boundary, and DG-SIPG forms."""
 
-from fem.forms.bilinear import BiharmonicForm, BilinearForm, MassForm, PoissonForm
+from fem.forms.bilinear import AdvectionDiffusionForm, BiharmonicForm, BilinearForm, MassForm, PoissonForm
 from fem.forms.boundary import BoundaryFacetBatch, iter_boundary_facets
 from fem.forms.curve_source import CurveSourceLinearForm
 from fem.forms.dg import DGInterfaceJumpLinearForm, DGPoissonRDGP0Form, DGPoissonSIPGForm
@@ -23,6 +23,7 @@ from fem.forms.ultra_weak import (
 __all__ = [
     "BilinearForm",
     "PoissonForm",
+    "AdvectionDiffusionForm",
     "MassForm",
     "BiharmonicForm",
     "BoundaryFacetBatch",

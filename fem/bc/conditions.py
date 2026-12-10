@@ -492,6 +492,7 @@ class DirichletBC(BoundaryCondition):
         corner_angle_deg: float = 15.0,
         quad_order: int | None = None,
         multiplier_order: int | None = None,
+        kappa: ScalarOrFn | np.ndarray | None = None,
         *,
         points: np.ndarray | Sequence[float] | Sequence[Sequence[float]] | None = None,
         weights: float | int | Sequence[float] | np.ndarray = 1.0,
@@ -581,6 +582,7 @@ class DirichletBC(BoundaryCondition):
                 penalty=default_nitsche_pen if penalty is None else penalty,
                 quad_order=quad_order,
                 symmetric=True,
+                kappa=kappa,
                 **delta_kw,
             )
         elif eff_method == "nitsche_unsymmetric":
@@ -591,6 +593,7 @@ class DirichletBC(BoundaryCondition):
                 penalty=1.0 if penalty is None else penalty,
                 quad_order=quad_order,
                 symmetric=False,
+                kappa=kappa,
                 **delta_kw,
             )
         elif eff_method == "penalty":
@@ -623,6 +626,7 @@ class DirichletBC(BoundaryCondition):
                     penalty=4.0 if penalty is None else penalty,
                     quad_order=quad_order,
                     symmetric=True,
+                    kappa=kappa,
                 )
 
     @property
@@ -643,6 +647,11 @@ class DirichletBC(BoundaryCondition):
             return self._weak_impl.build_boundary_terms()
         n = self.space.n_dofs
         return csc_matrix((n, n), dtype=np.float64), np.zeros(n, dtype=np.float64)
+
+    def build_boundary_rhs(self) -> np.ndarray:
+        if self._weak_impl is not None:
+            return self._weak_impl.build_boundary_rhs()
+        return np.zeros(self.space.n_dofs, dtype=np.float64)
 
     def apply_matrix(self, A: csc_matrix) -> csc_matrix:
         if self._weak_impl is not None:
@@ -1437,9 +1446,13 @@ class NeumannBC(BoundaryCondition):
 
     def build_boundary_terms(self) -> tuple[csc_matrix, np.ndarray]:
         n = self.space.n_dofs
-        b_n = np.zeros(n, dtype=np.float64)
-        self._form.assemble(self.space, b_n, quad_order=self.quad_order)
+        b_n = self.build_boundary_rhs()
         return csc_matrix((n, n), dtype=np.float64), b_n
+
+    def build_boundary_rhs(self) -> np.ndarray:
+        b_n = np.zeros(self.space.n_dofs, dtype=np.float64)
+        self._form.assemble(self.space, b_n, quad_order=self.quad_order)
+        return b_n
 
     def apply(self, A: csc_matrix, b: np.ndarray) -> tuple[csc_matrix, np.ndarray]:
         _, b_n = self.build_boundary_terms()
@@ -1466,12 +1479,15 @@ class BendingMomentBC(BoundaryCondition):
         self.quad_order = quad_order
 
     def build_boundary_terms(self) -> tuple[csc_matrix, np.ndarray]:
+        n = self.space.n_dofs
+        return csc_matrix((n, n), dtype=np.float64), self.build_boundary_rhs()
+
+    def build_boundary_rhs(self) -> np.ndarray:
         from fem.forms.linear import BendingMomentLinearForm
 
-        n = self.space.n_dofs
-        b_m = np.zeros(n, dtype=np.float64)
+        b_m = np.zeros(self.space.n_dofs, dtype=np.float64)
         BendingMomentLinearForm(self.value, tag=self.tag).assemble(self.space, b_m, quad_order=self.quad_order)
-        return csc_matrix((n, n), dtype=np.float64), b_m
+        return b_m
 
     def apply(self, A: csc_matrix, b: np.ndarray) -> tuple[csc_matrix, np.ndarray]:
         _, b_m = self.build_boundary_terms()
@@ -1527,6 +1543,16 @@ class RobinBC(BoundaryCondition):
 
         return _assemble_facet_coo(space, rows_list, cols_list, vals_list), b_r
 
+    def build_boundary_rhs(self) -> np.ndarray:
+        """Assemble only the Robin boundary RHS vector (skips matrix assembly)."""
+        space = self.space
+        b_r = np.zeros(space.n_dofs, dtype=np.float64)
+        for batch in iter_boundary_facets(space, tag=self.tag, max_deriv=0, quad_order=self.quad_order):
+            g_vals = eval_scalar_field(self.value, batch.geom.phys_pts)
+            b_edge = np.einsum("eq,eqi,eq->ei", g_vals, batch.basis.values, batch.weights_dS)
+            np.add.at(b_r, batch.cell_dofs.ravel(), b_edge.ravel())
+        return b_r
+
     def apply(self, A: csc_matrix, b: np.ndarray) -> tuple[csc_matrix, np.ndarray]:
         A_r, b_r = self.build_boundary_terms()
         return (A + A_r).tocsc(), b + b_r
@@ -1550,6 +1576,7 @@ class NitscheDirichletBC(BoundaryCondition):
         penalty: float = 20.0,
         quad_order: int | None = None,
         symmetric: bool = True,
+        kappa: ScalarOrFn | np.ndarray | None = None,
         *,
         points: np.ndarray | Sequence[float] | Sequence[Sequence[float]] | None = None,
         weights: float | int | Sequence[float] | np.ndarray = 1.0,
@@ -1565,6 +1592,8 @@ class NitscheDirichletBC(BoundaryCondition):
         self.penalty = float(penalty)
         self.quad_order = quad_order
         self.symmetric = bool(symmetric)
+        self._kappa_explicit = kappa is not None
+        self.kappa: ScalarOrFn | np.ndarray = 1.0 if kappa is None else kappa
         g_use = _bc_smooth_arg(value, points)
         self._rhs_form = DirichletLinearForm(
             g_use,
@@ -1572,6 +1601,7 @@ class NitscheDirichletBC(BoundaryCondition):
             variant="nitsche" if self.symmetric else "nitsche_unsymmetric",
             penalty=self.penalty,
             penalty_scale_p2=True,
+            kappa=self.kappa,
             points=points,
             weights=weights,
             tol=tol,
@@ -1583,6 +1613,8 @@ class NitscheDirichletBC(BoundaryCondition):
 
     def build_boundary_terms(self) -> tuple[csc_matrix, np.ndarray]:
         """Assemble Nitsche boundary matrix A_n and boundary RHS b_n."""
+        from fem.forms.bilinear import eval_normal_flux_and_kappa
+
         space = self.space
         el = space.element
         if el.max_supported_deriv < 1:
@@ -1595,15 +1627,15 @@ class NitscheDirichletBC(BoundaryCondition):
 
         for batch in iter_boundary_facets(space, tag=self.tag, max_deriv=1, quad_order=self.quad_order):
             vb = batch.basis.values
-            dnb = np.einsum("eqia,eqa->eqi", batch.basis.grads, batch.normals)
+            q_n, k_n = eval_normal_flux_and_kappa(self.kappa, batch.basis.grads, batch.normals, batch.geom.phys_pts)
             wm = batch.weights_dS
-            pm = self.penalty * (p_eff**2) / batch.h_facet
+            pm_w = (self.penalty * (p_eff**2) / batch.h_facet)[:, None] * k_n * wm
 
             sym_sign = -1.0 if self.symmetric else 1.0
             K_n = (
-                sym_sign * np.einsum("eqi,eqj,eq->eij", dnb, vb, wm)
-                - np.einsum("eqi,eqj,eq->eij", vb, dnb, wm)
-                + pm[:, None, None] * np.einsum("eqi,eqj,eq->eij", vb, vb, wm)
+                sym_sign * np.einsum("eqi,eqj,eq->eij", q_n, vb, wm)
+                - np.einsum("eqi,eqj,eq->eij", vb, q_n, wm)
+                + np.einsum("eqi,eqj,eq->eij", vb, vb, pm_w)
             )
 
             d_sub = batch.cell_dofs
@@ -1612,9 +1644,14 @@ class NitscheDirichletBC(BoundaryCondition):
             cols_list.append(np.tile(d_sub, (1, n_loc)).ravel())
             vals_list.append(K_n.ravel())
 
-        b_n = np.zeros(space.n_dofs, dtype=np.float64)
-        self._rhs_form.assemble(space, b_n, quad_order=self.quad_order)
+        b_n = self.build_boundary_rhs()
         return _assemble_facet_coo(space, rows_list, cols_list, vals_list), b_n
+
+    def build_boundary_rhs(self) -> np.ndarray:
+        """Assemble only the Nitsche boundary RHS vector (skips matrix assembly)."""
+        b_n = np.zeros(self.space.n_dofs, dtype=np.float64)
+        self._rhs_form.assemble(self.space, b_n, quad_order=self.quad_order)
+        return b_n
 
     build_nitsche_terms = build_boundary_terms
 
@@ -1688,9 +1725,14 @@ class PenaltyDirichletBC(BoundaryCondition):
             cols_list.append(np.tile(d_sub, (1, n_loc)).ravel())
             vals_list.append(K_p.ravel())
 
-        b_p = np.zeros(space.n_dofs, dtype=np.float64)
-        self._rhs_form.assemble(space, b_p, quad_order=self.quad_order)
+        b_p = self.build_boundary_rhs()
         return _assemble_facet_coo(space, rows_list, cols_list, vals_list), b_p
+
+    def build_boundary_rhs(self) -> np.ndarray:
+        """Assemble only the penalty boundary RHS vector (skips matrix assembly)."""
+        b_p = np.zeros(self.space.n_dofs, dtype=np.float64)
+        self._rhs_form.assemble(self.space, b_p, quad_order=self.quad_order)
+        return b_p
 
     def apply(self, A: csc_matrix, b: np.ndarray) -> tuple[csc_matrix, np.ndarray]:
         A_p, b_p = self.build_boundary_terms()
@@ -2213,6 +2255,16 @@ class CompositeBC(BoundaryCondition):
             A_w = (A_w + Ai).tocsc()
             b_w = b_w + bi
         return A_w, b_w
+
+    def build_boundary_rhs(self) -> np.ndarray:
+        b_w = np.zeros(self.space.n_dofs, dtype=np.float64)
+        for wbc in self.weak_bcs:
+            if hasattr(wbc, "build_boundary_rhs"):
+                b_w = b_w + wbc.build_boundary_rhs()
+            else:
+                _, bi = wbc.build_boundary_terms()
+                b_w = b_w + bi
+        return b_w
 
     def apply_matrix(self, A: csc_matrix) -> csc_matrix:
         if not self.weak_bcs:

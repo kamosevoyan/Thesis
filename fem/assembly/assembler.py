@@ -7,7 +7,7 @@ import warnings
 import numpy as np
 from scipy.sparse import csc_matrix
 
-from fem.forms.bilinear import BiharmonicForm, BilinearForm, PoissonForm
+from fem.forms.bilinear import AdvectionDiffusionForm, BiharmonicForm, BilinearForm, PoissonForm
 from fem.forms.curve_source import CurveSourceLinearForm
 from fem.forms.dg import DGInterfaceJumpLinearForm, DGPoissonRDGP0Form, DGPoissonSIPGForm
 from fem.forms.linear import LinearForm, SourceLinearForm
@@ -61,16 +61,16 @@ def validate_form_element_compatibility(space, bilinear_form) -> None:
                     f"(e.g. 'Argyris', 'Bell', 'HCT', 'Morley', 'Zienkiewicz', 'BSQ5', 'C2Q60', 'KVQ7', 'C2FVS'), "
                     f"got '{el.name}'."
                 )
-        elif isinstance(bilinear_form, PoissonForm):
+        elif isinstance(bilinear_form, (PoissonForm, AdvectionDiffusionForm)):
             if el.dof_layout.discontinuous:
                 if el.degree == 0:
                     raise ValueError(
-                        f"PoissonForm cannot be used with piecewise-constant discontinuous element '{el.name}' "
-                        "(piecewise gradients are identically zero); use 'DGPoissonRDGP0Form' instead."
+                        f"{type(bilinear_form).__name__} cannot be used with piecewise-constant discontinuous element "
+                        f"'{el.name}' (piecewise gradients are identically zero); use 'DGPoissonRDGP0Form' instead."
                     )
                 raise ValueError(
-                    f"PoissonForm is a continuous H1 form and omits interior jump/penalty terms for discontinuous "
-                    f"element '{el.name}'; use 'DGPoissonSIPGForm' instead."
+                    f"{type(bilinear_form).__name__} is a continuous H1 form and omits interior jump/penalty terms for "
+                    f"discontinuous element '{el.name}'; use 'DGPoissonSIPGForm' instead."
                 )
         if bilinear_form.required_deriv > el.max_supported_deriv:
             raise ValueError(
@@ -131,10 +131,11 @@ def assemble_matrix(space, bilinear_form: BilinearForm, quad_order: int | None =
     for grp in space.cell_groups():
         el = grp.element
         gmap_grp = aff_map if grp.is_affine else space.geometry_map
+        var_bump = 2 if getattr(bilinear_form, "needs_phys_pts", False) else 0
         q_order = _resolve_quad_order(
             el,
             quad_order,
-            default_order=grp.default_quad_order,
+            default_order=grp.default_quad_order + var_bump,
             required_deriv=bilinear_form.required_deriv,
             geometry_map=gmap_grp,
             context="assemble_matrix",
@@ -150,7 +151,11 @@ def assemble_matrix(space, bilinear_form: BilinearForm, quad_order: int | None =
         tab = el.tabulate(qrule.points, max_deriv=bilinear_form.required_deriv, subcell_ids=qrule.subcell_ids)
         basis = el.pushforward(tab, geom, mesh, grp.cell_ids, is_affine=grp.is_affine, geometry_map=space.geometry_map)
         w_det = geom.abs_det_J * qrule.weights[None, :]
-        K_elem = bilinear_form.element_matrices(basis, w_det)
+        K_elem = (
+            bilinear_form.element_matrices(basis, w_det, phys_pts=geom.phys_pts)
+            if getattr(bilinear_form, "needs_phys_pts", False)
+            else bilinear_form.element_matrices(basis, w_det)
+        )
 
         cdofs = grp.cell_dofs
         n_loc = el.n_dofs
@@ -281,10 +286,11 @@ def assemble_system(
     for grp in space.cell_groups():
         el = grp.element
         gmap_grp = aff_map if grp.is_affine else space.geometry_map
+        var_bump = 2 if getattr(bilinear_form, "needs_phys_pts", False) else 0
         q_order = _resolve_quad_order(
             el,
             quad_order,
-            default_order=max(grp.default_quad_order, el.degree + 3),
+            default_order=max(grp.default_quad_order + var_bump, el.degree + 3),
             required_deriv=bilinear_form.required_deriv,
             geometry_map=gmap_grp,
             context="assemble_system",
@@ -301,7 +307,11 @@ def assemble_system(
         tab = el.tabulate(qrule.points, max_deriv=bilinear_form.required_deriv, subcell_ids=qrule.subcell_ids)
         basis = el.pushforward(tab, geom, mesh, grp.cell_ids, is_affine=grp.is_affine, geometry_map=space.geometry_map)
         w_det = geom.abs_det_J * qrule.weights[None, :]
-        K_elem = bilinear_form.element_matrices(basis, w_det)
+        K_elem = (
+            bilinear_form.element_matrices(basis, w_det, phys_pts=geom.phys_pts)
+            if getattr(bilinear_form, "needs_phys_pts", False)
+            else bilinear_form.element_matrices(basis, w_det)
+        )
 
         cdofs = grp.cell_dofs
         n_loc = el.n_dofs

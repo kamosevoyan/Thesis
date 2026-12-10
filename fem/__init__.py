@@ -20,6 +20,7 @@ from fem.bc import (
 )
 from fem.elements import create_element, list_elements
 from fem.forms import (
+    AdvectionDiffusionForm,
     BendingMomentLinearForm,
     BiharmonicForm,
     CurveSourceLinearForm,
@@ -49,9 +50,18 @@ from fem.postprocess import (
     plot_convergence_matplotlib,
     plot_solution_matplotlib,
     plot_solution_plotly,
+    plot_time_series_matplotlib,
+    plot_time_series_plotly,
 )
-from fem.solvers import precondition_system, solve_eigenproblem, solve_linear, static_condense_system
+from fem.solvers import (
+    FactorizedLinearSolver,
+    precondition_system,
+    solve_eigenproblem,
+    solve_linear,
+    static_condense_system,
+)
 from fem.space import CellGroup, FunctionSpace
+from fem.time import HeatEquation, ParabolicProblem, TimeDependentResult, lump_mass_matrix, project_l2, solve_parabolic
 from fem.transforms import (
     AffineMap,
     BernadouCurvedMap,
@@ -82,6 +92,7 @@ __all__ = [
     "assemble_vector",
     "assemble_system",
     "PoissonForm",
+    "AdvectionDiffusionForm",
     "MassForm",
     "BiharmonicForm",
     "SourceLinearForm",
@@ -113,10 +124,17 @@ __all__ = [
     "PlateRobinBC",
     "PeriodicBC",
     "CompositeBC",
+    "FactorizedLinearSolver",
     "solve_linear",
     "solve_eigenproblem",
     "precondition_system",
     "static_condense_system",
+    "TimeDependentResult",
+    "ParabolicProblem",
+    "HeatEquation",
+    "solve_parabolic",
+    "project_l2",
+    "lump_mass_matrix",
     "evaluate_solution",
     "evaluate_at_points",
     "compute_errors",
@@ -127,4 +145,6 @@ __all__ = [
     "plot_basis_plotly",
     "plot_basis_matplotlib",
     "plot_convergence_matplotlib",
+    "plot_time_series_plotly",
+    "plot_time_series_matplotlib",
 ]

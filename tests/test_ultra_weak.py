@@ -13,9 +13,11 @@ from fem import (
     CompositeBC,
     CurveSourceLinearForm,
     DirichletBC,
+    EllipseBoundary,
     FunctionSpace,
     NeumannBC,
     PointSourceLinearForm,
+    PoissonForm,
     RobinBC,
     SimplySupportedBC,
     SourceLinearForm,
@@ -32,6 +34,7 @@ from fem import (
     solve_linear,
 )
 from fem.mesh import (
+    Mesh,
     gmsh_disk,
     split_double_boundary_cells,
     structured_box_tet,
@@ -192,6 +195,186 @@ def test_ultra_weak_poisson_mixed_dirichlet_neumann():
         res = UltraWeakPoissonForm().solve(U, V, SourceLinearForm(f_m), bc=bcs)
         errs.append(compute_errors(U, res.u, u_m)["L2"])
     assert np.log2(errs[0] / errs[1]) > 1.85 and errs[-1] < 5e-3
+
+
+def test_ultra_weak_poisson_curved_and_high_order_mixed_bc():
+    """Verify mixed Dirichlet/Neumann ultra-weak Poisson across curved & high-order C1/C2 elements."""
+    # 1. Curved unit disk with boundary Neumann Dirac delta at (0, 1) + homogeneous Dirichlet on lower arc
+    probes = np.array([[0.0, 0.0], [0.0, 0.5], [0.0, 0.85], [0.5, 0.0], [0.0, -0.5], [0.0, -0.9]])
+    m_ref = gmsh_disk(
+        order=1,
+        radius=1.0,
+        transfinite_n=18,
+        transfinite_radial_n=18,
+        to_quads=False,
+        boundary_split={"neu": [0, 1], "dir": [2, 3]},
+    )
+    V_ref = FunctionSpace(m_ref, create_element("P2"))
+    bc_ref = CompositeBC(
+        V_ref, [NeumannBC(V_ref, points=[0.0, 1.0], weights=[1.0], tag="neu"), DirichletBC(V_ref, 0.0, tag="dir")]
+    )
+    A_r, b_r = assemble_system(V_ref, PoissonForm(), None)
+    A_r, b_r = bc_ref.apply(A_r, b_r)
+    u_ref = bc_ref.recover(solve_linear(A_r, b_r))
+    ref_vals = evaluate_at_points(V_ref, u_ref, probes)["values"]
+
+    m_disk = gmsh_disk(
+        order=1,
+        radius=1.0,
+        transfinite_n=5,
+        transfinite_radial_n=5,
+        to_quads=False,
+        boundary_split={"neu": [0, 1], "dir": [2, 3]},
+    )
+    gmap_d = BernadouCurvedMap(m_disk, CircleBoundary(1.0), degree=5, tag="boundary")
+    U_d = FunctionSpace(m_disk, create_element("DG_P2"), geometry_map=gmap_d)
+    V_d = FunctionSpace(m_disk, create_element("CurvedZenisekP5"), geometry_map=gmap_d)
+    bc_delta = CompositeBC(
+        U_d, [NeumannBC(U_d, points=[0.0, 1.0], weights=[1.0], tag="neu"), DirichletBC(U_d, value=0.0, tag="dir")]
+    )
+    form_uw = UltraWeakPoissonForm()
+    res_delta = form_uw.solve(U_d, V_d, SourceLinearForm(0.0), bc=bc_delta)
+    uw_vals = evaluate_at_points(U_d, res_delta.u, probes)["values"]
+    assert np.all(uw_vals > 0.0)
+    assert np.linalg.norm(uw_vals - ref_vals) / np.linalg.norm(ref_vals) < 1.5e-2
+
+    K_d, rhs_d = assemble_system((U_d, V_d), form_uw, SourceLinearForm(0.0), bc=bc_delta)
+    u_sys = form_uw.extract(solve_linear(K_d, rhs_d, preconditioner="auto"), U_d)
+    assert np.allclose(u_sys, res_delta.u, atol=1e-10)
+
+    # 2. Curved ellipse (non-constant curvature) mixed Dirichlet/Neumann across curved C1/C2 tri & quad elements
+    a_e, b_e = 1.4, 0.8
+    u_ex = lambda x, y: np.sin(x) * np.cos(y) + x**2 - y**2
+    f_ex = lambda x, y: 2.0 * np.sin(x) * np.cos(y)
+
+    def h_neu_ell(x, y):
+        nx, ny = x / (a_e**2), y / (b_e**2)
+        nrm = np.hypot(nx, ny)
+        gx = np.cos(x) * np.cos(y) + 2.0 * x
+        gy = -np.sin(x) * np.sin(y) - 2.0 * y
+        return (gx * nx + gy * ny) / nrm
+
+    m_t = split_double_boundary_cells(
+        gmsh_disk(
+            order=1,
+            radius=1.0,
+            transfinite_n=4,
+            transfinite_radial_n=4,
+            to_quads=False,
+            boundary_split={"neu": [0, 1], "dir": [2, 3]},
+        ),
+        tag="boundary",
+    )
+    pts_et = m_t.points.copy()
+    pts_et[:, 0] *= a_e
+    pts_et[:, 1] *= b_e
+    m_el_tri = Mesh(pts_et, m_t.cells.copy(), m_t.cell_type)
+    m_el_tri.facet_tags = {k: v.copy() for k, v in m_t.facet_tags.items()}
+    gmap_et = BernadouCurvedMap(m_el_tri, EllipseBoundary(a_e, b_e), degree=5, tag="boundary")
+
+    for v_name, u_name, tol in (("CurvedArgyrisP5", "DG_P1", 5e-2), ("CurvedZenisekP5", "DG_P2", 3e-3)):
+        V_e = FunctionSpace(m_el_tri, create_element(v_name), geometry_map=gmap_et)
+        U_e = FunctionSpace(m_el_tri, create_element(u_name), geometry_map=gmap_et)
+        bc_e = CompositeBC(U_e, [DirichletBC(U_e, u_ex, tag="dir"), NeumannBC(U_e, h_neu_ell, tag="neu")])
+        res_e = form_uw.solve(U_e, V_e, SourceLinearForm(f_ex), bc=bc_e)
+        assert compute_errors(U_e, res_e.u, u_ex)["L2"] < tol
+
+    m_q = gmsh_disk(
+        order=1,
+        radius=1.0,
+        transfinite_n=4,
+        transfinite_radial_n=4,
+        to_quads=True,
+        boundary_split={"neu": [0, 1], "dir": [2, 3]},
+    )
+    pts_eq = m_q.points.copy()
+    pts_eq[:, 0] *= a_e
+    pts_eq[:, 1] *= b_e
+    m_el_quad = Mesh(pts_eq, m_q.cells.copy(), m_q.cell_type)
+    m_el_quad.facet_tags = {k: v.copy() for k, v in m_q.facet_tags.items()}
+    gmap_eq = BernadouCurvedMap(m_el_quad, EllipseBoundary(a_e, b_e), degree=5, tag="boundary")
+
+    for v_name in ("CurvedBSQ5", "CurvedC2Q60", "CurvedC2Q72"):
+        V_q = FunctionSpace(m_el_quad, create_element(v_name), geometry_map=gmap_eq)
+        U_q = FunctionSpace(m_el_quad, create_element("DG_Q2"), geometry_map=gmap_eq)
+        bc_q = CompositeBC(U_q, [DirichletBC(U_q, u_ex, tag="dir"), NeumannBC(U_q, h_neu_ell, tag="neu")])
+        res_q = form_uw.solve(U_q, V_q, SourceLinearForm(f_ex), bc=bc_q)
+        assert compute_errors(U_q, res_q.u, u_ex)["L2"] < 1e-2
+
+    # 3. Straight high-order tensor-product & macro elements (BiquinticHermite, FBQ6, C2Q60, C2PS12)
+    #    plus overlapping Neumann tags deduplication
+    u_m = lambda x, y: np.cos(0.5 * np.pi * x) * np.sin(np.pi * y) + x**2
+    f_m = lambda x, y: (1.25 * np.pi**2) * np.cos(0.5 * np.pi * x) * np.sin(np.pi * y) - 2.0
+    h_right = lambda x, y: -0.5 * np.pi * np.sin(np.pi * y) + 2.0
+
+    mq4 = structured_rectangle_quad(4, 4)
+    for v_name, u_name, tol in (
+        ("BiquinticHermite", "DG_Q1", 1.5e-2),
+        ("FBQ6", "DG_Q2", 2e-3),
+        ("C2Q60", "DG_Q2", 2e-3),
+    ):
+        Vq = FunctionSpace(mq4, create_element(v_name))
+        Uq = FunctionSpace(mq4, create_element(u_name))
+        bcs_q = [
+            DirichletBC(Uq, u_m, tag="bottom"),
+            DirichletBC(Uq, u_m, tag="top"),
+            NeumannBC(Uq, 0.0, tag="left"),
+            NeumannBC(Uq, h_right, tag="right"),
+        ]
+        res_sq = form_uw.solve(Uq, Vq, SourceLinearForm(f_m), bc=bcs_q)
+        assert compute_errors(Uq, res_sq.u, u_m)["L2"] < tol
+
+    mt4 = structured_rectangle_tri(4, 4)
+    V_ps12 = FunctionSpace(mt4, create_element("C2PS12"))
+    U_p2 = FunctionSpace(mt4, create_element("DG_P2"))
+    bcs_t = [
+        DirichletBC(U_p2, u_m, tag="bottom"),
+        DirichletBC(U_p2, u_m, tag="top"),
+        NeumannBC(U_p2, 0.0, tag="left"),
+        NeumannBC(U_p2, h_right, tag="right"),
+    ]
+    res_ps12 = form_uw.solve(U_p2, V_ps12, SourceLinearForm(f_m), bc=bcs_t)
+    assert compute_errors(U_p2, res_ps12.u, u_m)["L2"] < 2e-3
+
+    # Overlapping NeumannBC tags on the same facet tag sum loads without duplicating B_neu/G_neu
+    bcs_ov = [
+        DirichletBC(U_p2, u_m, tag="bottom"),
+        DirichletBC(U_p2, u_m, tag="top"),
+        NeumannBC(U_p2, 0.0, tag="left"),
+        NeumannBC(U_p2, lambda x, y: 0.4 * h_right(x, y), tag="right"),
+        NeumannBC(U_p2, lambda x, y: 0.6 * h_right(x, y), tag="right"),
+    ]
+    res_ov = form_uw.solve(U_p2, V_ps12, SourceLinearForm(f_m), bc=bcs_ov)
+    assert np.allclose(res_ov.u, res_ps12.u, atol=1e-11)
+
+
+def test_ultra_weak_biharmonic_curved_c2_high_order():
+    """Verify UltraWeakBiharmonicForm achieves full accuracy on curved C2 CurvedZenisekP5 (clamped & navier)."""
+    m_d = split_double_boundary_cells(
+        gmsh_disk(order=1, radius=1.0, transfinite_n=5, transfinite_radial_n=5, to_quads=False), tag="boundary"
+    )
+    gmap = BernadouCurvedMap(m_d, CircleBoundary(1.0), degree=5, tag="boundary")
+    V_cz = FunctionSpace(m_d, create_element("CurvedZenisekP5"), geometry_map=gmap)
+    U_dg2 = FunctionSpace(m_d, create_element("DG_P2"), geometry_map=gmap)
+    u_cd = lambda x, y: (1.0 - x**2 - y**2) ** 2
+    w_cd = lambda x, y: 8.0 - 16.0 * (x**2 + y**2)
+
+    res_cl = UltraWeakBiharmonicForm().solve(
+        U_dg2, V_cz, SourceLinearForm(64.0), bc=ClampedBC(V_cz, 0.0, tag="boundary")
+    )
+    assert compute_errors(U_dg2, res_cl.u, u_cd)["L2"] < 2e-3
+    assert compute_errors(U_dg2, res_cl.w, w_cd)["L2"] < 3e-3
+
+    res_nav = UltraWeakBiharmonicForm().solve(
+        U_dg2,
+        V_cz,
+        SourceLinearForm(64.0),
+        bc=CompositeBC(
+            V_cz, [SimplySupportedBC(V_cz, 0.0, tag="boundary"), BendingMomentBC(V_cz, -8.0, tag="boundary")]
+        ),
+    )
+    assert compute_errors(U_dg2, res_nav.u, u_cd)["L2"] < 2e-3
+    assert compute_errors(U_dg2, res_nav.w, w_cd)["L2"] < 3e-3
 
 
 # ---------------------------------------------------------------------------

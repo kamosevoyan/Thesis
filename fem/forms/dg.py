@@ -7,7 +7,7 @@ from typing import Any
 import numpy as np
 from scipy.sparse import coo_matrix, csc_matrix
 
-from fem.forms.bilinear import PoissonForm
+from fem.forms.bilinear import CoeffOrTensor, PoissonForm, eval_normal_flux_and_kappa
 from fem.forms.linear import LinearForm, ScalarOrFn, SourceLinearForm, eval_scalar_field
 from fem.reference.quadrature import gauss_legendre_1d, get_quadrature, recommended_quad_order, validate_quad_order
 
@@ -58,11 +58,15 @@ class DGPoissonSIPGForm:
 
     required_deriv: int = 1
 
-    def __init__(self, penalty: float = 10.0, f: ScalarOrFn = 0.0, length_measure: str = "inradius") -> None:
+    def __init__(
+        self, penalty: float = 10.0, f: ScalarOrFn = 0.0, length_measure: str = "inradius", kappa: CoeffOrTensor = 1.0
+    ) -> None:
         if float(penalty) <= 0.0:
             raise ValueError(f"DGPoissonSIPGForm penalty must be > 0, got {penalty}.")
         if length_measure not in ("inradius", "edge_length"):
             raise ValueError(f"Unknown length_measure '{length_measure}'. Use 'inradius' or 'edge_length'.")
+        self._poisson = PoissonForm(kappa=kappa)
+        self.kappa: CoeffOrTensor = self._poisson.kappa
         self.penalty = float(penalty)
         self.f = f
         self.length_measure = length_measure
@@ -100,7 +104,7 @@ class DGPoissonSIPGForm:
         w_det = geom.abs_det_J * q_vol.weights[None, :]
 
         # 1. Volume stiffness + volume source
-        K_vol = PoissonForm().element_matrices(basis, w_det)
+        K_vol = self._poisson.element_matrices(basis, w_det, phys_pts=geom.phys_pts)
         b_vol = SourceLinearForm(self.f).element_vectors(basis, geom.phys_pts, w_det)
 
         n_loc = el.n_dofs
@@ -148,6 +152,7 @@ class DGPoissonSIPGForm:
             vn = np.empty((n_int, n_q1, n_loc), dtype=np.float64)
             gn = np.empty((n_int, n_q1, n_loc, 2), dtype=np.float64)
             n_q = np.empty((n_int, n_q1, 2), dtype=np.float64)
+            pts_q = np.empty((n_int, n_q1, 2), dtype=np.float64)
             w_ds = np.empty((n_int, n_q1), dtype=np.float64)
             arc_lengths = np.empty(n_int, dtype=np.float64)
 
@@ -163,6 +168,7 @@ class DGPoissonSIPGForm:
                     bp = el.pushforward(t_p, g_p, mesh, c_sub, is_affine=is_affine, geometry_map=space.geometry_map)
                     vp[mp] = bp.values
                     gp[mp] = bp.grads
+                    pts_q[mp] = g_p.phys_pts
                     n_sub, w_sub, arc_sub = _facet_geometry_2d(
                         g_p, le, ref_cell, chord_normals[mp], chord_lengths[mp], w1d, is_affine
                     )
@@ -181,29 +187,29 @@ class DGPoissonSIPGForm:
                         gn[mn] = bn.grads
 
             h_e = np.minimum(inradii[cp], inradii[cn]) if inradii is not None else arc_lengths
-            dnp = np.einsum("eqia,eqa->eqi", gp, n_q)
-            dnn = np.einsum("eqia,eqa->eqi", gn, n_q)
-            pen = self.penalty / h_e
+            dnp, kn_q = eval_normal_flux_and_kappa(self.kappa, gp, n_q, pts_q)
+            dnn, _ = eval_normal_flux_and_kappa(self.kappa, gn, n_q, pts_q)
+            pen_w = (self.penalty / h_e)[:, None] * kn_q * w_ds
 
             K_pp = (
                 -0.5 * np.einsum("eqi,eqj,eq->eij", dnp, vp, w_ds)
                 - 0.5 * np.einsum("eqi,eqj,eq->eij", vp, dnp, w_ds)
-                + pen[:, None, None] * np.einsum("eqi,eqj,eq->eij", vp, vp, w_ds)
+                + np.einsum("eqi,eqj,eq->eij", vp, vp, pen_w)
             )
             K_pn = (
                 +0.5 * np.einsum("eqi,eqj,eq->eij", dnp, vn, w_ds)
                 - 0.5 * np.einsum("eqi,eqj,eq->eij", vp, dnn, w_ds)
-                - pen[:, None, None] * np.einsum("eqi,eqj,eq->eij", vp, vn, w_ds)
+                - np.einsum("eqi,eqj,eq->eij", vp, vn, pen_w)
             )
             K_np = (
                 -0.5 * np.einsum("eqi,eqj,eq->eij", dnn, vp, w_ds)
                 + 0.5 * np.einsum("eqi,eqj,eq->eij", vn, dnp, w_ds)
-                - pen[:, None, None] * np.einsum("eqi,eqj,eq->eij", vn, vp, w_ds)
+                - np.einsum("eqi,eqj,eq->eij", vn, vp, pen_w)
             )
             K_nn = (
                 +0.5 * np.einsum("eqi,eqj,eq->eij", dnn, vn, w_ds)
                 + 0.5 * np.einsum("eqi,eqj,eq->eij", vn, dnn, w_ds)
-                + pen[:, None, None] * np.einsum("eqi,eqj,eq->eij", vn, vn, w_ds)
+                + np.einsum("eqi,eqj,eq->eij", vn, vn, pen_w)
             )
 
             dp = cdofs[cp]
@@ -234,11 +240,14 @@ class DGPoissonRDGP0Form:
 
     required_deriv: int = 0
 
-    def __init__(self, penalty: float = 10.0, f: ScalarOrFn = 0.0) -> None:
+    def __init__(self, penalty: float = 10.0, f: ScalarOrFn = 0.0, kappa: float = 1.0) -> None:
         if float(penalty) <= 0.0:
             raise ValueError(f"DGPoissonRDGP0Form penalty must be > 0, got {penalty}.")
+        if float(kappa) <= 0.0:
+            raise ValueError(f"DGPoissonRDGP0Form kappa must be > 0, got {kappa}.")
         self.penalty = float(penalty)
         self.f = f
+        self.kappa = float(kappa)
 
     def assemble(self, space, quad_order: int | None = None) -> tuple[csc_matrix, np.ndarray]:
         mesh = space.mesh
@@ -460,6 +469,8 @@ class DGPoissonRDGP0Form:
 
         # 3. Project onto DG_P0
         A = (P.T @ A1 @ P).tocsc()
+        if self.kappa != 1.0:
+            A = (self.kappa * A).tocsc()
         b = P.T @ b1
         return A, b
 

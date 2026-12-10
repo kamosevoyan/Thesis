@@ -234,7 +234,7 @@ class SourceLinearForm(LinearForm):
             aff_map = AffineMap()
             for grp in space.cell_groups():
                 el = grp.element
-                q_order = quad_order if quad_order is not None else max(grp.default_quad_order, el.degree + 3)
+                q_order = quad_order if quad_order is not None else max(grp.default_quad_order + 2, el.degree + 4)
                 qrule = get_quadrature(el.reference_cell.name, q_order, macro=el.is_macro, macro_mode=el.macro_mode)
                 geom = (
                     aff_map.evaluate(mesh, qrule.points, grp.cell_ids)
@@ -317,6 +317,7 @@ class DirichletLinearForm(LinearForm):
         variant: str = "nitsche",
         penalty: float | None = None,
         penalty_scale_p2: bool | None = None,
+        kappa: float | int | np.ndarray | Callable[..., np.ndarray] = 1.0,
         points: np.ndarray | Sequence[float] | Sequence[Sequence[float]] | None = None,
         weights: float | int | Sequence[float] | np.ndarray = 1.0,
         tol: float = 1e-9,
@@ -348,6 +349,7 @@ class DirichletLinearForm(LinearForm):
 
         self.variant = key
         self.tag = tag
+        self.kappa = kappa
         (
             self.g,
             self.points,
@@ -364,14 +366,18 @@ class DirichletLinearForm(LinearForm):
     def assemble(self, space, b: np.ndarray, quad_order: int | None = None) -> None:
         if self.g is not None:
             if self.mode == "nitsche":
+                from fem.forms.bilinear import eval_normal_flux_and_kappa
+
                 if space.element.max_supported_deriv < 1:
                     raise ValueError(f"Element '{space.element.name}' must support first derivatives for Nitsche.")
                 for batch in iter_boundary_facets(space, tag=self.tag, max_deriv=1, quad_order=quad_order):
-                    dnb = np.einsum("cqia,cqa->cqi", batch.basis.grads, batch.normals)
+                    q_n, k_n = eval_normal_flux_and_kappa(
+                        self.kappa, batch.basis.grads, batch.normals, batch.geom.phys_pts
+                    )
                     p_eff = max(space.element.degree, 1)
-                    pm = self.penalty * ((p_eff**2) if self.penalty_scale_p2 else 1.0) / batch.h_facet
+                    pm = (self.penalty * ((p_eff**2) if self.penalty_scale_p2 else 1.0) / batch.h_facet)[:, None] * k_n
                     g_vals = eval_scalar_field(self.g, batch.geom.phys_pts)
-                    weights_v = self.sym_sign * dnb + pm[:, None, None] * batch.basis.values
+                    weights_v = self.sym_sign * q_n + pm[..., None] * batch.basis.values
                     local_vecs = np.einsum("cq,cqi,cq->ci", g_vals, weights_v, batch.weights_dS)
                     np.add.at(b, batch.cell_dofs.ravel(), local_vecs.ravel())
             else:
@@ -383,12 +389,21 @@ class DirichletLinearForm(LinearForm):
                     np.add.at(b, batch.cell_dofs.ravel(), local_vecs.ravel())
 
         if self.points is not None and self.weights is not None:
+            w_eff = (
+                self.weights * float(self.kappa)
+                if (
+                    self.mode == "nitsche"
+                    and isinstance(self.kappa, (float, int, np.floating, np.integer))
+                    and float(self.kappa) != 1.0
+                )
+                else self.weights
+            )
             assemble_boundary_delta(
                 space,
                 b,
                 tag=self.tag,
                 points=self.points,
-                weights=self.weights,
+                weights=w_eff,
                 tol=self.tol,
                 deriv_order=self.deriv_order,
                 multi_index=self.multi_index,

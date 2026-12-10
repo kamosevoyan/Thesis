@@ -1173,3 +1173,303 @@ def plot_convergence_matplotlib(studies: dict[str, dict], norm: str = "L2", titl
     if created_fig:
         fig.tight_layout()
     return fig
+
+
+def _triangulate_time_series(
+    result, frame_indices: np.ndarray, subdivisions: int, component: str = "value", weld: bool | None = None
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, str]:
+    """Evaluate selected snapshots of a 2D `TimeDependentResult` once onto a shared surface triangulation.
+
+    Returns `(px, py, pz_frames, tris, comp_label)` where `pz_frames` has shape `(n_verts, n_frames)`.
+    """
+    from fem.transforms.geometry import AffineMap
+
+    space = result.space
+    if space.mesh.dim != 2:
+        raise ValueError("Time-series surface visualization only supports 2D meshes.")
+    if component not in _SOLUTION_COMPONENT_LABELS:
+        raise ValueError(f"Unknown component '{component}'. Expected one of {tuple(_SOLUTION_COMPONENT_LABELS)}.")
+
+    max_deriv, comp_label = _SOLUTION_COMPONENT_LABELS[component]
+    if space.element.max_supported_deriv < max_deriv:
+        raise ValueError(
+            f"Element '{space.element.name}' supports up to derivative order {space.element.max_supported_deriv}, "
+            f"cannot plot component '{component}' (requires order {max_deriv})."
+        )
+
+    mesh = space.mesh
+    el = space.element
+    ref_pts, local_tris, subcell_ids = _subdivide_ref_cell(
+        mesh.cell_type, subdivisions, macro=el.is_macro, macro_mode=el.macro_mode
+    )
+    n_c = mesh.n_cells
+    n_q = ref_pts.shape[0]
+    n_f = len(frame_indices)
+    U_sel = result.solutions[frame_indices]  # (n_f, n_dofs)
+
+    phys_pts = np.empty((n_c, n_q, 2), dtype=np.float64)
+    vals_all = np.empty((n_c, n_q, n_f), dtype=np.float64)
+    aff_map = AffineMap()
+
+    for grp in space.cell_groups():
+        el_g = grp.element
+        geom = (
+            aff_map.evaluate(mesh, ref_pts, grp.cell_ids)
+            if grp.is_affine
+            else space.geometry_map.evaluate(
+                mesh, ref_pts, grp.cell_ids, compute_hess=(max_deriv >= 2), compute_d3=(max_deriv >= 3)
+            )
+        )
+        tab = el_g.tabulate(ref_pts, max_deriv=max_deriv, subcell_ids=subcell_ids)
+        basis = el_g.pushforward(
+            tab, geom, mesh, grp.cell_ids, is_affine=grp.is_affine, geometry_map=space.geometry_map
+        )
+        phys_pts[grp.cell_ids] = geom.phys_pts
+
+        U_loc = U_sel[:, grp.cell_dofs]  # (n_f, n_cg, n_loc)
+        v_f = np.einsum("fci,cqi->fcq", U_loc, basis.values)
+        g_f = np.einsum("fci,cqia->fcqa", U_loc, basis.grads) if (max_deriv >= 1 and basis.grads is not None) else None
+        h_f = np.einsum("fci,cqiab->fcqab", U_loc, basis.hess) if (max_deriv >= 2 and basis.hess is not None) else None
+        d3_f = np.einsum("fci,cqiabd->fcqabd", U_loc, basis.d3) if (max_deriv >= 3 and basis.d3 is not None) else None
+        comp_f = _extract_component_array(component, v_f, g_f, h_f, d3_f)  # (n_f, n_cg, n_q)
+        vals_all[grp.cell_ids] = np.moveaxis(comp_f, 0, -1)
+
+    px = phys_pts[..., 0].ravel()
+    py = phys_pts[..., 1].ravel()
+    pz_frames = vals_all.reshape(-1, n_f)
+
+    offsets = (np.arange(n_c, dtype=np.int64) * n_q)[:, None, None]
+    tris = (local_tris[None, :, :] + offsets).reshape(-1, 3)
+
+    is_continuous = (not el.dof_layout.discontinuous) and (not el.is_nonconforming) and (max_deriv < 3)
+    do_weld = is_continuous if weld is None else bool(weld)
+    if do_weld:
+        px, py, tris, pz_frames = _weld_surface_mesh(px, py, tris, pz_frames)
+
+    return px, py, pz_frames, tris, comp_label
+
+
+def plot_time_series_plotly(
+    result,
+    subdivisions: int = 6,
+    title: str = "Time-Dependent FEM Solution",
+    colorscale: str = "Inferno",
+    component: str = "value",
+    max_frames: int = 60,
+    frame_duration_ms: int = 80,
+    fixed_range: bool = True,
+    aspect: str | dict[str, float] = "auto",
+    projection: str = "orthographic",
+):
+    """Create an interactive Plotly 3D Mesh3d animation with Play/Pause buttons and a time slider."""
+    import plotly.graph_objects as go
+
+    if projection not in ("orthographic", "perspective"):
+        raise ValueError(f"Unknown projection '{projection}'. Expected 'orthographic' or 'perspective'.")
+    if isinstance(max_frames, bool) or not isinstance(max_frames, (int, np.integer)) or int(max_frames) < 1:
+        raise ValueError(f"max_frames must be an integer >= 1, got {max_frames!r}.")
+
+    n_total = len(result.times)
+    if n_total <= int(max_frames):
+        frame_idx = np.arange(n_total, dtype=np.int64)
+    else:
+        frame_idx = np.unique(np.round(np.linspace(0, n_total - 1, int(max_frames))).astype(np.int64))
+
+    px, py, pz_frames, tris, comp_label = _triangulate_time_series(
+        result, frame_idx, subdivisions=subdivisions, component=component
+    )
+    frame_times = result.times[frame_idx]
+
+    z_min = float(np.min(pz_frames))
+    z_max = float(np.max(pz_frames))
+    if abs(z_max - z_min) <= 1e-14:
+        pad = 0.5 if z_min == 0.0 else 0.1 * abs(z_min)
+        z_lo, z_hi = z_min - pad, z_max + pad
+    else:
+        z_lo, z_hi = z_min, z_max
+
+    mesh_kw: dict = dict(
+        x=px,
+        y=py,
+        i=tris[:, 0],
+        j=tris[:, 1],
+        k=tris[:, 2],
+        colorscale=colorscale,
+        flatshading=False,
+        lighting=dict(ambient=0.55, diffuse=0.75, specular=0.2, roughness=0.6),
+        colorbar=dict(title=comp_label),
+    )
+    if fixed_range:
+        mesh_kw["cmin"] = z_lo
+        mesh_kw["cmax"] = z_hi
+
+    z0 = pz_frames[:, 0]
+    fig = go.Figure(data=[go.Mesh3d(z=z0, intensity=z0, **mesh_kw)])
+
+    frames = []
+    slider_steps = []
+    for fi, tv in enumerate(frame_times):
+        zf = pz_frames[:, fi]
+        fname = f"t={tv:.4g}"
+        frames.append(
+            go.Frame(
+                name=fname,
+                data=[go.Mesh3d(z=zf, intensity=zf)],
+                traces=[0],
+                layout=go.Layout(title_text=f"{title} (t = {tv:.4g})"),
+            )
+        )
+        slider_steps.append(
+            dict(
+                label=f"{tv:.4g}",
+                method="animate",
+                args=[
+                    [fname],
+                    {"mode": "immediate", "frame": {"duration": 0, "redraw": True}, "transition": {"duration": 0}},
+                ],
+            )
+        )
+    fig.frames = frames
+
+    scene_cfg: dict = dict(
+        xaxis_title="x", yaxis_title="y", zaxis_title=comp_label, camera=dict(projection=dict(type=projection))
+    )
+    if fixed_range:
+        scene_cfg["zaxis"] = dict(title=comp_label, range=[z_lo, z_hi])
+    if isinstance(aspect, dict):
+        scene_cfg["aspectmode"] = "manual"
+        scene_cfg["aspectratio"] = aspect
+    else:
+        scene_cfg["aspectmode"] = aspect
+
+    fig.update_layout(
+        title=f"{title} (t = {frame_times[0]:.4g})",
+        height=680,
+        margin=dict(l=10, r=10, b=80, t=70),
+        scene=scene_cfg,
+        updatemenus=[
+            dict(
+                type="buttons",
+                direction="left",
+                x=0.02,
+                y=0.0,
+                xanchor="left",
+                yanchor="top",
+                pad={"r": 10, "t": 55},
+                showactive=False,
+                buttons=[
+                    dict(
+                        label="Play",
+                        method="animate",
+                        args=[
+                            None,
+                            {
+                                "frame": {"duration": int(frame_duration_ms), "redraw": True},
+                                "fromcurrent": True,
+                                "transition": {"duration": 0},
+                            },
+                        ],
+                    ),
+                    dict(
+                        label="Pause",
+                        method="animate",
+                        args=[
+                            [None],
+                            {
+                                "mode": "immediate",
+                                "frame": {"duration": 0, "redraw": False},
+                                "transition": {"duration": 0},
+                            },
+                        ],
+                    ),
+                ],
+            )
+        ],
+        sliders=[dict(active=0, x=0.18, len=0.80, currentvalue={"prefix": "t = "}, pad={"t": 45}, steps=slider_steps)],
+    )
+    return fig
+
+
+def plot_time_series_matplotlib(
+    result,
+    n_snapshots: int = 4,
+    *,
+    times: Iterable[float] | None = None,
+    subdivisions: int = 6,
+    component: str = "value",
+    cmap: str = "inferno",
+    levels: int = 30,
+    show_mesh: bool = False,
+    fixed_range: bool = True,
+    figsize: tuple[float, float] | None = None,
+):
+    """Plot a row of 2D Matplotlib filled-contour snapshots from a `TimeDependentResult`."""
+    import matplotlib.pyplot as plt
+    import matplotlib.tri as mtri
+
+    if times is not None:
+        t_req = np.atleast_1d(np.asarray(list(times), dtype=np.float64))
+        if len(t_req) == 0:
+            raise ValueError("times must be non-empty.")
+        sols_req = np.stack([result.at(float(tv)) for tv in t_req], axis=0)
+        from fem.time.result import TimeDependentResult
+
+        sub_res = TimeDependentResult(
+            times=t_req,
+            solutions=sols_req,
+            space=result.space,
+            method=result.method,
+            n_steps=result.n_steps,
+            dt=result.dt,
+        )
+        frame_idx = np.arange(len(t_req), dtype=np.int64)
+        px, py, pz_frames, tris, comp_label = _triangulate_time_series(
+            sub_res, frame_idx, subdivisions=subdivisions, component=component
+        )
+        snap_times = t_req
+    else:
+        if isinstance(n_snapshots, bool) or not isinstance(n_snapshots, (int, np.integer)) or int(n_snapshots) < 1:
+            raise ValueError(f"n_snapshots must be an integer >= 1, got {n_snapshots!r}.")
+        n_s = min(int(n_snapshots), len(result.times))
+        frame_idx = np.unique(np.round(np.linspace(0, len(result.times) - 1, n_s)).astype(np.int64))
+        px, py, pz_frames, tris, comp_label = _triangulate_time_series(
+            result, frame_idx, subdivisions=subdivisions, component=component
+        )
+        snap_times = result.times[frame_idx]
+
+    n_panels = len(snap_times)
+    triang = mtri.Triangulation(px, py, tris)
+    fig_size = (4.0 * n_panels + 0.7, 3.8) if figsize is None else figsize
+    fig, axes = plt.subplots(1, n_panels, figsize=fig_size, squeeze=False)
+    axes_row = axes[0]
+
+    z_min = float(np.min(pz_frames))
+    z_max = float(np.max(pz_frames))
+    if fixed_range and abs(z_max - z_min) > 1e-14:
+        lvl_spec: int | np.ndarray = np.linspace(z_min, z_max, max(2, int(levels)))
+    else:
+        lvl_spec = levels
+
+    last_cf = None
+    for k, ax in enumerate(axes_row):
+        zk = pz_frames[:, k]
+        if abs(float(np.max(zk)) - float(np.min(zk))) <= 1e-14 and not fixed_range:
+            val_c = float(zk[0])
+            eps = 1e-6 if val_c == 0.0 else 1e-6 * abs(val_c)
+            last_cf = ax.tricontourf(triang, zk, levels=[val_c - eps, val_c + eps], cmap=cmap)
+        else:
+            last_cf = ax.tricontourf(triang, zk, levels=lvl_spec, cmap=cmap)
+        if show_mesh:
+            mesh = result.space.mesh
+            for e in mesh.edges:
+                pts = mesh.points[e]
+                ax.plot(pts[:, 0], pts[:, 1], color="k", linewidth=0.35, alpha=0.4)
+        ax.set_aspect("equal")
+        ax.set_xlabel("x")
+        if k == 0:
+            ax.set_ylabel("y")
+        ax.set_title(f"t = {snap_times[k]:.4g}")
+
+    if last_cf is not None:
+        fig.colorbar(last_cf, ax=axes_row.tolist(), label=comp_label, shrink=0.88)
+    return fig

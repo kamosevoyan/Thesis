@@ -54,10 +54,10 @@ def _is_nearly_symmetric(A_csc: csc_matrix, tol: float = 1e-10) -> bool:
     return float(np.max(np.abs(diff.data))) <= tol * a_max
 
 
-def _ruiz_equilibrate(
-    A_csc: csc_matrix, b64: np.ndarray, max_iter: int = 15, tol: float = 1e-6
-) -> tuple[csc_matrix, np.ndarray, Callable[[np.ndarray], np.ndarray]]:
-    """Iterative Ruiz l_inf equilibration: scales rows/cols so every row and column max-norm approaches 1."""
+def _ruiz_equilibrate_ops(
+    A_csc: csc_matrix, max_iter: int = 15, tol: float = 1e-6
+) -> tuple[csc_matrix, Callable[[np.ndarray], np.ndarray], Callable[[np.ndarray], np.ndarray]]:
+    """Iterative Ruiz l_inf equilibration returning `(A_pre, scale_rhs_fn, recover_fn)`."""
     n = A_csc.shape[0]
     sym = _is_nearly_symmetric(A_csc)
     d_r = np.ones(n, dtype=np.float64)
@@ -83,8 +83,15 @@ def _ruiz_equilibrate(
         if err < tol:
             break
 
-    b_work = d_r * b64
-    return M, b_work, (lambda y, dc=d_c: dc * y)
+    return M, (lambda b, dr=d_r: dr * b), (lambda y, dc=d_c: dc * y)
+
+
+def _ruiz_equilibrate(
+    A_csc: csc_matrix, b64: np.ndarray, max_iter: int = 15, tol: float = 1e-6
+) -> tuple[csc_matrix, np.ndarray, Callable[[np.ndarray], np.ndarray]]:
+    """Iterative Ruiz l_inf equilibration: scales rows/cols so every row and column max-norm approaches 1."""
+    M, scale_rhs, recover = _ruiz_equilibrate_ops(A_csc, max_iter=max_iter, tol=tol)
+    return M, scale_rhs(b64), recover
 
 
 def _extract_diagonal_blocks_csc(A_csc: csc_matrix, size_groups: list[tuple[int, np.ndarray]]) -> list[np.ndarray]:
@@ -253,10 +260,10 @@ def _invert_nonsym_block_batch(B: np.ndarray) -> np.ndarray:
     return Li
 
 
-def _block_cholesky_precondition(
-    A_csc: csc_matrix, b64: np.ndarray, blocks: list[np.ndarray]
-) -> tuple[csc_matrix, np.ndarray, Callable[[np.ndarray], np.ndarray]]:
-    """Apply block-Cholesky congruence (symmetric) or block-Jacobi left inverse (unsymmetric)."""
+def _block_cholesky_precondition_ops(
+    A_csc: csc_matrix, blocks: list[np.ndarray]
+) -> tuple[csc_matrix, Callable[[np.ndarray], np.ndarray], Callable[[np.ndarray], np.ndarray]]:
+    """Build block-Cholesky congruence (symmetric) or block-Jacobi left inverse (unsymmetric) operators."""
     if not A_csc.has_canonical_format:
         A_csc = A_csc.copy()
         A_csc.sum_duplicates()
@@ -337,11 +344,50 @@ def _block_cholesky_precondition(
     if sym:
         P_t = P_mat.T
         A_work = (P_mat @ A_csc @ P_t.tocsc()).tocsc()
-        b_work = P_mat @ b64
-        return A_work, b_work, (lambda y, Pt=P_t: Pt @ y)
+        return A_work, (lambda b, Pm=P_mat: Pm @ b), (lambda y, Pt=P_t: Pt @ y)
     A_work = (P_mat @ A_csc).tocsc()
-    b_work = P_mat @ b64
-    return A_work, b_work, (lambda y: y)
+    return A_work, (lambda b, Pm=P_mat: Pm @ b), (lambda y: y)
+
+
+def _block_cholesky_precondition(
+    A_csc: csc_matrix, b64: np.ndarray, blocks: list[np.ndarray]
+) -> tuple[csc_matrix, np.ndarray, Callable[[np.ndarray], np.ndarray]]:
+    """Apply block-Cholesky congruence (symmetric) or block-Jacobi left inverse (unsymmetric)."""
+    A_work, scale_rhs, recover = _block_cholesky_precondition_ops(A_csc, blocks)
+    return A_work, scale_rhs(b64), recover
+
+
+def _build_preconditioner_ops(
+    A_csc: csc_matrix, preconditioner: str | None = "block_cholesky", *, space=None
+) -> tuple[csc_matrix, Callable[[np.ndarray], np.ndarray], Callable[[np.ndarray], np.ndarray]]:
+    """Build reusable preconditioning operators `(A_pre, scale_rhs_fn, recover_fn)` for `A_csc`."""
+    if preconditioner not in _VALID_PRECONDITIONERS:
+        raise ValueError(f"Unknown preconditioner '{preconditioner}'. Use one of {_VALID_PRECONDITIONERS}.")
+
+    if preconditioner is None:
+        return A_csc, (lambda b: b), (lambda y: y)
+
+    if preconditioner == "jacobi":
+        diag = np.abs(A_csc.diagonal())
+        d_inv_sqrt = np.ones_like(diag)
+        pos = diag > 0.0
+        d_inv_sqrt[pos] = 1.0 / np.sqrt(diag[pos])
+        D = diags(d_inv_sqrt, format="csc")
+        return (D @ A_csc @ D).tocsc(), (lambda b, d=d_inv_sqrt: d * b), (lambda y, d=d_inv_sqrt: d * y)
+
+    if preconditioner == "ruiz":
+        return _ruiz_equilibrate_ops(A_csc)
+
+    blocks = (
+        _entity_blocks_from_space(space, A_csc.shape[0])
+        if (space is not None and A_csc.shape[0] == space.n_dofs)
+        else _detect_supernode_blocks(A_csc)
+    )
+    if preconditioner == "auto":
+        has_multi = any(len(bl) > 1 for bl in blocks)
+        if not has_multi:
+            return _build_preconditioner_ops(A_csc, preconditioner="jacobi")
+    return _block_cholesky_precondition_ops(A_csc, blocks)
 
 
 def precondition_system(
@@ -357,35 +403,10 @@ def precondition_system(
       ``L^{-1} A L^{-T}`` using ``space`` entity blocks or automatic O(nnz) supernode blocks.
     - ``"auto"``: selects ``"block_cholesky"`` when multi-DOF supernode blocks exist, else ``"jacobi"``.
     """
-    if preconditioner not in _VALID_PRECONDITIONERS:
-        raise ValueError(f"Unknown preconditioner '{preconditioner}'. Use one of {_VALID_PRECONDITIONERS}.")
     A_csc = A.tocsc().astype(np.float64, copy=False)
     b64 = np.asarray(b, dtype=np.float64)
-
-    if preconditioner is None:
-        return A_csc, b64, (lambda y: y)
-
-    if preconditioner == "jacobi":
-        diag = np.abs(A_csc.diagonal())
-        d_inv_sqrt = np.ones_like(diag)
-        pos = diag > 0.0
-        d_inv_sqrt[pos] = 1.0 / np.sqrt(diag[pos])
-        D = diags(d_inv_sqrt, format="csc")
-        return (D @ A_csc @ D).tocsc(), D @ b64, (lambda y, d=d_inv_sqrt: d * y)
-
-    if preconditioner == "ruiz":
-        return _ruiz_equilibrate(A_csc, b64)
-
-    blocks = (
-        _entity_blocks_from_space(space, A_csc.shape[0])
-        if (space is not None and A_csc.shape[0] == space.n_dofs)
-        else _detect_supernode_blocks(A_csc)
-    )
-    if preconditioner == "auto":
-        has_multi = any(len(bl) > 1 for bl in blocks)
-        if not has_multi:
-            return precondition_system(A_csc, b64, preconditioner="jacobi")
-    return _block_cholesky_precondition(A_csc, b64, blocks)
+    A_pre, scale_rhs, recover = _build_preconditioner_ops(A_csc, preconditioner=preconditioner, space=space)
+    return A_pre, scale_rhs(b64), recover
 
 
 def static_condense_system(
@@ -712,6 +733,186 @@ def solve_linear(
             "Linear solve produced non-finite values (NaN/Inf); matrix A may be singular or missing boundary conditions."
         )
     return sol
+
+
+class FactorizedLinearSolver:
+    """Reusable factorized sparse direct solver with cached preconditioning and iterative refinement.
+
+    Designed for time-stepping (parabolic/hyperbolic PDEs) and multi-RHS solves where the system
+    matrix ``A`` stays constant across many solves. Factorizes ``A`` once on construction and
+    reuses the sparse LU / PARDISO factor on every call to :meth:`solve`.
+    """
+
+    def __init__(
+        self,
+        A: csc_matrix,
+        backend: str = "auto",
+        preconditioner: str | None = None,
+        *,
+        space=None,
+        refine_steps: int | str = "auto",
+    ) -> None:
+        A_csc = A.tocsc().astype(np.float64, copy=False)
+        if A_csc.ndim != 2 or A_csc.shape[0] != A_csc.shape[1]:
+            raise ValueError(f"FactorizedLinearSolver requires a square 2D matrix A, got shape {A_csc.shape}.")
+        if A_csc.shape[0] == 0:
+            raise ValueError("FactorizedLinearSolver cannot factorize an empty 0x0 linear system.")
+        if backend not in ("auto", "scipy", "pardiso", "dense"):
+            raise ValueError(f"Unknown solver backend '{backend}'.")
+
+        if refine_steps == "auto":
+            self._max_refine = 3
+        elif isinstance(refine_steps, bool) or not isinstance(refine_steps, (int, np.integer)) or int(refine_steps) < 0:
+            raise ValueError(f"refine_steps must be 'auto' or an integer >= 0, got {refine_steps!r}.")
+        else:
+            self._max_refine = int(refine_steps)
+
+        self.shape = A_csc.shape
+        self.backend_requested = backend
+        self.preconditioner = preconditioner
+
+        A_work, scale_rhs, recover = _build_preconditioner_ops(A_csc, preconditioner=preconditioner, space=space)
+        self._A_work = A_work
+        self._scale_rhs = scale_rhs
+        self._recover = recover
+        self._a_inf = float(np.max(np.abs(A_work.data))) if A_work.nnz > 0 else 0.0
+
+        self._pardiso_solver = None
+        self._A_csr = None
+        self._splu = None
+        self._dense_lu = None
+        self._active_backend: str = ""
+        self._closed = False
+
+        self._init_factorization(backend)
+
+    def _init_factorization(self, backend: str) -> None:
+        if backend in ("auto", "pardiso"):
+            try:
+                import pypardiso
+
+                self._A_csr = self._A_work.tocsr()
+                solver = pypardiso.PyPardisoSolver()
+                if hasattr(solver, "factorize"):
+                    solver.factorize(self._A_csr)
+                self._pardiso_solver = solver
+                self._active_backend = "pardiso"
+                return
+            except ImportError:
+                if backend == "pardiso":
+                    raise
+                backend = "scipy"
+
+        if backend == "scipy":
+            self._splu = splu(self._A_work)
+            self._active_backend = "scipy"
+            return
+
+        if backend == "dense":
+            self._dense_lu = lu_factor(self._A_work.toarray())
+            self._active_backend = "dense"
+            return
+
+        raise ValueError(f"Unknown solver backend '{backend}'.")
+
+    def _refine(self, b_work: np.ndarray, y0: np.ndarray, solve_fn: Callable[[np.ndarray], np.ndarray]) -> np.ndarray:
+        b_norm = float(np.linalg.norm(b_work))
+        if self._max_refine <= 0 or b_norm == 0.0:
+            return y0
+        y = y0
+        r = b_work - self._A_work @ y
+        r_norm = float(np.linalg.norm(r))
+        tol = 1e-13 * (b_norm + self._a_inf * float(np.linalg.norm(y)))
+        for _ in range(self._max_refine):
+            if r_norm <= tol or not np.isfinite(r_norm):
+                break
+            dy = solve_fn(r)
+            if not np.all(np.isfinite(dy)):
+                break
+            y_new = y + dy
+            r_new = b_work - self._A_work @ y_new
+            r_new_norm = float(np.linalg.norm(r_new))
+            if r_new_norm < r_norm:
+                y = y_new
+                r = r_new
+                r_norm = r_new_norm
+            else:
+                break
+        return y
+
+    def solve(self, b: np.ndarray) -> np.ndarray:
+        """Solve `A x = b` reusing the cached preconditioner and factorization."""
+        if self._closed:
+            raise RuntimeError("FactorizedLinearSolver has already been closed.")
+        b64 = np.asarray(b, dtype=np.float64)
+        if b64.ndim != 1 or b64.shape[0] != self.shape[0]:
+            raise ValueError(f"RHS vector b has shape {b64.shape}, expected ({self.shape[0]},) matching A.")
+        if not np.all(np.isfinite(b64)):
+            raise ValueError("RHS vector b contains NaN or Inf values.")
+
+        b_work = self._scale_rhs(b64)
+        b_norm = float(np.linalg.norm(b_work))
+        if b_norm == 0.0:
+            return np.zeros(self.shape[0], dtype=np.float64)
+
+        if self._active_backend == "pardiso":
+            assert self._pardiso_solver is not None and self._A_csr is not None
+            solve_p = lambda rhs: self._pardiso_solver.solve(self._A_csr, rhs)
+            y = self._refine(b_work, solve_p(b_work), solve_p)
+            if self.backend_requested == "auto":
+                rel_r = float(np.linalg.norm(b_work - self._A_work @ y)) / b_norm
+                if not np.isfinite(rel_r) or rel_r > 1e-10:
+                    # Permanently switch to SuperLU for remaining solves if PARDISO loses accuracy
+                    y_p, r_p = y, rel_r
+                    self._release_pardiso()
+                    self._splu = splu(self._A_work)
+                    self._active_backend = "scipy"
+                    y_lu = self._refine(b_work, self._splu.solve(b_work), self._splu.solve)
+                    rel_lu = float(np.linalg.norm(b_work - self._A_work @ y_lu)) / b_norm
+                    y = y_lu if (np.isfinite(rel_lu) and rel_lu <= r_p) else y_p
+        elif self._active_backend == "scipy":
+            assert self._splu is not None
+            y = self._refine(b_work, self._splu.solve(b_work), self._splu.solve)
+        else:
+            assert self._dense_lu is not None
+            solve_d = lambda rhs: lu_solve(self._dense_lu, rhs)
+            y = self._refine(b_work, solve_d(b_work), solve_d)
+
+        sol = self._recover(y)
+        if not np.all(np.isfinite(sol)):
+            raise np.linalg.LinAlgError(
+                "FactorizedLinearSolver produced non-finite values (NaN/Inf); matrix A may be singular."
+            )
+        return sol
+
+    def _release_pardiso(self) -> None:
+        if self._pardiso_solver is not None:
+            try:
+                self._pardiso_solver.free_memory(everything=True)
+            except Exception:
+                pass
+            self._pardiso_solver = None
+            self._A_csr = None
+
+    def close(self) -> None:
+        """Release underlying sparse factorization resources (including PyPardiso native memory)."""
+        if not self._closed:
+            self._release_pardiso()
+            self._splu = None
+            self._dense_lu = None
+            self._closed = True
+
+    def __enter__(self) -> FactorizedLinearSolver:
+        return self
+
+    def __exit__(self, exc_type, exc, tb) -> None:
+        self.close()
+
+    def __del__(self) -> None:
+        try:
+            self.close()
+        except Exception:
+            pass
 
 
 def solve_eigenproblem(

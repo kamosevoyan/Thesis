@@ -72,11 +72,11 @@ class UltraWeakResult:
 
 
 def _validate_ultra_weak_spaces(trial_space, test_space, context: str) -> None:
-    """Validate mesh consistency, 2D dimension, scalar trial space, and conforming H2 test space."""
-    if trial_space.mesh is not test_space.mesh:
-        raise ValueError(f"{context}: trial_space and test_space must be built on the same Mesh instance.")
-    if test_space.mesh.dim != 2:
-        raise ValueError(f"{context} currently requires a 2D mesh, got dim={test_space.mesh.dim}.")
+    """Validate 2D dimension, scalar trial space, and conforming H2 test space (supports non-matching meshes)."""
+    if trial_space.mesh.dim != 2 or test_space.mesh.dim != 2:
+        raise ValueError(
+            f"{context} currently requires 2D meshes, got trial dim={trial_space.mesh.dim}, test dim={test_space.mesh.dim}."
+        )
     if trial_space.element.value_shape != ():
         raise ValueError(
             f"{context}: trial_space element '{trial_space.element.name}' must be scalar, "
@@ -325,6 +325,13 @@ def _assemble_cross_laplacian_and_mass(
     test_space, trial_space, *, quad_order: int | None = None, need_mass: bool = False
 ) -> tuple[csc_matrix, csc_matrix | None]:
     """Assemble `B_{ij} = int_Omega (-Delta psi_i) * phi_j dx` and optional `M_{ij} = int_Omega psi_i * phi_j dx`."""
+    if trial_space.mesh is not test_space.mesh:
+        from fem.forms._cross_mesh import assemble_cross_mesh_laplacian_and_mass
+
+        return assemble_cross_mesh_laplacian_and_mass(
+            test_space, trial_space, quad_order=quad_order, need_mass=need_mass
+        )
+
     mesh = test_space.mesh
     aff = AffineMap()
     rows_b: list[np.ndarray] = []
@@ -730,9 +737,14 @@ def _assemble_neumann_coupling_and_gram(
         G_neu[i, j] = int_{Gamma_N} (1 / h_facet) * (dpsi_i/dn) * (dpsi_j/dn) ds.
 
     Evaluates `test_space` and `trial_space` at identical boundary quadrature points so arbitrary
-    curved/straight mixed `CellGroup`s and macro boundary splits (`tri_ps12`, `quad_grid_2/3`,
-    `quad_diag`, HCT/C2HCT) are paired seamlessly.
+    curved/straight mixed `CellGroup`s, non-matching meshes, and macro boundary splits
+    (`tri_ps12`, `quad_grid_2/3`, `quad_diag`, HCT/C2HCT) are paired seamlessly.
     """
+    if trial_space.mesh is not test_space.mesh:
+        from fem.forms._cross_mesh import assemble_cross_mesh_neumann_coupling_and_gram
+
+        return assemble_cross_mesh_neumann_coupling_and_gram(test_space, trial_space, neu_mask, quad_order=quad_order)
+
     mesh = test_space.mesh
     bnd_facets = np.where(neu_mask & mesh.is_boundary_edge)[0]
     if len(bnd_facets) == 0:
@@ -947,13 +959,14 @@ class UltraWeakPoissonForm:
         self.corner_angle_deg = float(corner_angle_deg)
 
     def _parse_poisson_bcs(
-        self, test_space, bc: BoundaryCondition | Sequence[BoundaryCondition] | None
+        self, trial_space, test_space, bc: BoundaryCondition | Sequence[BoundaryCondition] | None
     ) -> tuple[
         list[tuple[str, list[ScalarOrFn | PointSourceLinearForm], float]],
         list[tuple[str, list[ScalarOrFn | PointSourceLinearForm]]],
     ]:
         """Parse external DirichletBC/NeumannBC/CompositeBC objects into `(dirichlet_specs, neumann_specs)`."""
         mesh = test_space.mesh
+        valid_meshes = (mesh, trial_space.mesh)
         bc_list = _flatten_bcs(bc, "UltraWeakPoissonForm")
         if not bc_list:
             if "boundary" not in mesh.facet_tags:
@@ -966,18 +979,23 @@ class UltraWeakPoissonForm:
         d_specs: list[tuple[str, list[ScalarOrFn | PointSourceLinearForm], float]] = []
         n_specs: list[tuple[str, list[ScalarOrFn | PointSourceLinearForm]]] = []
         for item in bc_list:
-            if getattr(item, "space", None) is not None and item.space.mesh is not mesh:
+            bc_sp = getattr(item, "space", None)
+            if bc_sp is not None and all(bc_sp.mesh is not m for m in valid_meshes):
                 raise ValueError(f"UltraWeakPoissonForm: {type(item).__name__} was built on a different Mesh instance.")
             if isinstance(item, DirichletBC):
                 if item.tag not in mesh.facet_tags:
-                    raise KeyError(f"Unknown boundary tag '{item.tag}'. Available: {list(mesh.facet_tags)}")
+                    raise KeyError(
+                        f"Unknown boundary tag '{item.tag}' on test_space.mesh. Available: {list(mesh.facet_tags)}"
+                    )
                 c_ang = float(getattr(item, "corner_angle_deg", self.corner_angle_deg))
                 if self.corner_angle_deg != 15.0 and c_ang == 15.0:
                     c_ang = self.corner_angle_deg
                 d_specs.append((item.tag, _extract_dirichlet_terms(item), c_ang))
             elif isinstance(item, NeumannBC):
                 if item.tag not in mesh.facet_tags:
-                    raise KeyError(f"Unknown boundary tag '{item.tag}'. Available: {list(mesh.facet_tags)}")
+                    raise KeyError(
+                        f"Unknown boundary tag '{item.tag}' on test_space.mesh. Available: {list(mesh.facet_tags)}"
+                    )
                 n_specs.append((item.tag, _extract_neumann_terms(item)))
             else:
                 raise TypeError(
@@ -1020,7 +1038,7 @@ class UltraWeakPoissonForm:
         if quad_order is not None:
             quad_order = validate_quad_order(quad_order, min_order=1, context="UltraWeakPoissonForm.assemble")
 
-        d_specs, n_specs = self._parse_poisson_bcs(test_space, bc)
+        d_specs, n_specs = self._parse_poisson_bcs(trial_space, test_space, bc)
         P_free, free_idx = self._build_test_subspace(test_space, d_specs)
         n_test_free = P_free.shape[0]
         if n_test_free < trial_space.n_dofs:
@@ -1174,10 +1192,11 @@ class UltraWeakBiharmonicForm:
         self.corner_angle_deg = float(corner_angle_deg)
 
     def _parse_biharmonic_bcs(
-        self, test_space, bc: BoundaryCondition | Sequence[BoundaryCondition] | None
+        self, trial_space, w_space, test_space, bc: BoundaryCondition | Sequence[BoundaryCondition] | None
     ) -> tuple[str, list[ClampedBC], list[SimplySupportedBC], list[BendingMomentBC]]:
         """Validate external plate BCs and resolve effective `bc_type` (`'clamped'` or `'navier'`)."""
         mesh = test_space.mesh
+        valid_meshes = (mesh, trial_space.mesh, w_space.mesh)
         bc_list = _flatten_bcs(bc, "UltraWeakBiharmonicForm")
         if not bc_list:
             if "boundary" not in mesh.facet_tags:
@@ -1199,7 +1218,8 @@ class UltraWeakBiharmonicForm:
         ss_bcs: list[SimplySupportedBC] = []
         bm_bcs: list[BendingMomentBC] = []
         for item in bc_list:
-            if getattr(item, "space", None) is not None and item.space.mesh is not mesh:
+            bc_sp = getattr(item, "space", None)
+            if bc_sp is not None and all(bc_sp.mesh is not m for m in valid_meshes):
                 raise ValueError(
                     f"UltraWeakBiharmonicForm: {type(item).__name__} was built on a different Mesh instance."
                 )
@@ -1244,7 +1264,7 @@ class UltraWeakBiharmonicForm:
         if quad_order is not None:
             quad_order = validate_quad_order(quad_order, min_order=1, context="UltraWeakBiharmonicForm.assemble")
 
-        eff_bc_type, clamped_bcs, ss_bcs, bm_bcs = self._parse_biharmonic_bcs(test_space, bc)
+        eff_bc_type, clamped_bcs, ss_bcs, bm_bcs = self._parse_biharmonic_bcs(trial_space, w_space, test_space, bc)
         n_v = test_space.n_dofs
 
         if eff_bc_type == "clamped":

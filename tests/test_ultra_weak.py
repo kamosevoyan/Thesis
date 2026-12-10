@@ -477,9 +477,12 @@ def test_ultra_weak_validation_and_error_handling():
     V_arg1 = FunctionSpace(m1, create_element("Argyris"))
     V_arg2 = FunctionSpace(m2, create_element("Argyris"))
 
-    # Mismatched mesh instances
-    with pytest.raises(ValueError, match="same Mesh instance"):
-        UltraWeakPoissonForm().assemble(U1, V_arg2)
+    # Disjoint mesh domains rejected cleanly; unrelated third mesh on BC rejected cleanly
+    m_far = Mesh(m1.points + 5.0, m1.cells.copy(), m1.cell_type)
+    m_far.facet_tags = {k: v.copy() for k, v in m1.facet_tags.items()}
+    V_far = FunctionSpace(m_far, create_element("Argyris"))
+    with pytest.raises(ValueError, match="disjoint bounding boxes"):
+        UltraWeakPoissonForm().assemble(U1, V_far)
     with pytest.raises(ValueError, match="different Mesh instance"):
         UltraWeakPoissonForm().assemble(U1, V_arg1, bc=DirichletBC(V_arg2, 0.0))
 
@@ -552,3 +555,205 @@ def test_ultra_weak_validation_and_error_handling():
             bc=ClampedBC(V_cd, u_val=0.0, tag="outer"),
             w_trial_space=FunctionSpace(m_cd, create_element("DG_P1"), geometry_map=gmap_cd),
         )
+
+
+# ---------------------------------------------------------------------------
+# 6. Cross-Mesh Assembly: Non-Matching Tri/Quad & Curved Domains
+# ---------------------------------------------------------------------------
+
+
+def test_ultra_weak_cross_mesh_tri_quad_and_curved():
+    """Verify exact polygon-clipped cross-mesh assembly across tri/quad, macro, 3-mesh, and curved domains."""
+    from fem.forms.ultra_weak import _assemble_cross_laplacian_and_mass
+
+    # 1. Separate identical-geometry mesh copies produce identical B and M to machine precision
+    m1 = structured_rectangle_tri(4, 4)
+    m2 = structured_rectangle_tri(4, 4)
+    U1 = FunctionSpace(m1, create_element("DG_P1"))
+    V1 = FunctionSpace(m1, create_element("Argyris"))
+    V2 = FunctionSpace(m2, create_element("Argyris"))
+    B_same, M_same = _assemble_cross_laplacian_and_mass(V1, U1, need_mass=True)
+    B_cross, M_cross = _assemble_cross_laplacian_and_mass(V2, U1, need_mass=True)
+    assert M_same is not None and M_cross is not None
+    assert float(np.max(np.abs((B_same - B_cross).data))) < 1e-13
+    assert float(np.max(np.abs((M_same - M_cross).data))) < 1e-13
+
+    # 2. Exact harmonic quadratic reproduction on non-matching Tri U + Quad V AND Quad U + Tri V
+    u_poly = lambda x, y: 1.0 + 2.0 * x - 3.0 * y + x**2 - y**2 + 0.5 * x * y
+    h_right = lambda x, y: 2.0 + 2.0 * x + 0.5 * y
+    h_left = lambda x, y: -(2.0 + 2.0 * x + 0.5 * y)
+    form_uw = UltraWeakPoissonForm()
+
+    m_t3 = structured_rectangle_tri(3, 3)
+    m_q4 = structured_rectangle_quad(4, 4)
+    U_t = FunctionSpace(m_t3, create_element("DG_P2"))
+    for v_name in ("BSQ5", "C2FVS"):
+        V_q = FunctionSpace(m_q4, create_element(v_name))
+        res_d = form_uw.solve(U_t, V_q, None, bc=DirichletBC(U_t, u_poly, tag="boundary"))
+        assert compute_errors(U_t, res_d.u, u_poly)["L2"] < 1e-11
+        bcs_m = [
+            DirichletBC(U_t, u_poly, tag="bottom"),
+            DirichletBC(U_t, u_poly, tag="top"),
+            NeumannBC(U_t, h_left, tag="left"),
+            NeumannBC(U_t, h_right, tag="right"),
+        ]
+        res_m = form_uw.solve(U_t, V_q, None, bc=bcs_m)
+        assert compute_errors(U_t, res_m.u, u_poly)["L2"] < 1e-11
+        if v_name == "BSQ5":
+            K_cm, rhs_cm = assemble_system((U_t, V_q), form_uw, None, bc=bcs_m)
+            u_cm = form_uw.extract(solve_linear(K_cm, rhs_cm, preconditioner="auto"), U_t)
+            assert np.allclose(u_cm, res_m.u, atol=1e-11)
+
+    m_q3 = structured_rectangle_quad(3, 3)
+    m_t4 = structured_rectangle_tri(4, 4)
+    U_q = FunctionSpace(m_q3, create_element("DG_Q2"))
+    for v_name in ("Argyris", "C2PS12"):
+        V_t = FunctionSpace(m_t4, create_element(v_name))
+        bcs_q = [
+            DirichletBC(U_q, u_poly, tag="bottom"),
+            DirichletBC(U_q, u_poly, tag="top"),
+            NeumannBC(U_q, h_left, tag="left"),
+            NeumannBC(U_q, h_right, tag="right"),
+        ]
+        res_qm = form_uw.solve(U_q, V_t, None, bc=bcs_q)
+        assert compute_errors(U_q, res_qm.u, u_poly)["L2"] < 1e-11
+
+    # 3. Optimal O(h^3) h-refinement for non-matching Tri DG_P2 + Quad BSQ5 (mixed Dir/Neu)
+    u_sm = lambda x, y: np.cos(0.5 * np.pi * x) * np.sin(np.pi * y) + x**2
+    f_sm = lambda x, y: (1.25 * np.pi**2) * np.cos(0.5 * np.pi * x) * np.sin(np.pi * y) - 2.0
+    h_r = lambda x, y: -0.5 * np.pi * np.sin(np.pi * y) + 2.0
+    errs_h = []
+    for n_u, n_v in ((3, 4), (6, 8)):
+        U_h = FunctionSpace(structured_rectangle_tri(n_u, n_u), create_element("DG_P2"))
+        V_h = FunctionSpace(structured_rectangle_quad(n_v, n_v), create_element("BSQ5"))
+        bcs_h = [
+            DirichletBC(U_h, u_sm, tag="bottom"),
+            DirichletBC(U_h, u_sm, tag="top"),
+            NeumannBC(U_h, 0.0, tag="left"),
+            NeumannBC(U_h, h_r, tag="right"),
+        ]
+        res_h = form_uw.solve(U_h, V_h, SourceLinearForm(f_sm), bc=bcs_h)
+        errs_h.append(compute_errors(U_h, res_h.u, u_sm)["L2"])
+    assert np.log2(errs_h[0] / errs_h[1]) > 2.85 and errs_h[-1] < 1e-3
+
+    # 4. Curved disk (Tri DG_P2 + Quad CurvedBSQ5) and curved ellipse (Quad DG_Q2 + Tri CurvedZenisekP5)
+    u_ex = lambda x, y: np.sin(x) * np.cos(y) + x**2 - y**2
+    f_ex = lambda x, y: 2.0 * np.sin(x) * np.cos(y)
+    grad_u = lambda x, y: (np.cos(x) * np.cos(y) + 2.0 * x, -np.sin(x) * np.sin(y) - 2.0 * y)
+    h_circ = lambda x, y: grad_u(x, y)[0] * x + grad_u(x, y)[1] * y
+
+    m_tri4 = split_double_boundary_cells(
+        gmsh_disk(
+            order=1,
+            radius=1.0,
+            transfinite_n=4,
+            transfinite_radial_n=4,
+            to_quads=False,
+            boundary_split={"neu": [0, 1], "dir": [2, 3]},
+        ),
+        tag="boundary",
+    )
+    m_quad5 = gmsh_disk(
+        order=1,
+        radius=1.0,
+        transfinite_n=5,
+        transfinite_radial_n=5,
+        to_quads=True,
+        boundary_split={"neu": [0, 1], "dir": [2, 3]},
+    )
+    gm_t4 = BernadouCurvedMap(m_tri4, CircleBoundary(1.0), degree=5, tag="boundary")
+    gm_q5 = BernadouCurvedMap(m_quad5, CircleBoundary(1.0), degree=5, tag="boundary")
+    U_ct = FunctionSpace(m_tri4, create_element("DG_P2"), geometry_map=gm_t4)
+    V_cq = FunctionSpace(m_quad5, create_element("CurvedBSQ5"), geometry_map=gm_q5)
+    bc_circ = CompositeBC(U_ct, [DirichletBC(U_ct, u_ex, tag="dir"), NeumannBC(U_ct, h_circ, tag="neu")])
+    res_circ = form_uw.solve(U_ct, V_cq, SourceLinearForm(f_ex), bc=bc_circ)
+    assert compute_errors(U_ct, res_circ.u, u_ex)["L2"] < 5e-3
+
+    # Curved ellipse: Quad DG_Q2 + Tri CurvedZenisekP5
+    a_e, b_e = 1.4, 0.8
+
+    def h_ell(x, y):
+        nx, ny = x / (a_e**2), y / (b_e**2)
+        gx, gy = grad_u(x, y)
+        return (gx * nx + gy * ny) / np.hypot(nx, ny)
+
+    m_q4 = gmsh_disk(
+        order=1,
+        radius=1.0,
+        transfinite_n=4,
+        transfinite_radial_n=4,
+        to_quads=True,
+        boundary_split={"neu": [0, 1], "dir": [2, 3]},
+    )
+    m_t5 = split_double_boundary_cells(
+        gmsh_disk(
+            order=1,
+            radius=1.0,
+            transfinite_n=5,
+            transfinite_radial_n=5,
+            to_quads=False,
+            boundary_split={"neu": [0, 1], "dir": [2, 3]},
+        ),
+        tag="boundary",
+    )
+    pts_q4 = m_q4.points.copy()
+    pts_q4[:, 0] *= a_e
+    pts_q4[:, 1] *= b_e
+    me_q4 = Mesh(pts_q4, m_q4.cells.copy(), m_q4.cell_type)
+    me_q4.facet_tags = {k: v.copy() for k, v in m_q4.facet_tags.items()}
+
+    pts_t5 = m_t5.points.copy()
+    pts_t5[:, 0] *= a_e
+    pts_t5[:, 1] *= b_e
+    me_t5 = Mesh(pts_t5, m_t5.cells.copy(), m_t5.cell_type)
+    me_t5.facet_tags = {k: v.copy() for k, v in m_t5.facet_tags.items()}
+
+    gme_q4 = BernadouCurvedMap(me_q4, EllipseBoundary(a_e, b_e), degree=5, tag="boundary")
+    gme_t5 = BernadouCurvedMap(me_t5, EllipseBoundary(a_e, b_e), degree=5, tag="boundary")
+    U_eq = FunctionSpace(me_q4, create_element("DG_Q2"), geometry_map=gme_q4)
+    V_et = FunctionSpace(me_t5, create_element("CurvedZenisekP5"), geometry_map=gme_t5)
+    bc_ell = CompositeBC(U_eq, [DirichletBC(U_eq, u_ex, tag="dir"), NeumannBC(U_eq, h_ell, tag="neu")])
+    res_ell = form_uw.solve(U_eq, V_et, SourceLinearForm(f_ex), bc=bc_ell)
+    assert compute_errors(U_eq, res_ell.u, u_ex)["L2"] < 5e-3
+
+    # Coinciding-vertex curved disk regression (n_q == n_t): Quad DG_Q1 + Tri CurvedArgyrisP5 with Neumann delta
+    gm_q4 = BernadouCurvedMap(m_q4, CircleBoundary(1.0), degree=5, tag="boundary")
+    gm_t5 = BernadouCurvedMap(m_t5, CircleBoundary(1.0), degree=5, tag="boundary")
+    probes_nd = np.array([[0.0, 0.0], [0.0, 0.5], [0.0, 0.85], [0.5, 0.0], [0.0, -0.5], [0.0, -0.9]])
+    ref_nd = np.array([0.2795, 0.5776, 1.0199, 0.2257, 0.1037, 0.0166])
+    for mq_i, gmq_i, mt_i, gmt_i, max_rel in ((m_q4, gm_q4, m_tri4, gm_t4, 0.08), (m_quad5, gm_q5, m_t5, gm_t5, 0.03)):
+        U_nd = FunctionSpace(mq_i, create_element("DG_Q1"), geometry_map=gmq_i)
+        V_nd = FunctionSpace(mt_i, create_element("CurvedArgyrisP5"), geometry_map=gmt_i)
+        bc_nd = CompositeBC(
+            U_nd, [NeumannBC(U_nd, points=[0.0, 1.0], weights=[1.0], tag="neu"), DirichletBC(U_nd, 0.0, tag="dir")]
+        )
+        res_nd = form_uw.solve(U_nd, V_nd, SourceLinearForm(0.0), bc=bc_nd)
+        vals_nd = evaluate_at_points(U_nd, res_nd.u, probes_nd)["values"]
+        assert float(np.linalg.norm(vals_nd - ref_nd) / np.linalg.norm(ref_nd)) < max_rel
+
+    # 5. 3-mesh UltraWeakBiharmonicForm (U=Tri DG_P2, W=Quad DG_Q2, V=finer Quad BSQ5) optimal O(h^3)
+    u_n = lambda x, y: np.sin(np.pi * x) * np.sin(np.pi * y) + 0.5 * (x**2 + y**2)
+    w_n = lambda x, y: 2.0 * (np.pi**2) * np.sin(np.pi * x) * np.sin(np.pi * y) - 2.0
+    f_n = lambda x, y: 4.0 * (np.pi**4) * np.sin(np.pi * x) * np.sin(np.pi * y)
+    eu_3m, ew_3m = [], []
+    for k in (1, 2):
+        U_3 = FunctionSpace(structured_rectangle_tri(3 * k, 3 * k), create_element("DG_P2"))
+        W_3 = FunctionSpace(structured_rectangle_quad(3 * k, 3 * k), create_element("DG_Q2"))
+        V_3 = FunctionSpace(structured_rectangle_quad(4 * k, 4 * k), create_element("BSQ5"))
+        bc_3 = CompositeBC(V_3, [SimplySupportedBC(V_3, u_val=u_n), BendingMomentBC(V_3, w_n)])
+        res_3 = UltraWeakBiharmonicForm().solve(U_3, V_3, SourceLinearForm(f_n), bc=bc_3, w_trial_space=W_3)
+        assert res_3.w is not None
+        eu_3m.append(compute_errors(U_3, res_3.u, u_n)["L2"])
+        ew_3m.append(compute_errors(W_3, res_3.w, w_n)["L2"])
+    assert np.log2(eu_3m[0] / eu_3m[1]) > 2.8
+    assert np.log2(ew_3m[0] / ew_3m[1]) > 2.8
+
+    # 6. Curved disk Clamped Biharmonic across non-matching Tri DG_P2 + Quad CurvedBSQ5
+    u_cd = lambda x, y: (1.0 - x**2 - y**2) ** 2
+    w_cd = lambda x, y: 8.0 - 16.0 * (x**2 + y**2)
+    res_cb = UltraWeakBiharmonicForm().solve(
+        U_ct, V_cq, SourceLinearForm(64.0), bc=ClampedBC(V_cq, 0.0, tag="boundary")
+    )
+    assert res_cb.w is not None
+    assert compute_errors(U_ct, res_cb.u, u_cd)["L2"] < 5e-3
+    assert compute_errors(U_ct, res_cb.w, w_cd)["L2"] < 2e-2

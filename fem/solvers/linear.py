@@ -576,6 +576,8 @@ def _factor_and_solve(A_work: csc_matrix, b_work: np.ndarray, backend: str, max_
                 break
         return y
 
+    y_pardiso: np.ndarray | None = None
+    r_pardiso: float = np.inf
     if backend == "auto":
         try:
             import pypardiso
@@ -587,19 +589,33 @@ def _factor_and_solve(A_work: csc_matrix, b_work: np.ndarray, backend: str, max_
                 y = _refine(y, lambda rhs: solver.solve(A_csr, rhs))
             finally:
                 solver.free_memory(everything=True)
-            return y
+            rel_r = float(np.linalg.norm(b_work - A_work @ y)) / b_norm if b_norm > 0.0 else 0.0
+            if np.isfinite(rel_r) and rel_r <= 1e-10:
+                return y
+            y_pardiso, r_pardiso = y, rel_r
+            backend = "scipy"
         except ImportError:
             backend = "scipy"
 
     if backend == "scipy":
-        if max_refine > 0:
-            try:
-                lu = splu(A_work)
-                y = lu.solve(b_work)
-                return _refine(y, lu.solve)
-            except RuntimeError:
-                return spsolve(A_work, b_work)
-        return spsolve(A_work, b_work)
+        try:
+            if max_refine > 0:
+                try:
+                    lu = splu(A_work)
+                    y_lu = _refine(lu.solve(b_work), lu.solve)
+                except RuntimeError:
+                    y_lu = spsolve(A_work, b_work)
+            else:
+                y_lu = spsolve(A_work, b_work)
+        except RuntimeError:
+            if y_pardiso is not None:
+                return y_pardiso
+            raise
+        if y_pardiso is not None:
+            rel_lu = float(np.linalg.norm(b_work - A_work @ y_lu)) / b_norm if b_norm > 0.0 else 0.0
+            if not np.isfinite(rel_lu) or rel_lu > r_pardiso:
+                return y_pardiso
+        return y_lu
 
     if backend == "pardiso":
         import pypardiso

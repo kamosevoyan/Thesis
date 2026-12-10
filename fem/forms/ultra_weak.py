@@ -39,7 +39,7 @@ from fem.forms.linear import (
     assemble_boundary_delta,
     eval_scalar_field,
 )
-from fem.reference.quadrature import get_quadrature, recommended_quad_order, validate_quad_order
+from fem.reference.quadrature import gauss_legendre_1d, get_quadrature, recommended_quad_order, validate_quad_order
 from fem.solvers.linear import precondition_system, solve_linear
 from fem.transforms.geometry import AffineMap
 
@@ -138,7 +138,7 @@ def _solve_saddle_system(
     trial_name: str,
     test_name: str,
     backend: str = "auto",
-    preconditioner: str | None = "ruiz",
+    preconditioner: str | None = "auto",
     refine_steps: int | str = "auto",
     check_stability: bool = True,
     stability_tol: float = 1e-8,
@@ -160,8 +160,9 @@ def _solve_saddle_system(
     rhs64 = np.asarray(rhs, dtype=np.float64)
     A_work, b_work, recover_pre = precondition_system(K_csc, rhs64, preconditioner=preconditioner)
 
-    # Probe RHS `[0; g]` in equilibrated coordinates keeps the zero test block intact because
-    # diagonal equilibration preserves the 2x2 block structure, so `u_p = -(B^T G^{-1} B)^{-1} g_scaled`.
+    # Probe RHS `[0; g]` in preconditioned coordinates keeps the zero test block intact because
+    # diagonal equilibration and block-Cholesky supernode preconditioning both preserve the 2x2
+    # saddle block structure, so `u_p = -(B^T G^{-1} B)^{-1} g_scaled`.
     n_tr = B_r.shape[1]
     rng = np.random.default_rng(0)
     g = rng.standard_normal(n_tr)
@@ -206,6 +207,9 @@ def _solve_saddle_system(
         )
 
     eff_backend = backend
+    y_pardiso: np.ndarray | None = None
+    y_p_pardiso: np.ndarray | None = None
+    r_pardiso: float = np.inf
     if eff_backend == "auto":
         try:
             import pypardiso
@@ -218,7 +222,15 @@ def _solve_saddle_system(
                 y_p = solver.solve(A_csr, b_probe)
             finally:
                 solver.free_memory(everything=True)
-            eff_backend = "_done"
+            rel_r = float(np.linalg.norm(b_work - A_work @ y)) / b_norm if b_norm > 0.0 else 0.0
+            rel_p = float(np.linalg.norm(b_probe - A_work @ y_p))
+            if np.isfinite(rel_r) and np.isfinite(rel_p) and max(rel_r, rel_p) <= 1e-10:
+                eff_backend = "_done"
+            else:
+                # Static supernodal pivoting in PARDISO can perturb pivots on indefinite saddle blocks;
+                # fall back to partial-pivoting SuperLU and keep whichever gives the smaller residual.
+                y_pardiso, y_p_pardiso, r_pardiso = y, y_p, max(rel_r, rel_p)
+                eff_backend = "scipy"
         except ImportError:
             eff_backend = "scipy"
         except Exception as exc:
@@ -227,10 +239,24 @@ def _solve_saddle_system(
     if eff_backend == "scipy":
         try:
             lu = splu(A_work)
-            y = _refine_one(lu.solve(b_work), lu.solve)
-            y_p = lu.solve(b_probe)
+            y_lu = _refine_one(lu.solve(b_work), lu.solve)
+            y_p_lu = lu.solve(b_probe)
+            if y_pardiso is not None:
+                rel_r_lu = float(np.linalg.norm(b_work - A_work @ y_lu)) / b_norm if b_norm > 0.0 else 0.0
+                rel_p_lu = float(np.linalg.norm(b_probe - A_work @ y_p_lu))
+                if not (np.isfinite(rel_r_lu) and np.isfinite(rel_p_lu)) or max(rel_r_lu, rel_p_lu) > r_pardiso:
+                    assert y_p_pardiso is not None
+                    y, y_p = y_pardiso, y_p_pardiso
+                else:
+                    y, y_p = y_lu, y_p_lu
+            else:
+                y, y_p = y_lu, y_p_lu
         except RuntimeError as exc:
-            _raise_singular(f"sparse LU failed: {exc}")
+            if y_pardiso is not None:
+                assert y_p_pardiso is not None
+                y, y_p = y_pardiso, y_p_pardiso
+            else:
+                _raise_singular(f"sparse LU failed: {exc}")
     elif eff_backend == "pardiso":
         import pypardiso
 
@@ -258,6 +284,10 @@ def _solve_saddle_system(
     sol_p = recover_pre(y_p)
     if not (np.all(np.isfinite(sol)) and np.all(np.isfinite(sol_p))):
         _raise_singular("solve produced non-finite values")
+
+    probe_res = float(np.linalg.norm(b_probe - A_work @ y_p))
+    if not np.isfinite(probe_res) or probe_res > 1e-3:
+        _raise_singular(f"saddle probe residual ||A y_p - b_p|| = {probe_res:.2e}")
 
     col_norms = np.sqrt(np.asarray(B_r.power(2).sum(axis=0)).ravel())
     b_col_max = max(float(col_norms.max(initial=0.0)), 1e-30)
@@ -685,46 +715,192 @@ def _build_restriction_operator(
     return P_free, free
 
 
-def _collect_zero_normal_slope_constraints(
-    test_space, tag: str, corner_angle_deg: float = 15.0
-) -> tuple[dict[int, float], dict[tuple[int, ...], list[tuple[np.ndarray, float]]]]:
-    """Collect strong homogeneous normal-slope constraints `dv/dn = 0` on `tag` for a conforming H2 test space."""
-    from fem.bc.conditions import _vertex_tag_tangents
+def _assemble_neumann_coupling_and_gram(
+    test_space, trial_space, neu_mask: np.ndarray, *, quad_order: int | None = None
+) -> tuple[csc_matrix, csc_matrix]:
+    """Assemble consistent Neumann boundary coupling `B_neu` and adjoint normal-slope Gram `G_neu`.
 
+    For any conforming H2 test function `v` (with no strong normal-slope constraint on `Gamma_N`),
+    Green's second identity yields the exact variational-crime-free boundary coupling
+
+        B_neu[i, j] = int_{Gamma_N} (dpsi_i/dn) * phi_j ds,
+
+    paired with the scale-invariant adjoint boundary norm contribution
+
+        G_neu[i, j] = int_{Gamma_N} (1 / h_facet) * (dpsi_i/dn) * (dpsi_j/dn) ds.
+
+    Evaluates `test_space` and `trial_space` at identical boundary quadrature points so arbitrary
+    curved/straight mixed `CellGroup`s and macro boundary splits (`tri_ps12`, `quad_grid_2/3`,
+    `quad_diag`, HCT/C2HCT) are paired seamlessly.
+    """
     mesh = test_space.mesh
-    layout = test_space.element.dof_layout
-    v_types = list(layout.vertex_dofs)
-    v_map = test_space.vertex_dof_map
+    bnd_facets = np.where(neu_mask & mesh.is_boundary_edge)[0]
+    if len(bnd_facets) == 0:
+        return (
+            csc_matrix((test_space.n_dofs, trial_space.n_dofs), dtype=np.float64),
+            csc_matrix((test_space.n_dofs, test_space.n_dofs), dtype=np.float64),
+        )
 
-    scalars: dict[int, float] = {}
-    blocks: dict[tuple[int, ...], list[tuple[np.ndarray, float]]] = {}
+    aff = AffineMap()
+    cp = mesh.edge_to_cells[bnd_facets, 0]
+    lep = mesh.edge_local_idx[bnd_facets, 0]
+    v_grp_idx = test_space._cell_to_group[cp, 0]
+    v_grp_loc = test_space._cell_to_group[cp, 1]
+    u_grp_idx = trial_space._cell_to_group[cp, 0]
+    u_grp_loc = trial_space._cell_to_group[cp, 1]
 
-    if "ux" in v_types and "uy" in v_types:
-        i_ux, i_uy = v_types.index("ux"), v_types.index("uy")
-        has_hess = all(k in v_types for k in ("uxx", "uxy", "uyy"))
-        vert_tans = _vertex_tag_tangents(mesh, tag, corner_angle_deg=corner_angle_deg)
-        for v_i, t_list in vert_tans.items():
-            key_g = (int(v_map[v_i, i_ux]), int(v_map[v_i, i_uy]))
-            eqs_g = blocks.setdefault(key_g, [])
-            for t in t_list:
-                n = np.array([t[1], -t[0]], dtype=np.float64)
-                eqs_g.append((n, 0.0))
-                if has_hess and len(t_list) == 1:
-                    # Also enforce tangential derivative of dv/dn = 0 along straight Neumann edges: t^T H n = 0
-                    i_xx, i_xy, i_yy = v_types.index("uxx"), v_types.index("uxy"), v_types.index("uyy")
-                    key_h = (int(v_map[v_i, i_xx]), int(v_map[v_i, i_xy]), int(v_map[v_i, i_yy]))
-                    row_tn = np.array([t[0] * n[0], t[0] * n[1] + t[1] * n[0], t[1] * n[1]], dtype=np.float64)
-                    blocks.setdefault(key_h, []).append((row_tn, 0.0))
+    chord_normals = mesh.facet_outward_normals[bnd_facets]
+    lengths = mesh.edge_lengths[bnd_facets]
+    if mesh.cell_type == "triangle":
+        h_all = mesh.triangle_inradii()[cp]
+    else:
+        h_all = mesh.cell_measures[cp] / lengths
 
-    if len(layout.edge_dofs) > 0:
-        e_ids = np.where(mesh.facet_tags[tag])[0]
-        if len(e_ids) > 0:
-            for d_slot, dt_name in enumerate(layout.edge_dofs):
-                if dt_name == "dn" or str(dt_name).startswith("dn_"):
-                    for dof in test_space.edge_dof_map[e_ids, d_slot]:
-                        scalars[int(dof)] = 0.0
+    v_groups = test_space.cell_groups()
+    u_groups = trial_space.cell_groups()
+    sub_map = (1, 2, 0)
+    ps12_edge_subs = ((2, 3), (5, 4), (0, 1))
 
-    return scalars, blocks
+    rows_b: list[np.ndarray] = []
+    cols_b: list[np.ndarray] = []
+    vals_b: list[np.ndarray] = []
+    rows_g: list[np.ndarray] = []
+    cols_g: list[np.ndarray] = []
+    vals_g: list[np.ndarray] = []
+
+    for gi_v, grp_v in enumerate(v_groups):
+        mv = v_grp_idx == gi_v
+        if not np.any(mv):
+            continue
+        el_v = grp_v.element
+        gmap_v = aff if grp_v.is_affine else test_space.geometry_map
+
+        for gi_u, grp_u in enumerate(u_groups):
+            mvu = mv & (u_grp_idx == gi_u)
+            if not np.any(mvu):
+                continue
+            el_u = grp_u.element
+            q_ord = (
+                quad_order
+                if quad_order is not None
+                else recommended_quad_order(
+                    el_v,
+                    required_deriv=1,
+                    geometry_map=gmap_v,
+                    base_order=max(2 * el_v.degree + 4, el_v.degree + el_u.degree + 4, grp_v.default_quad_order, 4),
+                )
+            )
+            q1d = gauss_legendre_1d(q_ord)
+            macro_modes = (el_v.macro_mode, el_u.macro_mode)
+            if "quad_grid_2" in macro_modes and "quad_grid_3" in macro_modes:
+                k_split = 6
+                s = np.concatenate([(q1d.points[:, 0] + m) / k_split for m in range(k_split)])
+                w1d = np.concatenate([q1d.weights / k_split for _ in range(k_split)])
+                ps12_len: int | None = None
+            elif "quad_grid_3" in macro_modes:
+                k_split = 3
+                s = np.concatenate([(q1d.points[:, 0] + m) / k_split for m in range(k_split)])
+                w1d = np.concatenate([q1d.weights / k_split for _ in range(k_split)])
+                ps12_len = None
+            elif "quad_grid_2" in macro_modes:
+                k_split = 2
+                s = np.concatenate([(q1d.points[:, 0] + m) / k_split for m in range(k_split)])
+                w1d = np.concatenate([q1d.weights / k_split for _ in range(k_split)])
+                ps12_len = None
+            elif "tri_ps12" in macro_modes:
+                s = np.concatenate([0.5 * q1d.points[:, 0], 0.5 + 0.5 * q1d.points[:, 0]])
+                w1d = np.concatenate([0.5 * q1d.weights, 0.5 * q1d.weights])
+                ps12_len = len(q1d.points)
+            else:
+                s = q1d.points[:, 0]
+                w1d = q1d.weights
+                ps12_len = None
+
+            def _subcell_ids(el, le_i: int) -> np.ndarray | None:
+                if el.macro_mode == "tri_ps12":
+                    assert ps12_len is not None
+                    s0, s1 = ps12_edge_subs[le_i]
+                    return np.concatenate(
+                        [np.full(ps12_len, s0, dtype=np.int64), np.full(ps12_len, s1, dtype=np.int64)]
+                    )
+                if mesh.cell_type == "triangle" and el.is_macro:
+                    return np.full(len(s), sub_map[le_i], dtype=np.int64)
+                if el.macro_mode == "quad_diag":
+                    return np.full(len(s), le_i, dtype=np.int64)
+                return None
+
+            for le in range(mesh.ref_cell.n_edges):
+                mask = mvu & (lep == le)
+                if not np.any(mask):
+                    continue
+                c_sub = cp[mask]
+                v_loc = v_grp_loc[mask]
+                u_loc = u_grp_loc[mask]
+                ref_s = mesh.ref_cell.edge_map(le, s)
+
+                geom_v = (
+                    aff.evaluate(mesh, ref_s, c_sub)
+                    if grp_v.is_affine
+                    else test_space.geometry_map.evaluate(mesh, ref_s, c_sub, compute_hess=False)
+                )
+                if grp_v.is_affine:
+                    ds_det = lengths[mask][:, None]
+                    n_sub = np.broadcast_to(chord_normals[mask][:, None, :], (len(c_sub), len(s), 2)).copy()
+                else:
+                    a_v, b_v = mesh.ref_cell.local_edges[le]
+                    dxi_ds = mesh.ref_cell.vertices[b_v] - mesh.ref_cell.vertices[a_v]
+                    dx_ds = np.einsum("cqab,b->cqa", geom_v.J, dxi_ds)
+                    ds_det = np.linalg.norm(dx_ds, axis=-1)
+                    t_hat = dx_ds / ds_det[..., None]
+                    n_cand = np.stack([t_hat[..., 1], -t_hat[..., 0]], axis=-1)
+                    dot = np.sum(n_cand * chord_normals[mask][:, None, :], axis=-1, keepdims=True)
+                    n_sub = np.where(dot >= 0.0, n_cand, -n_cand)
+
+                tab_v = el_v.tabulate(ref_s, max_deriv=1, subcell_ids=_subcell_ids(el_v, le))
+                bas_v = el_v.pushforward(
+                    tab_v, geom_v, mesh, c_sub, is_affine=grp_v.is_affine, geometry_map=test_space.geometry_map
+                )
+
+                geom_u = (
+                    geom_v
+                    if (grp_u.is_affine == grp_v.is_affine and trial_space.geometry_map is test_space.geometry_map)
+                    else (
+                        aff.evaluate(mesh, ref_s, c_sub)
+                        if grp_u.is_affine
+                        else trial_space.geometry_map.evaluate(mesh, ref_s, c_sub, compute_hess=False)
+                    )
+                )
+                tab_u = el_u.tabulate(ref_s, max_deriv=0, subcell_ids=_subcell_ids(el_u, le))
+                bas_u = el_u.pushforward(
+                    tab_u, geom_u, mesh, c_sub, is_affine=grp_u.is_affine, geometry_map=trial_space.geometry_map
+                )
+
+                w_ds = ds_det * w1d[None, :]
+                dnb = np.einsum("eqia,eqa->eqi", bas_v.grads, n_sub)
+                B_loc = np.einsum("eqi,eqj,eq->eij", dnb, bas_u.values, w_ds)
+                G_loc = np.einsum("eqi,eqj,eq,e->eij", dnb, dnb, w_ds, 1.0 / h_all[mask])
+
+                vd = grp_v.cell_dofs[v_loc]
+                ud = grp_u.cell_dofs[u_loc]
+                rows_b.append(np.repeat(vd, el_u.n_dofs, axis=1).ravel())
+                cols_b.append(np.tile(ud, (1, el_v.n_dofs)).ravel())
+                vals_b.append(B_loc.ravel())
+
+                rows_g.append(np.repeat(vd, el_v.n_dofs, axis=1).ravel())
+                cols_g.append(np.tile(vd, (1, el_v.n_dofs)).ravel())
+                vals_g.append(G_loc.ravel())
+
+    B_neu = csc_matrix(
+        (np.concatenate(vals_b), (np.concatenate(rows_b), np.concatenate(cols_b))),
+        shape=(test_space.n_dofs, trial_space.n_dofs),
+        dtype=np.float64,
+    )
+    G_neu = csc_matrix(
+        (np.concatenate(vals_g), (np.concatenate(rows_g), np.concatenate(cols_g))),
+        shape=(test_space.n_dofs, test_space.n_dofs),
+        dtype=np.float64,
+    )
+    return B_neu, G_neu
 
 
 # ---------------------------------------------------------------------------
@@ -739,10 +915,11 @@ class UltraWeakPoissonForm:
                u = g   on Gamma_D,
           du/dn  = h   on Gamma_N   (optional).
 
-    Moves both derivatives onto a conforming H2 test space ``V_test`` (with ``v = 0`` on ``Gamma_D``
-    and ``dv/dn = 0`` on ``Gamma_N``):
+    Moves both derivatives onto a conforming H2 test space ``V_test_0 = {v in V_test : v|_{Gamma_D} = 0}``
+    via exact Green's second identity (variational-crime-free on arbitrary curved and high-order C1/C2 elements):
 
-        int_Omega u (-Delta v) dx = <f, v>_Omega - <g, dv/dn>_{Gamma_D} + <h, v>_{Gamma_N}
+        int_Omega u (-Delta v) dx + int_{Gamma_N} u (dv/dn) ds
+            = <f, v>_Omega - <g, dv/dn>_{Gamma_D} + <h, v>_{Gamma_N}
 
     Follows the same external load & BC pattern as ``PoissonForm``: pass volume/point/curve loads
     via ``SourceLinearForm`` / ``PointSourceLinearForm`` / ``CurveSourceLinearForm`` and boundary
@@ -754,8 +931,9 @@ class UltraWeakPoissonForm:
         [ G   B ] [ e_h ] = [ ell ]
         [ B^T 0 ] [ u_h ]   [  0  ]
 
-    where ``G`` is the SPD adjoint Gram matrix on ``V_test_0`` (default ``(Delta v, Delta w) + reg*(v, w)``),
-    so ``u_h`` achieves the best L2 approximation in ``trial_space`` and ``||e_h||_G`` is an exact
+    where ``G`` is the SPD adjoint Gram matrix on ``V_test_0`` (default ``(Delta v, Delta w)_Omega
+    + (h^{-1} dv/dn, dw/dn)_{Gamma_N} + reg*(v, w)_Omega``), so ``u_h`` achieves optimal L2 approximation
+    in ``trial_space`` across both straight and curved C1/C2 test elements and ``||e_h||_G`` is an exact
     a-posteriori dual residual error indicator.
     """
 
@@ -808,12 +986,9 @@ class UltraWeakPoissonForm:
         return d_specs, n_specs
 
     def _build_test_subspace(
-        self,
-        test_space,
-        d_specs: list[tuple[str, list[ScalarOrFn | PointSourceLinearForm], float]],
-        n_specs: list[tuple[str, list[ScalarOrFn | PointSourceLinearForm]]],
+        self, test_space, d_specs: list[tuple[str, list[ScalarOrFn | PointSourceLinearForm], float]]
     ) -> tuple[csc_matrix, np.ndarray]:
-        """Build orthogonal restriction `P_free` for `V_test_0 = {v in V_test : v|_D = 0, dv/dn|_N = 0}`."""
+        """Build orthogonal restriction `P_free` for `V_test_0 = {v in V_test : v|_{Gamma_D} = 0}`."""
         scalars: dict[int, float] = {}
         blocks: dict[tuple[int, ...], list[tuple[np.ndarray, float]]] = {}
 
@@ -826,18 +1001,6 @@ class UltraWeakPoissonForm:
             sc_d, blk_d = bc_d._impl.collect_block_constraints()
             scalars.update(sc_d)
             for key, eqs in blk_d.items():
-                blocks.setdefault(key, []).extend(eqs)
-
-        seen_n: set[str] = set()
-        for tag, _ in n_specs:
-            if tag in seen_n:
-                continue
-            seen_n.add(tag)
-            sc_n, blk_n = _collect_zero_normal_slope_constraints(
-                test_space, tag, corner_angle_deg=self.corner_angle_deg
-            )
-            scalars.update(sc_n)
-            for key, eqs in blk_n.items():
                 blocks.setdefault(key, []).extend(eqs)
 
         Q, bc_dofs, _ = _compile_block_constraints(test_space.n_dofs, scalars, blocks)
@@ -858,7 +1021,7 @@ class UltraWeakPoissonForm:
             quad_order = validate_quad_order(quad_order, min_order=1, context="UltraWeakPoissonForm.assemble")
 
         d_specs, n_specs = self._parse_poisson_bcs(test_space, bc)
-        P_free, free_idx = self._build_test_subspace(test_space, d_specs, n_specs)
+        P_free, free_idx = self._build_test_subspace(test_space, d_specs)
         n_test_free = P_free.shape[0]
         if n_test_free < trial_space.n_dofs:
             raise ValueError(
@@ -882,6 +1045,18 @@ class UltraWeakPoissonForm:
             ).tocsc()
 
         B_full, _ = _assemble_cross_laplacian_and_mass(test_space, trial_space, quad_order=quad_order, need_mass=False)
+
+        if n_specs:
+            mesh = test_space.mesh
+            neu_mask = np.zeros(mesh.n_edges, dtype=bool)
+            for tag, _ in n_specs:
+                neu_mask |= mesh.facet_tags[tag]
+            if np.any(neu_mask & mesh.is_boundary_edge):
+                B_neu, G_neu = _assemble_neumann_coupling_and_gram(
+                    test_space, trial_space, neu_mask, quad_order=quad_order
+                )
+                B_full = (B_full + B_neu).tocsc()
+                G_full = (G_full + G_neu).tocsc()
 
         ell_full = np.zeros(test_space.n_dofs, dtype=np.float64)
         _assemble_linear_forms_into(
@@ -934,7 +1109,7 @@ class UltraWeakPoissonForm:
         bc: BoundaryCondition | Sequence[BoundaryCondition] | None = None,
         quad_order: int | None = None,
         backend: str = "auto",
-        preconditioner: str | None = "ruiz",
+        preconditioner: str | None = "auto",
         refine_steps: int | str = "auto",
         check_stability: bool = True,
         stability_tol: float = 1e-8,
@@ -1232,7 +1407,7 @@ class UltraWeakBiharmonicForm:
         w_trial_space=None,
         quad_order: int | None = None,
         backend: str = "auto",
-        preconditioner: str | None = "ruiz",
+        preconditioner: str | None = "auto",
         refine_steps: int | str = "auto",
         check_stability: bool = True,
         stability_tol: float = 1e-8,

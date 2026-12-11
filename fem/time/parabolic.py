@@ -37,9 +37,27 @@ from fem.bc.conditions import (
     RobinBC,
     SimplySupportedBC,
 )
-from fem.forms.bilinear import AdvectionDiffusionForm, BilinearForm, CoeffOrTensor, MassForm, PoissonForm, VectorCoeff
+from fem.forms.bilinear import (
+    AdvectionDiffusionForm,
+    BiharmonicForm,
+    BilinearForm,
+    CoeffOrTensor,
+    MassForm,
+    PoissonForm,
+    VectorCoeff,
+)
 from fem.forms.dg import DGPoissonRDGP0Form, DGPoissonSIPGForm
 from fem.forms.linear import LinearForm, ScalarOrFn, SourceLinearForm, eval_scalar_field
+from fem.forms.ultra_weak import (
+    UltraWeakPoissonForm,
+    _assemble_boundary_normal_deriv_load,
+    _assemble_boundary_value_load,
+    _assemble_cross_laplacian_and_mass,
+    _assemble_linear_forms_into,
+    _assemble_neumann_coupling_and_gram,
+    _validate_coupling_matrix,
+    _validate_ultra_weak_spaces,
+)
 from fem.reference.quadrature import get_quadrature, recommended_quad_order, validate_quad_order
 from fem.solvers.linear import FactorizedLinearSolver
 from fem.time.projection import _extract_essential_bc, lump_mass_matrix, project_l2
@@ -733,6 +751,12 @@ class _ParabolicOperatorEngine:
             u = self.Q @ u
         return u.copy()
 
+    def apply_M(self, y: np.ndarray) -> np.ndarray:
+        return self.M_y @ y
+
+    def apply_A(self, y: np.ndarray) -> np.ndarray:
+        return self.A_y @ y
+
     def _get_solver(self, alpha: float) -> tuple[csc_matrix, FactorizedLinearSolver | None]:
         key = round(float(alpha), 14)
         cached = self._solvers.get(key)
@@ -808,27 +832,323 @@ class _ParabolicOperatorEngine:
         return solver.solve(r_mod)
 
 
+@dataclass
+class _UWBCState:
+    """Evaluated ultra-weak BC specs at time `t`."""
+
+    t: float
+    d_specs: list[tuple[str, list, float]]
+    n_specs: list[tuple[str, list]]
+    struct_sig: tuple
+
+
+class _UltraWeakParabolicEngine:
+    """Ultra-weak Petrov-Galerkin parabolic engine for `(trial_space, test_space)`.
+
+    Solves at each time step the minimum-residual saddle-point system:
+        [[G_r, B_r(alpha)], [B_r(alpha)^T, 0]] [e_r; u^{n+1}] = [ell_r; 0]
+    where ``B_r(alpha) = P_free (M_vu + alpha * kappa * (B_lap + B_neu))``.
+    """
+
+    def __init__(
+        self,
+        trial_space,
+        test_space,
+        uw_form: UltraWeakPoissonForm,
+        mass_form: MassForm,
+        diffusivity: float,
+        source_spec,
+        bc_spec,
+        *,
+        quad_order: int | None,
+        backend: str,
+        preconditioner: str | None,
+        refine_steps: int | str,
+    ) -> None:
+        self.trial_space = trial_space
+        self.test_space = test_space
+        self.uw_form = uw_form
+        self.mass_form = mass_form
+        self.kappa = float(diffusivity)
+        self.dim = trial_space.mesh.dim
+        self.source_spec = source_spec
+        self.bc_spec = bc_spec
+        self.quad_order = quad_order
+        self.backend = backend
+        self.preconditioner = preconditioner
+        self.refine_steps = refine_steps
+
+        # 1. Assemble stationary volume operators once
+        if uw_form.test_norm == "adjoint":
+            G_0 = assemble_matrix(test_space, BiharmonicForm("laplacian"), quad_order=quad_order)
+            if uw_form.reg > 0.0:
+                G_0 = (G_0 + uw_form.reg * assemble_matrix(test_space, MassForm(), quad_order=quad_order)).tocsc()
+        else:
+            G_0 = (
+                assemble_matrix(test_space, BiharmonicForm("hessian"), quad_order=quad_order)
+                + assemble_matrix(test_space, PoissonForm(), quad_order=quad_order)
+                + assemble_matrix(test_space, MassForm(), quad_order=quad_order)
+            ).tocsc()
+        self.G_0 = G_0
+
+        mass_coeff = getattr(mass_form, "coeff", 1.0)
+        self.B_lap, M_vu = _assemble_cross_laplacian_and_mass(
+            test_space, trial_space, quad_order=quad_order, need_mass=True, mass_coeff=mass_coeff
+        )
+        assert M_vu is not None
+        self.M_vu_full = M_vu
+
+        # 2. Source cache on test_space
+        self._vol_cache: _VolumeSourceCache | None = None
+        self._src_kind: str = "static"
+        self._ell_src_static = np.zeros(test_space.n_dofs, dtype=np.float64)
+        self._init_source()
+
+        # 3. BC classification & cached structural operators
+        self._bc_is_factory = callable(bc_spec)
+        self._bc_has_time_vals, self._bc_has_time_mat = _bc_time_flags(bc_spec, self.dim)
+        self._static_bc_state: _UWBCState | None = None
+
+        self._struct_sig: tuple | None = None
+        self.P_free: csc_matrix | None = None
+        self.G_r: csc_matrix | None = None
+        self.M_vu_r: csc_matrix | None = None
+        self.B_stiff_r: csc_matrix | None = None
+        self._solvers: dict[float, FactorizedLinearSolver] = {}
+
+    def _init_source(self) -> None:
+        src = self.source_spec
+        if src is None:
+            self._src_kind = "static"
+            return
+        if isinstance(src, (LinearForm, list, tuple)):
+            self._src_kind = "static"
+            _assemble_linear_forms_into(
+                self.test_space, src, self._ell_src_static, quad_order=self.quad_order, context="ParabolicProblem"
+            )
+            return
+        if not callable(src):
+            self._src_kind = "static"
+            if float(src) != 0.0:
+                SourceLinearForm(float(src)).assemble(self.test_space, self._ell_src_static, quad_order=self.quad_order)
+            return
+
+        kind = classify_time_callable(src, self.dim)
+        if kind == "space_only":
+            self._src_kind = "static"
+            SourceLinearForm(src).assemble(self.test_space, self._ell_src_static, quad_order=self.quad_order)
+        elif kind == "space_time":
+            self._src_kind = "space_time"
+            self._vol_cache = _VolumeSourceCache(self.test_space, self.quad_order)
+        elif kind == "time_factory":
+            self._src_kind = "time_factory"
+        else:
+            raise ValueError(f"Unsupported source callable classification '{kind}'.")
+
+    def _assemble_source_test_full(self, t: float) -> np.ndarray:
+        if self._src_kind == "static":
+            return self._ell_src_static
+        if self._src_kind == "space_time":
+            assert self._vol_cache is not None
+            f_t = lambda *coords, _fn=self.source_spec, _t=float(t): _fn(*coords, _t)
+            return self._ell_src_static + self._vol_cache.assemble(f_t)
+        raw = self.source_spec(float(t))
+        if raw is None:
+            return self._ell_src_static
+        if isinstance(raw, (LinearForm, list, tuple)):
+            ell = self._ell_src_static.copy()
+            _assemble_linear_forms_into(
+                self.test_space, raw, ell, quad_order=self.quad_order, context="ParabolicProblem"
+            )
+            return ell
+        if self._vol_cache is None:
+            self._vol_cache = _VolumeSourceCache(self.test_space, self.quad_order)
+        return self._ell_src_static + self._vol_cache.assemble(raw)
+
+    def eval_bc_state(self, t: float) -> _UWBCState:
+        if not self._bc_has_time_vals and not self._bc_has_time_mat and self._static_bc_state is not None:
+            return self._static_bc_state
+
+        raw_bc = self.bc_spec(float(t)) if callable(self.bc_spec) else self.bc_spec
+        if raw_bc is None:
+            bound_bc = None
+        elif isinstance(raw_bc, (list, tuple)):
+            bound_bc = [_bind_bc_instance(b, t, self.dim, 1.0) for b in raw_bc]
+        elif isinstance(raw_bc, BoundaryCondition):
+            bound_bc = _bind_bc_instance(raw_bc, t, self.dim, 1.0)
+        else:
+            raise TypeError(
+                f"bc must be None, BoundaryCondition, sequence, or callable(t); got {type(raw_bc).__name__}."
+            )
+
+        d_specs, n_specs = self.uw_form._parse_poisson_bcs(self.trial_space, self.test_space, bound_bc)
+        sig = (tuple((tag, float(ca)) for tag, _, ca in d_specs), tuple(tag for tag, _ in n_specs))
+        st = _UWBCState(t=float(t), d_specs=d_specs, n_specs=n_specs, struct_sig=sig)
+        if not self._bc_has_time_vals and not self._bc_has_time_mat:
+            self._static_bc_state = st
+        return st
+
+    def _clear_solvers(self) -> None:
+        for solver in self._solvers.values():
+            solver.close()
+        self._solvers.clear()
+
+    def close(self) -> None:
+        self._clear_solvers()
+
+    def sync_operators(self, st: _UWBCState, state_vectors: list[np.ndarray] | None = None) -> None:
+        if self._struct_sig == st.struct_sig:
+            return
+        self._clear_solvers()
+        self._struct_sig = st.struct_sig
+
+        P_free, _ = self.uw_form._build_test_subspace(self.test_space, st.d_specs)
+        n_test_free = P_free.shape[0]
+        if n_test_free < self.trial_space.n_dofs:
+            raise ValueError(
+                f"UltraWeakPoissonForm requires dim(V_test_0) >= dim(U_trial) for stability, "
+                f"got {n_test_free} free test DOFs < {self.trial_space.n_dofs} trial DOFs. "
+                "Use a richer conforming H2 test element (e.g. 'Argyris', 'BSQ5', 'Zenisek') "
+                "or a lower-degree trial space."
+            )
+
+        G_full = self.G_0
+        B_full = self.B_lap
+        if st.n_specs:
+            mesh_v = self.test_space.mesh
+            neu_mask = np.zeros(mesh_v.n_edges, dtype=bool)
+            for tag, _ in st.n_specs:
+                neu_mask |= mesh_v.facet_tags[tag]
+            if np.any(neu_mask & mesh_v.is_boundary_edge):
+                B_neu, G_neu = _assemble_neumann_coupling_and_gram(
+                    self.test_space, self.trial_space, neu_mask, quad_order=self.quad_order
+                )
+                B_full = (B_full + B_neu).tocsc()
+                G_full = (G_full + (self.kappa**2) * G_neu).tocsc()
+
+        if self.kappa != 1.0:
+            B_full = (self.kappa * B_full).tocsc()
+
+        self.P_free = P_free
+        self.G_r = (P_free @ G_full @ P_free.T).tocsc()
+        self.M_vu_r = (P_free @ self.M_vu_full).tocsc()
+        self.B_stiff_r = (P_free @ B_full).tocsc()
+
+    def eval_total_rhs_y(self, t: float, st: _UWBCState) -> np.ndarray:
+        assert self.P_free is not None
+        ell_full = self._assemble_source_test_full(t).copy()
+        for tag, terms, _ in st.d_specs:
+            for g_val in terms:
+                _assemble_boundary_normal_deriv_load(
+                    self.test_space, ell_full, g_val, tag=tag, sign=-self.kappa, quad_order=self.quad_order
+                )
+        for tag, terms in st.n_specs:
+            for h_val in terms:
+                _assemble_boundary_value_load(
+                    self.test_space, ell_full, h_val, tag=tag, sign=1.0, quad_order=self.quad_order
+                )
+        return self.P_free @ ell_full
+
+    def apply_M(self, y: np.ndarray) -> np.ndarray:
+        assert self.M_vu_r is not None
+        return self.M_vu_r @ y
+
+    def apply_A(self, y: np.ndarray) -> np.ndarray:
+        assert self.B_stiff_r is not None
+        return self.B_stiff_r @ y
+
+    def to_full(self, y: np.ndarray) -> np.ndarray:
+        return y.copy()
+
+    def to_y(self, u_full: np.ndarray) -> np.ndarray:
+        return np.asarray(u_full, dtype=np.float64).copy()
+
+    def _get_solver(self, alpha: float) -> FactorizedLinearSolver:
+        key = round(float(alpha), 14)
+        cached = self._solvers.get(key)
+        if cached is not None:
+            return cached
+
+        assert self.G_r is not None and self.M_vu_r is not None and self.B_stiff_r is not None
+        B_r = self.M_vu_r if alpha == 0.0 else (self.M_vu_r + alpha * self.B_stiff_r).tocsc()
+        _validate_coupling_matrix(
+            B_r, "UltraWeakParabolic", self.trial_space.element.name, self.test_space.element.name
+        )
+        K_sys = bmat([[self.G_r, B_r], [B_r.T, None]], format="csc")
+        solver = FactorizedLinearSolver(
+            K_sys, backend=self.backend, preconditioner=self.preconditioner, space=None, refine_steps=self.refine_steps
+        )
+        self._solvers[key] = solver
+        return solver
+
+    def drop_solver(self, alpha: float) -> None:
+        key = round(float(alpha), 14)
+        solver = self._solvers.pop(key, None)
+        if solver is not None:
+            solver.close()
+
+    def solve_step(self, alpha: float, rhs_y: np.ndarray, st: _UWBCState) -> np.ndarray:
+        assert self.G_r is not None
+        n_tf = self.G_r.shape[0]
+        n_tr = self.trial_space.n_dofs
+        solver = self._get_solver(alpha)
+        rhs_aug = np.concatenate([rhs_y, np.zeros(n_tr, dtype=np.float64)])
+        sol_aug = solver.solve(rhs_aug)
+        return sol_aug[n_tf:]
+
+
 class ParabolicProblem:
     """General linear parabolic PDE solver: ``M du/dt + A(t) u = b(t)``.
 
     Works with any 2D or 3D :class:`~fem.FunctionSpace`, any compatible spatial stiffness form
     (``PoissonForm``, ``AdvectionDiffusionForm``, ``DGPoissonSIPGForm``, ``DGPoissonRDGP0Form``,
-    ``BiharmonicForm``), any weighted ``MassForm``, and arbitrary static or time-dependent
-    sources and boundary conditions.
+    ``BiharmonicForm``), OR a 2-tuple ``(trial_space, test_space)`` with ``UltraWeakPoissonForm``,
+    any weighted ``MassForm``, and arbitrary static or time-dependent sources and boundary conditions.
     """
 
     def __init__(
         self,
         space,
         *,
-        stiffness_form: BilinearForm | DGPoissonSIPGForm | DGPoissonRDGP0Form | None = None,
+        stiffness_form: BilinearForm | DGPoissonSIPGForm | DGPoissonRDGP0Form | UltraWeakPoissonForm | None = None,
         mass_form: BilinearForm | None = None,
         source=None,
         bc=None,
         quad_order: int | None = None,
     ) -> None:
-        self.space = space
-        self.stiffness_form = PoissonForm() if stiffness_form is None else stiffness_form
+        if isinstance(space, (tuple, list)):
+            if len(space) != 2:
+                raise ValueError(
+                    "ParabolicProblem with ultra-weak spaces expects a 2-tuple `(trial_space, test_space)`."
+                )
+            trial_sp, test_sp = space
+            _validate_ultra_weak_spaces(trial_sp, test_sp, "ParabolicProblem")
+            self._is_ultra_weak = True
+            self.space = trial_sp
+            self.test_space = test_sp
+            if stiffness_form is None:
+                self.stiffness_form: BilinearForm | DGPoissonSIPGForm | DGPoissonRDGP0Form | UltraWeakPoissonForm = (
+                    UltraWeakPoissonForm()
+                )
+            elif isinstance(stiffness_form, UltraWeakPoissonForm):
+                self.stiffness_form = stiffness_form
+            else:
+                raise TypeError(
+                    f"Two-space ParabolicProblem((trial_space, test_space)) requires UltraWeakPoissonForm, "
+                    f"got {type(stiffness_form).__name__}."
+                )
+            self._uw_diffusivity: float = 1.0
+        else:
+            if isinstance(stiffness_form, UltraWeakPoissonForm):
+                raise ValueError(
+                    "UltraWeakPoissonForm requires passing a 2-tuple `(trial_space, test_space)` as `space`."
+                )
+            self._is_ultra_weak = False
+            self.space = space
+            self.test_space = None
+            self.stiffness_form = PoissonForm() if stiffness_form is None else stiffness_form
+            self._uw_diffusivity = 1.0
+
         self.mass_form = MassForm() if mass_form is None else mass_form
         self.source = source
         self.bc = bc
@@ -941,22 +1261,42 @@ class ParabolicProblem:
         )
         kappa = getattr(self.stiffness_form, "kappa", None)
 
-        M_base, A_base, b_dg_static = self._assemble_base_matrices(q_eff, mass_lumping)
-
-        engine = _ParabolicOperatorEngine(
-            self.space,
-            M_base,
-            A_base,
-            b_dg_static,
-            self.source,
-            self.bc,
-            kappa,
-            quad_order=q_eff,
-            mass_lumping=mass_lumping,
-            backend=backend,
-            preconditioner=preconditioner,
-            refine_steps=refine_steps,
-        )
+        if self._is_ultra_weak:
+            if mass_lumping:
+                raise ValueError("mass_lumping=True is not supported for ultra-weak parabolic formulations.")
+            assert isinstance(self.stiffness_form, UltraWeakPoissonForm)
+            assert isinstance(self.mass_form, MassForm)
+            engine: _ParabolicOperatorEngine | _UltraWeakParabolicEngine = _UltraWeakParabolicEngine(
+                self.space,
+                self.test_space,
+                self.stiffness_form,
+                self.mass_form,
+                self._uw_diffusivity,
+                self.source,
+                self.bc,
+                quad_order=q_eff,
+                backend=backend,
+                preconditioner=preconditioner,
+                refine_steps=refine_steps,
+            )
+            uw_diag_mode = True
+        else:
+            M_base, A_base, b_dg_static = self._assemble_base_matrices(q_eff, mass_lumping)
+            engine = _ParabolicOperatorEngine(
+                self.space,
+                M_base,
+                A_base,
+                b_dg_static,
+                self.source,
+                self.bc,
+                kappa,
+                quad_order=q_eff,
+                mass_lumping=mass_lumping,
+                backend=backend,
+                preconditioner=preconditioner,
+                refine_steps=refine_steps,
+            )
+            uw_diag_mode = False
 
         try:
             st_prev = engine.eval_bc_state(t0)
@@ -971,7 +1311,11 @@ class ParabolicProblem:
                     )
                 u0_full = u0_full.copy()
             else:
-                bc_t0 = _resolve_bc_at_time(self.bc, t0, self.space, kappa) if initial_projection == "l2_bc" else None
+                bc_t0 = (
+                    None
+                    if (uw_diag_mode or initial_projection != "l2_bc")
+                    else _resolve_bc_at_time(self.bc, t0, self.space, kappa)
+                )
                 u0_full = project_l2(
                     self.space,
                     u0,
@@ -986,7 +1330,7 @@ class ParabolicProblem:
 
             y_curr = engine.to_y(u0_full)
             # Enforce exact periodic consistency if u0 was a user array
-            if engine.P is not None:
+            if not uw_diag_mode and getattr(engine, "P", None) is not None:
                 u0_full = engine.to_full(y_curr)
 
             saved_times: list[float] = []
@@ -1029,8 +1373,8 @@ class ParabolicProblem:
 
             # Helper: single TR-BDF2 step from (t_a, y_a, st_a, b_a) -> (t_b, y_b, st_b, b_b)
             def _tr_bdf2_step(
-                t_a: float, t_b: float, y_a: np.ndarray, st_a: _BCState, b_a: np.ndarray | None
-            ) -> tuple[np.ndarray, _BCState, np.ndarray]:
+                t_a: float, t_b: float, y_a: np.ndarray, st_a, b_a: np.ndarray | None
+            ) -> tuple[np.ndarray, object, np.ndarray]:
                 dt_k = t_b - t_a
                 t_star = t_a + _TR_BDF2_GAMMA * dt_k
                 d_dt = _TR_BDF2_D * dt_k
@@ -1038,15 +1382,14 @@ class ParabolicProblem:
                 # Stage 1: Trapezoidal step t_a -> t_star
                 if b_a is None:
                     b_a = engine.eval_total_rhs_y(t_a, st_a)
-                A_y_a = engine.A_y
-                rhs_1_base = engine.M_y @ y_a - d_dt * (A_y_a @ y_a)
+                rhs_1_base = engine.apply_M(y_a) - d_dt * engine.apply_A(y_a)
 
                 st_star = engine.eval_bc_state(t_star)
                 states_box = [y_a]
                 engine.sync_operators(st_star, states_box)
                 y_a_synced = states_box[0]
                 if y_a_synced is not y_a:
-                    rhs_1_base = engine.M_y @ y_a_synced - d_dt * (engine.A_y @ y_a_synced)
+                    rhs_1_base = engine.apply_M(y_a_synced) - d_dt * engine.apply_A(y_a_synced)
                 b_star = engine.eval_total_rhs_y(t_star, st_star)
                 rhs_1 = rhs_1_base + d_dt * (b_a + b_star)
                 y_star = engine.solve_step(d_dt, rhs_1, st_star)
@@ -1057,7 +1400,7 @@ class ParabolicProblem:
                 engine.sync_operators(st_b, states_box2)
                 y_a_s2, y_star_s2 = states_box2
                 b_b = engine.eval_total_rhs_y(t_b, st_b)
-                rhs_2 = engine.M_y @ (_TR_BDF2_W_STAR * y_star_s2 + _TR_BDF2_W_N * y_a_s2) + d_dt * b_b
+                rhs_2 = engine.apply_M(_TR_BDF2_W_STAR * y_star_s2 + _TR_BDF2_W_N * y_a_s2) + d_dt * b_b
                 y_b = engine.solve_step(d_dt, rhs_2, st_b)
                 return y_b, st_b, b_b
 
@@ -1079,21 +1422,21 @@ class ParabolicProblem:
                     engine.sync_operators(st_next, box)
                     y_curr = box[0]
                     b_next = engine.eval_total_rhs_y(t_np1, st_next)
-                    rhs = engine.M_y @ y_curr + dt_n * b_next
+                    rhs = engine.apply_M(y_curr) + dt_n * b_next
                     y_next = engine.solve_step(dt_n, rhs, st_next)
                     st_prev = st_next
 
                 elif canon_method == "forward_euler":
                     if b_prev_y is None:
                         b_prev_y = engine.eval_total_rhs_y(t_n, st_prev)
-                    rhs = engine.M_y @ y_curr - dt_n * (engine.A_y @ y_curr) + dt_n * b_prev_y
+                    rhs = engine.apply_M(y_curr) - dt_n * engine.apply_A(y_curr) + dt_n * b_prev_y
                     st_next = engine.eval_bc_state(t_np1)
                     box = [y_curr]
                     engine.sync_operators(st_next, box)
                     if box[0] is not y_curr:
                         y_curr = box[0]
                         b_prev_y = engine.eval_total_rhs_y(t_n, st_prev)
-                        rhs = engine.M_y @ y_curr - dt_n * (engine.A_y @ y_curr) + dt_n * b_prev_y
+                        rhs = engine.apply_M(y_curr) - dt_n * engine.apply_A(y_curr) + dt_n * b_prev_y
                     y_next = engine.solve_step(0.0, rhs, st_next)
                     st_prev = st_next
                     b_prev_y = None
@@ -1102,14 +1445,14 @@ class ParabolicProblem:
                     if b_prev_y is None:
                         b_prev_y = engine.eval_total_rhs_y(t_n, st_prev)
                     one_m_th = 1.0 - th
-                    rhs_base = engine.M_y @ y_curr - (one_m_th * dt_n) * (engine.A_y @ y_curr)
+                    rhs_base = engine.apply_M(y_curr) - (one_m_th * dt_n) * engine.apply_A(y_curr)
                     st_next = engine.eval_bc_state(t_np1)
                     box = [y_curr]
                     engine.sync_operators(st_next, box)
                     if box[0] is not y_curr:
                         y_curr = box[0]
                         b_prev_y = engine.eval_total_rhs_y(t_n, st_prev)
-                        rhs_base = engine.M_y @ y_curr - (one_m_th * dt_n) * (engine.A_y @ y_curr)
+                        rhs_base = engine.apply_M(y_curr) - (one_m_th * dt_n) * engine.apply_A(y_curr)
                     b_next = engine.eval_total_rhs_y(t_np1, st_next)
                     rhs = rhs_base + dt_n * (th * b_next + one_m_th * b_prev_y)
                     y_next = engine.solve_step(th * dt_n, rhs, st_next)
@@ -1126,14 +1469,14 @@ class ParabolicProblem:
                     engine.sync_operators(st_mid, box1)
                     y_curr = box1[0]
                     b_mid = engine.eval_total_rhs_y(t_mid, st_mid)
-                    y_mid = engine.solve_step(dt_half, engine.M_y @ y_curr + dt_half * b_mid, st_mid)
+                    y_mid = engine.solve_step(dt_half, engine.apply_M(y_curr) + dt_half * b_mid, st_mid)
 
                     st_next = engine.eval_bc_state(t_np1)
                     box2 = [y_mid]
                     engine.sync_operators(st_next, box2)
                     y_mid = box2[0]
                     b_next = engine.eval_total_rhs_y(t_np1, st_next)
-                    y_next = engine.solve_step(dt_half, engine.M_y @ y_mid + dt_half * b_next, st_next)
+                    y_next = engine.solve_step(dt_half, engine.apply_M(y_mid) + dt_half * b_next, st_next)
                     st_prev = st_next
                     b_prev_y = b_next
 
@@ -1154,7 +1497,7 @@ class ParabolicProblem:
                         engine.sync_operators(st_next, box)
                         y_hist[-1], y_hist[-2] = box
                         b_next = engine.eval_total_rhs_y(t_np1, st_next)
-                        rhs = engine.M_y @ (w_bdf[0] * y_hist[-1] + w_bdf[1] * y_hist[-2]) + alpha_bdf * b_next
+                        rhs = engine.apply_M(w_bdf[0] * y_hist[-1] + w_bdf[1] * y_hist[-2]) + alpha_bdf * b_next
                         y_next = engine.solve_step(alpha_bdf, rhs, st_next)
                         st_prev = st_next
                         b_prev_y = b_next
@@ -1174,7 +1517,7 @@ class ParabolicProblem:
                         y_hist[-1], y_hist[-2], y_hist[-3] = box
                         b_next = engine.eval_total_rhs_y(t_np1, st_next)
                         rhs = (
-                            engine.M_y @ (w_bdf[0] * y_hist[-1] + w_bdf[1] * y_hist[-2] + w_bdf[2] * y_hist[-3])
+                            engine.apply_M(w_bdf[0] * y_hist[-1] + w_bdf[1] * y_hist[-2] + w_bdf[2] * y_hist[-3])
                             + alpha_bdf * b_next
                         )
                         y_next = engine.solve_step(alpha_bdf, rhs, st_next)
@@ -1248,6 +1591,7 @@ class HeatEquation(ParabolicProblem):
         source=None,
         bc=None,
         dg_penalty: float = 10.0,
+        test_norm: str = "h2",
         quad_order: int | None = None,
     ) -> None:
         self.diffusivity = diffusivity
@@ -1255,10 +1599,34 @@ class HeatEquation(ParabolicProblem):
         self.velocity = velocity
         self.reaction = reaction
 
-        el = space.element
         has_vel = velocity is not None
         has_react = callable(reaction) or float(reaction) != 0.0
 
+        if isinstance(space, (tuple, list)):
+            if has_vel or has_react:
+                raise ValueError(
+                    "Ultra-weak HeatEquation((trial_space, test_space)) currently supports pure diffusion "
+                    "(velocity=None, reaction=0.0)."
+                )
+            if not isinstance(diffusivity, (float, int, np.floating, np.integer)) or float(diffusivity) <= 0.0:
+                raise ValueError(
+                    f"Ultra-weak HeatEquation requires a positive scalar diffusivity, got {diffusivity!r}."
+                )
+            stiff_form: BilinearForm | DGPoissonSIPGForm | DGPoissonRDGP0Form | UltraWeakPoissonForm = (
+                UltraWeakPoissonForm(test_norm=test_norm)
+            )
+            super().__init__(
+                space,
+                stiffness_form=stiff_form,
+                mass_form=MassForm(coeff=capacity),
+                source=source,
+                bc=bc,
+                quad_order=quad_order,
+            )
+            self._uw_diffusivity = float(diffusivity)
+            return
+
+        el = space.element
         if el.dof_layout.discontinuous:
             if has_vel or has_react:
                 raise ValueError(
@@ -1268,9 +1636,7 @@ class HeatEquation(ParabolicProblem):
             if el.degree == 0:
                 if not isinstance(diffusivity, (float, int, np.floating, np.integer)):
                     raise ValueError("DG_P0/DG_Q0 HeatEquation requires a positive scalar diffusivity.")
-                stiff_form: BilinearForm | DGPoissonSIPGForm | DGPoissonRDGP0Form = DGPoissonRDGP0Form(
-                    penalty=dg_penalty, kappa=float(diffusivity)
-                )
+                stiff_form = DGPoissonRDGP0Form(penalty=dg_penalty, kappa=float(diffusivity))
             else:
                 stiff_form = DGPoissonSIPGForm(penalty=dg_penalty, kappa=diffusivity)
         elif has_vel or has_react:
@@ -1295,7 +1661,7 @@ def solve_parabolic(
     *,
     dt: float | None = None,
     n_steps: int | None = None,
-    stiffness_form: BilinearForm | DGPoissonSIPGForm | DGPoissonRDGP0Form | None = None,
+    stiffness_form: BilinearForm | DGPoissonSIPGForm | DGPoissonRDGP0Form | UltraWeakPoissonForm | None = None,
     mass_form: BilinearForm | None = None,
     source=None,
     bc=None,

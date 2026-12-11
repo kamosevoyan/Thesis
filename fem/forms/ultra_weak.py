@@ -322,14 +322,14 @@ def _cell_dofs_for_subset(space, cell_ids: np.ndarray) -> np.ndarray:
 
 
 def _assemble_cross_laplacian_and_mass(
-    test_space, trial_space, *, quad_order: int | None = None, need_mass: bool = False
+    test_space, trial_space, *, quad_order: int | None = None, need_mass: bool = False, mass_coeff: ScalarOrFn = 1.0
 ) -> tuple[csc_matrix, csc_matrix | None]:
-    """Assemble `B_{ij} = int_Omega (-Delta psi_i) * phi_j dx` and optional `M_{ij} = int_Omega psi_i * phi_j dx`."""
+    """Assemble `B_{ij} = int (-Delta psi_i) phi_j dx` and optional `M_{ij} = int c(x) psi_i phi_j dx`."""
     if trial_space.mesh is not test_space.mesh:
         from fem.forms._cross_mesh import assemble_cross_mesh_laplacian_and_mass
 
         return assemble_cross_mesh_laplacian_and_mass(
-            test_space, trial_space, quad_order=quad_order, need_mass=need_mass
+            test_space, trial_space, quad_order=quad_order, need_mass=need_mass, mass_coeff=mass_coeff
         )
 
     mesh = test_space.mesh
@@ -418,7 +418,13 @@ def _assemble_cross_laplacian_and_mass(
             vals_b.append(B_el.ravel())
 
             if need_mass:
-                M_el = np.einsum("cqi,cqj,cq->cij", bas_v.values, bas_u.values, w_det)
+                if callable(mass_coeff):
+                    w_m = w_det * eval_scalar_field(mass_coeff, geom_v.phys_pts)
+                elif float(mass_coeff) != 1.0:
+                    w_m = w_det * float(mass_coeff)
+                else:
+                    w_m = w_det
+                M_el = np.einsum("cqi,cqj,cq->cij", bas_v.values, bas_u.values, w_m)
                 vals_m.append(M_el.ravel())
 
     r_all = np.concatenate(rows_b)

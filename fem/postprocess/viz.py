@@ -1258,7 +1258,7 @@ def plot_time_series_plotly(
     max_frames: int = 60,
     frame_duration_ms: int = 80,
     fixed_range: bool = True,
-    aspect: str | dict[str, float] = "auto",
+    aspect: str | dict[str, float] = "cube",
     projection: str = "orthographic",
 ):
     """Create an interactive Plotly 3D Mesh3d animation with Play/Pause buttons and a time slider."""
@@ -1288,6 +1288,9 @@ def plot_time_series_plotly(
     else:
         z_lo, z_hi = z_min, z_max
 
+    x_lo, x_hi = float(np.min(px)), float(np.max(px))
+    y_lo, y_hi = float(np.min(py)), float(np.max(py))
+
     mesh_kw: dict = dict(
         x=px,
         y=py,
@@ -1300,6 +1303,7 @@ def plot_time_series_plotly(
         colorbar=dict(title=comp_label),
     )
     if fixed_range:
+        mesh_kw["cauto"] = False
         mesh_kw["cmin"] = z_lo
         mesh_kw["cmax"] = z_hi
 
@@ -1332,10 +1336,12 @@ def plot_time_series_plotly(
     fig.frames = frames
 
     scene_cfg: dict = dict(
-        xaxis_title="x", yaxis_title="y", zaxis_title=comp_label, camera=dict(projection=dict(type=projection))
+        xaxis=dict(title="x", range=[x_lo, x_hi], autorange=False),
+        yaxis=dict(title="y", range=[y_lo, y_hi], autorange=False),
+        zaxis=dict(title=comp_label, range=[z_lo, z_hi], autorange=False) if fixed_range else dict(title=comp_label),
+        camera=dict(projection=dict(type=projection)),
+        uirevision="time_series",
     )
-    if fixed_range:
-        scene_cfg["zaxis"] = dict(title=comp_label, range=[z_lo, z_hi])
     if isinstance(aspect, dict):
         scene_cfg["aspectmode"] = "manual"
         scene_cfg["aspectratio"] = aspect
@@ -1346,6 +1352,7 @@ def plot_time_series_plotly(
         title=f"{title} (t = {frame_times[0]:.4g})",
         height=680,
         margin=dict(l=10, r=10, b=80, t=70),
+        uirevision="time_series",
         scene=scene_cfg,
         updatemenus=[
             dict(

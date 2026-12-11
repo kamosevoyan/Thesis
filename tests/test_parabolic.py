@@ -31,6 +31,7 @@ from fem import (
     RobinBC,
     SourceLinearForm,
     TimeDependentResult,
+    UltraWeakPoissonForm,
     assemble_matrix,
     assemble_vector,
     compute_errors,
@@ -503,3 +504,121 @@ def test_time_result_helpers_visualization_and_validation():
         heat.solve(u0, t_span=(1.0, 0.5), n_steps=5)
     with pytest.raises(ValueError, match="outside saved interval"):
         res.at(0.9)
+
+
+# ---------------------------------------------------------------------------
+# 7. Ultra-weak parabolic / heat equations (same-mesh, cross-mesh, curved, deltas)
+# ---------------------------------------------------------------------------
+
+
+def test_ultra_weak_parabolic_heat_curved_cross_mesh_and_deltas():
+    """Verify ultra-weak parabolic HeatEquation across temporal orders, DG spaces, cross-mesh, curved, and deltas."""
+    # 1. Exact temporal convergence (1, 2, 3) on DG_P2 + Argyris with nonzero time-dependent Dirichlet & Neumann BCs
+    m_u = structured_rectangle_tri(3, 3)
+    m_v = structured_rectangle_tri(4, 4)
+    U = FunctionSpace(m_u, create_element("DG_P2"))
+    V = FunctionSpace(m_v, create_element("Argyris"))
+
+    kappa = 0.25
+    omega = 2.0
+    rho = lambda x, y: 1.0 + 0.4 * x
+    phi1 = lambda x, y: 1.0 + x**2 - 0.5 * y**2 + 0.3 * x * y
+    phi2 = lambda x, y: x + 2.0 * y
+    u_ex = lambda x, y, t: np.cos(omega * t) * phi1(x, y) + np.sin(omega * t) * phi2(x, y)
+    f_src = lambda x, y, t: (
+        rho(x, y) * (-omega * np.sin(omega * t) * phi1(x, y) + omega * np.cos(omega * t) * phi2(x, y))
+        - kappa * np.cos(omega * t)
+    )
+    qn_right = lambda x, y, t: kappa * (np.cos(omega * t) * (2.0 * x + 0.3 * y) + np.sin(omega * t))
+
+    bc_uw = CompositeBC(
+        U,
+        [
+            DirichletBC(U, u_ex, tag="left"),
+            DirichletBC(U, u_ex, tag="bottom"),
+            DirichletBC(U, u_ex, tag="top"),
+            NeumannBC(U, qn_right, tag="right"),
+        ],
+    )
+    heat_uw = HeatEquation((U, V), diffusivity=kappa, capacity=rho, source=f_src, bc=bc_uw)
+
+    for method, steps, min_rate in (
+        ("backward_euler", (8, 16, 32), 0.95),
+        ("crank_nicolson", (8, 16, 32), 1.95),
+        ("tr_bdf2", (8, 16, 32), 1.95),
+        ("bdf2", (16, 32, 64), 1.90),
+        ("bdf3", (8, 16, 32), 2.90),
+    ):
+        errs = [
+            float(heat_uw.solve(phi1, (0.0, 0.8), n_steps=ns, method=method).compute_errors(u_ex)["L2_final"])
+            for ns in steps
+        ]
+        rate = float(np.log2(errs[-2] / errs[-1]))
+        assert rate > min_rate, f"Ultra-weak {method}: rate={rate:.3f}, errs={errs}"
+
+    # 2. Optimal O(h^{p+1}) spatial convergence for discontinuous DG_P1 + Argyris
+    lam = 2.0 * (np.pi**2) * 0.2
+    u_sin = lambda x, y, t: np.exp(-lam * t) * np.sin(np.pi * x) * np.sin(np.pi * y)
+    u0_sin = lambda x, y: np.sin(np.pi * x) * np.sin(np.pi * y)
+    errs_sp = []
+    for n in (4, 8):
+        m_n = structured_rectangle_tri(n, n)
+        Un = FunctionSpace(m_n, create_element("DG_P1"))
+        Vn = FunctionSpace(m_n, create_element("Argyris"))
+        res_n = HeatEquation((Un, Vn), diffusivity=0.2, bc=DirichletBC(Un, 0.0, tag="boundary")).solve(
+            u0_sin, t_span=(0.0, 0.15), n_steps=20, method="bdf3"
+        )
+        assert res_n.space is Un
+        errs_sp.append(float(res_n.compute_errors(u_sin)["L2_final"]))
+    assert float(np.log2(errs_sp[0] / errs_sp[1])) > 1.9
+
+    # 3. Cross-mesh ultra-weak parabolic: Tri DG_P1 + Quad BSQ5 (via solve_parabolic + UltraWeakPoissonForm)
+    U_cm = FunctionSpace(structured_rectangle_tri(4, 4), create_element("DG_P1"))
+    V_cm = FunctionSpace(structured_rectangle_quad(5, 5), create_element("BSQ5"))
+    res_cm = solve_parabolic(
+        (U_cm, V_cm),
+        u0=phi1,
+        t_span=(0.0, 0.4),
+        n_steps=16,
+        stiffness_form=UltraWeakPoissonForm(),
+        source=lambda x, y, t: (
+            (-omega * np.sin(omega * t) * phi1(x, y) + omega * np.cos(omega * t) * phi2(x, y)) - np.cos(omega * t)
+        ),
+        bc=DirichletBC(U_cm, u_ex, tag="boundary"),
+        method="bdf3",
+    )
+    assert float(res_cm.compute_errors(u_ex)["Linf_L2"]) < 2e-2
+
+    # 4. Curved disk Quad DG_Q1 + Tri CurvedArgyrisP5 with boundary Dirac-delta Neumann flux & zero Dirichlet
+    m_q = gmsh_disk(
+        order=1,
+        radius=1.0,
+        transfinite_n=4,
+        transfinite_radial_n=4,
+        to_quads=True,
+        boundary_split={"neu": [0, 1], "dir": [2, 3]},
+    )
+    m_t = split_double_boundary_cells(
+        gmsh_disk(
+            order=1,
+            radius=1.0,
+            transfinite_n=4,
+            transfinite_radial_n=4,
+            to_quads=False,
+            boundary_split={"neu": [0, 1], "dir": [2, 3]},
+        ),
+        tag="boundary",
+    )
+    gm_q = BernadouCurvedMap(m_q, CircleBoundary(1.0), degree=5, tag="boundary")
+    gm_t = BernadouCurvedMap(m_t, CircleBoundary(1.0), degree=5, tag="boundary")
+    U_cd = FunctionSpace(m_q, create_element("DG_Q1"), geometry_map=gm_q)
+    V_cd = FunctionSpace(m_t, create_element("CurvedArgyrisP5"), geometry_map=gm_t)
+
+    bc_delta = [DirichletBC(U_cd, 0.0, tag="dir"), NeumannBC(U_cd, points=[0.0, 1.0], weights=1.0, tag="neu")]
+    res_cd = HeatEquation((U_cd, V_cd), diffusivity=1.0, source=0.0, bc=bc_delta).solve(
+        u0=0.0, t_span=(0.0, 1.5), dt=0.05, method="bdf2"
+    )
+    # Approaches stationary Green's function at t=1.5 (>0 everywhere interior, hotter near (0,1) than (0,-0.8))
+    probes = np.array([[0.0, 0.8], [0.0, 0.0], [0.0, -0.8]])
+    vals_cd = res_cd.evaluate_at_points(probes)["values"][-1]
+    assert float(vals_cd[0]) > float(vals_cd[1]) > float(vals_cd[2]) > 0.0

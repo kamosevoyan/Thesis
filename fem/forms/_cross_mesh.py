@@ -736,7 +736,12 @@ def _clip_pair_and_quadrature(
 
 
 def assemble_cross_mesh_laplacian_and_mass(
-    test_space, trial_space, *, quad_order: int | None = None, need_mass: bool = False
+    test_space,
+    trial_space,
+    *,
+    quad_order: int | None = None,
+    need_mass: bool = False,
+    mass_coeff: float | int | object = 1.0,
 ) -> tuple[csc_matrix, csc_matrix | None]:
     """Assemble cross-mesh `B[i, j] = int (-Delta psi_i) phi_j dx` and optional `M[i, j] = int psi_i phi_j dx`."""
     mesh_v = test_space.mesh
@@ -807,9 +812,13 @@ def assemble_cross_mesh_laplacian_and_mass(
     u_sid_per_cell: list[list[np.ndarray]] = [[] for _ in range(mesh_u.n_cells)]
     u_counts = np.zeros(mesh_u.n_cells, dtype=np.int64)
 
-    # List of (cid_v, v_s0, v_s1, cid_u, u_s0, u_s1, weights)
-    pair_records: list[tuple[int, int, int, int, int, int, np.ndarray]] = []
+    # List of (cid_v, v_s0, v_s1, cid_u, u_s0, u_s1, weights, mass_weights)
+    pair_records: list[tuple[int, int, int, int, int, int, np.ndarray, np.ndarray | None]] = []
     total_overlap_area = 0.0
+    from fem.forms.linear import eval_scalar_field
+
+    m_is_callable = callable(mass_coeff)
+    m_const = 1.0 if m_is_callable else float(mass_coeff)
 
     for cv in range(mesh_v.n_cells):
         cands_u = candidates[cv]
@@ -893,7 +902,17 @@ def assemble_cross_mesh_laplacian_and_mass(
             u_pts_per_cell[cu].append(pts_pair)
             u_sid_per_cell[cu].append(su_pair)
 
-            pair_records.append((cv, v0, v1, cu, u0, u1, wts_pair))
+            if need_mass:
+                if m_is_callable:
+                    w_m_pair: np.ndarray | None = wts_pair * eval_scalar_field(mass_coeff, pts_pair)
+                elif m_const != 1.0:
+                    w_m_pair = wts_pair * m_const
+                else:
+                    w_m_pair = wts_pair
+            else:
+                w_m_pair = None
+
+            pair_records.append((cv, v0, v1, cu, u0, u1, wts_pair, w_m_pair))
 
     if total_overlap_area <= area_tol:
         raise ValueError(
@@ -980,7 +999,7 @@ def assemble_cross_mesh_laplacian_and_mass(
     vals_b: list[np.ndarray] = []
     vals_m: list[np.ndarray] = []
 
-    for cv, v0, v1, cu, u0, u1, w_p in pair_records:
+    for cv, v0, v1, cu, u0, u1, w_p, w_m in pair_records:
         gi_v, loc_v = int(test_space._cell_to_group[cv, 0]), int(test_space._cell_to_group[cv, 1])
         gi_u, loc_u = int(trial_space._cell_to_group[cu, 0]), int(trial_space._cell_to_group[cu, 1])
         dofs_v = v_groups[gi_v].cell_dofs[loc_v]
@@ -994,8 +1013,8 @@ def assemble_cross_mesh_laplacian_and_mass(
         vals_b.append(B_el.ravel())
         if need_mass:
             vv = val_v_all[cv]
-            assert vv is not None
-            M_el = np.einsum("qi,qj,q->ij", vv[v0:v1], vu[u0:u1], w_p)
+            assert vv is not None and w_m is not None
+            M_el = np.einsum("qi,qj,q->ij", vv[v0:v1], vu[u0:u1], w_m)
             vals_m.append(M_el.ravel())
 
     r_all = np.concatenate(rows_b)

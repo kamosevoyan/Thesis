@@ -2276,6 +2276,14 @@ class CompositeBC(BoundaryCondition):
         if not self.periodic_bcs:
             self._P = None
             return None, None, None
+        # The periodic identification depends only on the (shared) PeriodicBC objects, so cache it on the first one
+        # (survives `copy.copy` of this CompositeBC used by time-dependent solvers, avoiding per-step KD-tree rebuilds).
+        key = tuple(id(p) for p in self.periodic_bcs)
+        cache = self.periodic_bcs[0].__dict__.setdefault("_merged_prolongation_cache", {})
+        hit = cache.get(key)
+        if hit is not None:
+            self._P = hit[0]
+            return hit
         all_pairs: list[tuple[str, str]] = []
         all_shifts: list[np.ndarray | None] = []
         tol = min(pbc.tol for pbc in self.periodic_bcs)
@@ -2285,6 +2293,7 @@ class CompositeBC(BoundaryCondition):
         merged = PeriodicBC(self.space, all_pairs, shifts=all_shifts, tol=tol)
         P, inv, signs = merged.build_prolongation()
         self._P = P
+        cache[key] = (P, inv, signs)
         return P, inv, signs
 
     def build_constraint_transform(self) -> tuple[csc_matrix | None, np.ndarray, np.ndarray]:

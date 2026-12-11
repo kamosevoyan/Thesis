@@ -464,6 +464,11 @@ class _BCState:
     d_rhs: np.ndarray | None
 
 
+def _alpha_key(alpha: float) -> float:
+    """Relative (12 significant digit) cache key so tiny time steps never collide."""
+    return float(f"{float(alpha):.12e}")
+
+
 class _ParabolicOperatorEngine:
     """Manages transformed `(M_y, A_y)` matrices, BC states, and cached sparse factorizations."""
 
@@ -524,6 +529,7 @@ class _ParabolicOperatorEngine:
         self._solvers: dict[float, tuple[csc_matrix, FactorizedLinearSolver | None]] = {}
         self._diag_mass_only: bool = False
         self._initialized: bool = False
+        self._synced_state: _BCState | None = None
 
     def _init_source(self) -> None:
         src = self.source_spec
@@ -659,6 +665,9 @@ class _ParabolicOperatorEngine:
 
     def sync_operators(self, st: _BCState, state_vectors: list[np.ndarray] | None = None) -> None:
         """Ensure `(M_y, A_y, B_y, bc_dofs)` match `st`, clearing cached factorizations only on matrix change."""
+        if self._initialized and st is self._synced_state:
+            return
+        self._synced_state = st
         if self._initialized:
             same_p = _csc_matrices_equal(self.P, st.P)
             same_q = _csc_matrices_equal(self.Q, st.Q)
@@ -758,7 +767,7 @@ class _ParabolicOperatorEngine:
         return self.A_y @ y
 
     def _get_solver(self, alpha: float) -> tuple[csc_matrix, FactorizedLinearSolver | None]:
-        key = round(float(alpha), 14)
+        key = _alpha_key(alpha)
         cached = self._solvers.get(key)
         if cached is not None:
             return cached
@@ -793,7 +802,7 @@ class _ParabolicOperatorEngine:
         return L, solver
 
     def drop_solver(self, alpha: float) -> None:
-        key = round(float(alpha), 14)
+        key = _alpha_key(alpha)
         entry = self._solvers.pop(key, None)
         if entry is not None and entry[1] is not None:
             entry[1].close()
@@ -1064,7 +1073,7 @@ class _UltraWeakParabolicEngine:
         return np.asarray(u_full, dtype=np.float64).copy()
 
     def _get_solver(self, alpha: float) -> FactorizedLinearSolver:
-        key = round(float(alpha), 14)
+        key = _alpha_key(alpha)
         cached = self._solvers.get(key)
         if cached is not None:
             return cached
@@ -1082,7 +1091,7 @@ class _UltraWeakParabolicEngine:
         return solver
 
     def drop_solver(self, alpha: float) -> None:
-        key = round(float(alpha), 14)
+        key = _alpha_key(alpha)
         solver = self._solvers.pop(key, None)
         if solver is not None:
             solver.close()

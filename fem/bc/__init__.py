@@ -1,6 +1,7 @@
 """Boundary condition enforcement (Dirichlet, Hermite, Simply-Supported, Clamped, Robin, Nitsche, Periodic, Composite)."""
 
 from fem.bc.conditions import (
+    AbsorbingBC,
     BendingMomentBC,
     BoundaryCondition,
     ClampedBC,
@@ -19,6 +20,7 @@ from fem.bc.conditions import (
 )
 
 __all__ = [
+    "AbsorbingBC",
     "DirichletBC",
     "LagrangeMultiplierDirichletBC",
     "PoissonHermiteBC",

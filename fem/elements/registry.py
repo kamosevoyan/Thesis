@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import numbers
 import re
+from typing import Any, Sequence
 
 from fem.elements.base import FiniteElement
 from fem.elements.c1_curved import CurvedArgyrisP3, CurvedArgyrisP5, CurvedBellP3, CurvedBellP5, FullHepticP7

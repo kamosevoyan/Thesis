@@ -88,6 +88,15 @@ class TimeDependentResult:
         Total number of time steps executed.
     dt : float or np.ndarray
         Uniform step size or 1D array of step sizes of length ``n_steps``.
+    velocities : np.ndarray, optional
+        2D array of saved velocity DOF vectors ``du/dt`` of shape ``(n_saved, n_dofs)``
+        (populated by second-order hyperbolic solvers).
+    accelerations : np.ndarray, optional
+        2D array of saved acceleration DOF vectors ``d^2u/dt^2`` of shape ``(n_saved, n_dofs)``
+        (populated by second-order hyperbolic solvers).
+    energies : np.ndarray, optional
+        1D array of discrete mechanical energy ``0.5 * v^T M v + 0.5 * u^T A u`` at saved
+        snapshots (populated by second-order hyperbolic solvers).
     """
 
     times: np.ndarray
@@ -96,6 +105,9 @@ class TimeDependentResult:
     method: str
     n_steps: int
     dt: float | np.ndarray
+    velocities: np.ndarray | None = None
+    accelerations: np.ndarray | None = None
+    energies: np.ndarray | None = None
 
     @property
     def n_saved(self) -> int:
@@ -111,6 +123,35 @@ class TimeDependentResult:
     def final(self) -> np.ndarray:
         """Final DOF vector at ``times[-1]``."""
         return self.solutions[-1]
+
+    @property
+    def initial_velocity(self) -> np.ndarray | None:
+        """Initial velocity DOF vector ``du/dt`` at ``times[0]``, or ``None`` if unavailable."""
+        return None if self.velocities is None else self.velocities[0]
+
+    @property
+    def final_velocity(self) -> np.ndarray | None:
+        """Final velocity DOF vector ``du/dt`` at ``times[-1]``, or ``None`` if unavailable."""
+        return None if self.velocities is None else self.velocities[-1]
+
+    def velocity_at(self, t: float) -> np.ndarray:
+        """Return velocity DOF vector ``du/dt`` at time `t` (exact snapshot or linear interpolation)."""
+        if self.velocities is None:
+            raise ValueError("This TimeDependentResult does not store velocity history.")
+        return self.velocity_result().at(t)
+
+    def velocity_result(self) -> "TimeDependentResult":
+        """Wrap saved velocity snapshots as a `TimeDependentResult` for error evaluation or plotting."""
+        if self.velocities is None:
+            raise ValueError("This TimeDependentResult does not store velocity history.")
+        return TimeDependentResult(
+            times=self.times,
+            solutions=self.velocities,
+            space=self.space,
+            method=self.method,
+            n_steps=self.n_steps,
+            dt=self.dt,
+        )
 
     def __len__(self) -> int:
         return int(len(self.times))

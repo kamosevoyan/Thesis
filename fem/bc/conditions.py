@@ -1565,6 +1565,93 @@ class RobinBC(BoundaryCondition):
         return u
 
 
+class AbsorbingBC(BoundaryCondition):
+    """First-order Sommerfeld / Engquist-Majda absorbing (radiation) BC for hyperbolic waves:
+
+        (kappa grad u) . n + coeff(x) * du/dt = value(x, t)   on `tag`
+
+    Adds the symmetric positive semi-definite boundary damping matrix
+    ``C_abc[i, j] = int_{tag} coeff(x) phi_i phi_j ds`` to the velocity term ``C du/dt``
+    and ``b_abc[i] = int_{tag} value(x, t) phi_i ds`` to the RHS vector.
+
+    When ``coeff=None`` (default) and used with :class:`~fem.WaveEquation`, ``coeff`` is
+    automatically set to the exact outgoing-wave impedance ``c(x) * sqrt(density(x))``.
+    """
+
+    def __init__(
+        self,
+        space,
+        coeff: ScalarOrFn | None = None,
+        value: ScalarOrFn = 0.0,
+        tag: str = "boundary",
+        quad_order: int | None = None,
+    ) -> None:
+        _validate_bc_tag(space, tag, "AbsorbingBC")
+        if quad_order is not None:
+            quad_order = validate_quad_order(quad_order, min_order=1, context="AbsorbingBC")
+        if coeff is not None and not callable(coeff) and float(coeff) < 0.0:
+            raise ValueError(f"AbsorbingBC coeff must be >= 0, got {coeff}.")
+        self.space = space
+        self.coeff = 1.0 if coeff is None else coeff
+        self._coeff_explicit = coeff is not None
+        self.value = value
+        self.tag = tag
+        self.quad_order = quad_order
+
+    def build_damping_terms(self) -> tuple[csc_matrix, np.ndarray]:
+        """Assemble boundary damping matrix C_abc and incoming-wave RHS b_abc."""
+        space = self.space
+        rows_list: list[np.ndarray] = []
+        cols_list: list[np.ndarray] = []
+        vals_list: list[np.ndarray] = []
+        b_a = np.zeros(space.n_dofs, dtype=np.float64)
+
+        for batch in iter_boundary_facets(space, tag=self.tag, max_deriv=0, quad_order=self.quad_order):
+            c_vals = eval_scalar_field(self.coeff, batch.geom.phys_pts)
+            g_vals = eval_scalar_field(self.value, batch.geom.phys_pts)
+            vb = batch.basis.values
+            wm = batch.weights_dS
+
+            K_a = np.einsum("eq,eqi,eqj,eq->eij", c_vals, vb, vb, wm)
+            b_edge = np.einsum("eq,eqi,eq->ei", g_vals, vb, wm)
+
+            d_sub = batch.cell_dofs
+            n_loc = d_sub.shape[1]
+            rows_list.append(np.repeat(d_sub, n_loc, axis=1).ravel())
+            cols_list.append(np.tile(d_sub, (1, n_loc)).ravel())
+            vals_list.append(K_a.ravel())
+            np.add.at(b_a, d_sub.ravel(), b_edge.ravel())
+
+        return _assemble_facet_coo(space, rows_list, cols_list, vals_list), b_a
+
+    def build_damping_rhs(self) -> np.ndarray:
+        """Assemble only the incoming-wave boundary RHS vector (skips matrix assembly)."""
+        space = self.space
+        b_a = np.zeros(space.n_dofs, dtype=np.float64)
+        if not callable(self.value) and float(self.value) == 0.0:
+            return b_a
+        for batch in iter_boundary_facets(space, tag=self.tag, max_deriv=0, quad_order=self.quad_order):
+            g_vals = eval_scalar_field(self.value, batch.geom.phys_pts)
+            b_edge = np.einsum("eq,eqi,eq->ei", g_vals, batch.basis.values, batch.weights_dS)
+            np.add.at(b_a, batch.cell_dofs.ravel(), b_edge.ravel())
+        return b_a
+
+    def apply(self, A: csc_matrix, b: np.ndarray) -> tuple[csc_matrix, np.ndarray]:
+        raise ValueError(
+            "AbsorbingBC is a velocity-dependent radiation boundary condition for second-order "
+            "hyperbolic solvers (WaveEquation / HyperbolicProblem) and cannot be applied to a stationary system."
+        )
+
+    def apply_matrix(self, A: csc_matrix) -> csc_matrix:
+        raise ValueError(
+            "AbsorbingBC is a velocity-dependent radiation boundary condition for second-order "
+            "hyperbolic solvers (WaveEquation / HyperbolicProblem) and cannot be applied to a stationary matrix."
+        )
+
+    def recover(self, u: np.ndarray) -> np.ndarray:
+        return u
+
+
 class NitscheDirichletBC(BoundaryCondition):
     """Weak symmetric/unsymmetric Nitsche Dirichlet BC u = g (including delta / n-th derivative data)."""
 
@@ -2204,6 +2291,7 @@ class CompositeBC(BoundaryCondition):
     def __init__(self, space, bcs: list | tuple) -> None:
         self.space = space
         self.weak_bcs: list = []
+        self.damping_bcs: list = []
         self.periodic_bcs: list[PeriodicBC] = []
         self.strong_bcs: list = []
         self.saddle_bcs: list = []
@@ -2216,6 +2304,7 @@ class CompositeBC(BoundaryCondition):
                 if item.space is not space:
                     raise ValueError("All BCs in CompositeBC must share the same FunctionSpace.")
                 self.weak_bcs.extend(item.weak_bcs)
+                self.damping_bcs.extend(item.damping_bcs)
                 self.periodic_bcs.extend(item.periodic_bcs)
                 self.strong_bcs.extend(item.strong_bcs)
                 self.saddle_bcs.extend(item.saddle_bcs)
@@ -2225,7 +2314,9 @@ class CompositeBC(BoundaryCondition):
                 return
             if item.space is not space:
                 raise ValueError("All BCs in CompositeBC must share the same FunctionSpace.")
-            if isinstance(item, PeriodicBC):
+            if isinstance(item, AbsorbingBC):
+                self.damping_bcs.append(item)
+            elif isinstance(item, PeriodicBC):
                 self.periodic_bcs.append(item)
             elif isinstance(item, LagrangeMultiplierDirichletBC):
                 self.saddle_bcs.append(item)
@@ -2266,7 +2357,28 @@ class CompositeBC(BoundaryCondition):
                 b_w = b_w + bi
         return b_w
 
+    def build_damping_terms(self) -> tuple[csc_matrix, np.ndarray]:
+        n = self.space.n_dofs
+        C_w = csc_matrix((n, n), dtype=np.float64)
+        b_d = np.zeros(n, dtype=np.float64)
+        for dbc in self.damping_bcs:
+            Ci, bi = dbc.build_damping_terms()
+            C_w = (C_w + Ci).tocsc()
+            b_d = b_d + bi
+        return C_w, b_d
+
+    def build_damping_rhs(self) -> np.ndarray:
+        b_d = np.zeros(self.space.n_dofs, dtype=np.float64)
+        for dbc in self.damping_bcs:
+            b_d = b_d + dbc.build_damping_rhs()
+        return b_d
+
     def apply_matrix(self, A: csc_matrix) -> csc_matrix:
+        if self.damping_bcs:
+            raise ValueError(
+                "CompositeBC contains AbsorbingBC (velocity-dependent radiation BC), which requires a "
+                "hyperbolic time-dependent solver (WaveEquation / HyperbolicProblem)."
+            )
         if not self.weak_bcs:
             return A
         A_w, _ = self.build_boundary_terms()
@@ -2323,6 +2435,11 @@ class CompositeBC(BoundaryCondition):
         return Q, bc_dofs, bc_vals
 
     def apply(self, A: csc_matrix, b: np.ndarray) -> tuple[csc_matrix, np.ndarray]:
+        if self.damping_bcs:
+            raise ValueError(
+                "CompositeBC contains AbsorbingBC (velocity-dependent radiation BC), which requires a "
+                "hyperbolic time-dependent solver (WaveEquation / HyperbolicProblem)."
+            )
         A_cur, b_cur = A, b
         if self.weak_bcs:
             A_w, b_w = self.build_boundary_terms()

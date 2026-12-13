@@ -223,12 +223,8 @@ def _bc_time_flags(bc_spec, dim: int) -> tuple[bool, bool]:
             for attr in ("u_val", "grad_val", "hess_val"):
                 if _field_is_time_dependent(getattr(obj, attr, None), dim):
                     has_val = True
-            if obj._weak_impl is not None:
-                _inspect(obj._weak_impl)
-            if obj._strong_impl is not None:
-                _inspect(obj._strong_impl)
-            if obj._saddle_impl is not None:
-                _inspect(obj._saddle_impl)
+            if getattr(obj, "_impl", None) is not None:
+                _inspect(obj._impl)
             return
         if isinstance(obj, PoissonHermiteBC):
             for attr in ("u_val", "grad_val", "hess_val"):
@@ -288,14 +284,8 @@ def _bind_bc_instance(obj: BoundaryCondition, t: float, dim: int, kappa) -> Boun
 
     if isinstance(c, SimplySupportedBC):
         c.u_val = bind_space_time_field(c.u_val, t, dim)
-        c.grad_val = bind_space_time_field(c.grad_val, t, dim) if c.grad_val is not None else None
-        c.hess_val = bind_space_time_field(c.hess_val, t, dim) if c.hess_val is not None else None
-        if c._weak_impl is not None:
-            c._weak_impl = _bind_bc_instance(c._weak_impl, t, dim, kappa)
-        if c._strong_impl is not None:
-            c._strong_impl = _bind_bc_instance(c._strong_impl, t, dim, kappa)
-        if c._saddle_impl is not None:
-            c._saddle_impl = _bind_bc_instance(c._saddle_impl, t, dim, kappa)
+        if getattr(c, "_impl", None) is not None:
+            c._impl = _bind_bc_instance(c._impl, t, dim, kappa)
         return c
 
     if isinstance(c, ClampedBC):
@@ -617,6 +607,12 @@ class _ParabolicOperatorEngine:
             if not self._bc_has_time_vals and not self._bc_has_time_mat:
                 self._static_bc_state = st
             return st
+
+        if comp.damping_bcs:
+            raise ValueError(
+                "AbsorbingBC is a second-order hyperbolic radiation boundary condition and cannot be used "
+                "with ParabolicProblem / HeatEquation."
+            )
 
         # Weak boundary terms (skip matrix assembly if A_w is known static and already cached!)
         if comp.weak_bcs:

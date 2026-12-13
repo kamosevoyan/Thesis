@@ -57,7 +57,7 @@ from fem.elements.lagrange import (
     LagrangeTriangle,
 )
 from fem.elements.nonconforming import CrouzeixRaviartP1, MorleyP2, RannacherTurekQuad, ZienkiewiczTriangle
-from fem.elements.registry import ELEMENTS, create_element, list_elements
+from fem.elements.registry import ELEMENTS, create_element, element_info, elements_by_category, list_elements
 
 __all__ = [
     "DofLayout",
@@ -132,4 +132,6 @@ __all__ = [
     "ELEMENTS",
     "create_element",
     "list_elements",
+    "elements_by_category",
+    "element_info",
 ]

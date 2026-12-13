@@ -374,3 +374,100 @@ def test_3d_tet_exact_poisson_and_volume():
     # Exact K[1,1] = h / 6, exact sum(b) = h^3 / 6
     assert abs(K[1, 1] - h / 6.0) < 1e-14
     assert abs(b.sum() - (h**3) / 6.0) < 1e-14
+
+
+def test_elements_by_category_and_element_info():
+    """Verify full category overview, multi-property filters, nested grouping, details, and validation."""
+    from fem import element_info, elements_by_category
+
+    all_names = set(list_elements())
+    overview = elements_by_category()
+    assert isinstance(overview, dict)
+    for cat in (
+        "cell_type",
+        "dim",
+        "continuity",
+        "conforming",
+        "continuous",
+        "macro",
+        "macro_mode",
+        "curved",
+        "curved_companion",
+        "h2_compatible",
+        "ultra_weak_test",
+        "cartesian_rect_only",
+        "max_supported_deriv",
+        "degree",
+    ):
+        assert cat in overview
+        if cat != "macro_mode":
+            union_cat = {el for group in overview[cat].values() for el in group}
+            assert union_cat == all_names, f"Category '{cat}' did not partition all registered elements."
+
+    # Cell types & aliases
+    assert elements_by_category(cell_type="tet") == ["P1_3D"]
+    assert elements_by_category(cell_type="triangular") == elements_by_category(cell_type="triangle")
+    assert elements_by_category(cell_type="quadrilateral") == elements_by_category(cell_type="quad")
+
+    # Continuity, conforming, continuous/discontinuous
+    assert set(elements_by_category(nonconforming=True)) == {"CR", "RannacherTurek", "Morley", "Zienkiewicz"}
+    assert set(elements_by_category(discontinuous=True)) == set(elements_by_category(continuous=False))
+    assert set(elements_by_category(continuity="DG")) == set(elements_by_category(discontinuous=True))
+    assert "Argyris" in elements_by_category(cell_type="tri", continuity="C1", conforming=True)
+    assert "Morley" in elements_by_category(cell_type="tri", h2_compatible=True, nonconforming=True)
+    assert "Morley" not in elements_by_category(ultra_weak_test=True)
+    assert "Argyris" in elements_by_category(ultra_weak_test=True)
+
+    # Macro & curved companions
+    assert set(elements_by_category(cell_type="quad", continuity="C2", macro=True)) == {"C2FVS", "KVQ7", "CurvedKVQ7"}
+    assert set(elements_by_category(cell_type="tri", continuity="C1", curved_companion=True)) == {
+        "CurvedArgyrisP3",
+        "CurvedArgyrisP5",
+        "CurvedBellP3",
+        "CurvedBellP5",
+    }
+    assert set(elements_by_category(continuity="C2", curved_companion=True, curved_degree=5)) == {
+        "CurvedZenisekP5",
+        "CurvedC2Q60",
+        "CurvedC2Q72",
+        "CurvedKVQ7",
+        "CurvedKVQ9",
+    }
+    assert set(elements_by_category(cartesian_rect_only=True)) == {"BicubicHermite", "BiquinticHermite", "FBQ6"}
+    assert set(elements_by_category(axis_aligned_only=True)) == {"BicubicHermite", "BiquinticHermite", "FBQ6"}
+    assert set(elements_by_category(group_by="axis_aligned")["axis_aligned_only"]) == {
+        "BicubicHermite",
+        "BiquinticHermite",
+        "FBQ6",
+    }
+    assert element_info("BicubicHermite")["axis_aligned_only"] is True
+    assert element_info("BSQ5")["axis_aligned_only"] is False
+
+    # Nested group_by & details=True
+    nested = elements_by_category(h2_compatible=True, group_by=("cell_type", "continuity"))
+    assert "Argyris" in nested["triangle"]["C1"]
+    assert "Zenisek" in nested["triangle"]["C2"]
+    assert "BSQ5" in nested["quad"]["C1"]
+    assert "C2Q60" in nested["quad"]["C2"]
+
+    det = elements_by_category(cell_type="quad", continuity="C2", macro=True, details=True)
+    assert isinstance(det, dict) and det["CurvedKVQ7"]["macro_mode"] == "quad_grid_2"
+    assert det["CurvedKVQ7"]["straight_companion"] == "KVQ7"
+
+    # element_info on registered name, alias, arbitrary-degree Lagrange, and FiniteElement instance
+    info_p4 = element_info("P4")
+    assert info_p4["cell_type"] == "triangle" and info_p4["degree"] == 4 and info_p4["continuity"] == "C0"
+    assert element_info("BCIZ")["name"] == "Zienkiewicz"
+    assert element_info(create_element("DG_Q2"))["discontinuous"] is True
+
+    # Validation errors
+    with pytest.raises(ValueError, match="Unknown cell_type"):
+        elements_by_category(cell_type="hex")
+    with pytest.raises(ValueError, match="Unknown continuity"):
+        elements_by_category(continuity="C9")
+    with pytest.raises(ValueError, match="Unknown group_by"):
+        elements_by_category(group_by="invalid_key")
+    with pytest.raises(ValueError, match="Conflicting filters"):
+        elements_by_category(continuous=True, discontinuous=True)
+    with pytest.raises(ValueError, match="Conflicting filters"):
+        elements_by_category(conforming=True, nonconforming=True)

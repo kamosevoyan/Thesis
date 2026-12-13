@@ -19,7 +19,7 @@ from fem.bc import (
     RobinBC,
     SimplySupportedBC,
 )
-from fem.elements import create_element, list_elements
+from fem.elements import create_element, element_info, elements_by_category, list_elements
 from fem.forms import (
     AdvectionDiffusionForm,
     BendingMomentLinearForm,
@@ -89,6 +89,8 @@ from fem.transforms import (
 __all__ = [
     "create_element",
     "list_elements",
+    "elements_by_category",
+    "element_info",
     "CellGroup",
     "FunctionSpace",
     "BoundaryCurve",

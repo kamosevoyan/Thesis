@@ -22,6 +22,22 @@ def _validate_gmsh_order(order: int) -> int:
     return ord_i
 
 
+def _generate_gmsh_2d_mesh(gmsh, recombine: bool) -> None:
+    """Generate a 2D Gmsh mesh, falling back to all-quad subdivision if Blossom full-quad cannot bisect a 1D curve."""
+    if not recombine:
+        gmsh.model.mesh.generate(2)
+        return
+    try:
+        gmsh.model.mesh.generate(2)
+    except Exception as exc:
+        if "cannot be divided by 2" not in str(exc):
+            raise
+        gmsh.model.mesh.clear()
+        gmsh.option.setNumber("Mesh.RecombinationAlgorithm", 1)
+        gmsh.option.setNumber("Mesh.SubdivisionAlgorithm", 1)
+        gmsh.model.mesh.generate(2)
+
+
 def _apply_gmsh_high_order(gmsh, order: int, cell_type: str) -> None:
     """Elevate an active Gmsh mesh to geometric `order > 1` with fast high-order curving optimization."""
     if order <= 1:
@@ -1042,7 +1058,7 @@ def gmsh_disk(
             }
             surf_group = gmsh.model.addPhysicalGroup(2, [plane], name="surface")
 
-        gmsh.model.mesh.generate(2)
+        _generate_gmsh_2d_mesh(gmsh, use_recombine)
         _apply_gmsh_high_order(gmsh, order, "quad" if use_recombine else "triangle")
 
         mesh = _extract_gmsh_2d_mesh(curve_groups, surf_group, order=order, recombine=use_recombine)
@@ -1193,7 +1209,7 @@ def gmsh_disk_quad(
             }
             surf_group = gmsh.model.addPhysicalGroup(2, [plane], name="surface")
 
-        gmsh.model.mesh.generate(2)
+        _generate_gmsh_2d_mesh(gmsh, True)
         _apply_gmsh_high_order(gmsh, order, "quad")
 
         return _extract_gmsh_2d_mesh(curve_groups, surf_group, order=order, recombine=True)
@@ -1240,7 +1256,7 @@ def gmsh_rectangle(
             for tag, c_ids in embed_curve_tags.items():
                 curve_groups[tag] = gmsh.model.addPhysicalGroup(1, c_ids, name=tag)
             surf_group = gmsh.model.addPhysicalGroup(2, surfs, name="surface")
-            gmsh.model.mesh.generate(2)
+            _generate_gmsh_2d_mesh(gmsh, use_recombine)
             _apply_gmsh_high_order(gmsh, order, "quad" if use_recombine else "triangle")
             mesh = _extract_gmsh_2d_mesh(curve_groups, surf_group, order=order, recombine=use_recombine)
             if use_split:
@@ -1322,7 +1338,7 @@ def gmsh_rectangle(
         }
         surf_group = gmsh.model.addPhysicalGroup(2, [plane], name="surface")
 
-        gmsh.model.mesh.generate(2)
+        _generate_gmsh_2d_mesh(gmsh, use_recombine)
         _apply_gmsh_high_order(gmsh, order, "quad" if use_recombine else "triangle")
         mesh = _extract_gmsh_2d_mesh(curve_groups, surf_group, order=order, recombine=use_recombine)
         if use_split:
@@ -1361,7 +1377,7 @@ def gmsh_lshape(mesh_size: float = 0.15, recombine: bool = False, to_quads: bool
 
         curve_groups = {"outer": gmsh.model.addPhysicalGroup(1, lines, name="outer")}
         surf_group = gmsh.model.addPhysicalGroup(2, [plane], name="surface")
-        gmsh.model.mesh.generate(2)
+        _generate_gmsh_2d_mesh(gmsh, use_recombine)
         _apply_gmsh_high_order(gmsh, order, "quad" if use_recombine else "triangle")
         mesh = _extract_gmsh_2d_mesh(curve_groups, surf_group, order=order, recombine=use_recombine)
         if use_split:
@@ -1507,7 +1523,7 @@ def gmsh_ellipse(
 
             curve_groups = {"outer": gmsh.model.addPhysicalGroup(1, all_arcs, name="outer")}
             surf_group = gmsh.model.addPhysicalGroup(2, [plane], name="surface")
-        gmsh.model.mesh.generate(2)
+        _generate_gmsh_2d_mesh(gmsh, use_recombine)
         _apply_gmsh_high_order(gmsh, order, "quad" if use_recombine else "triangle")
         mesh = _extract_gmsh_2d_mesh(curve_groups, surf_group, order=order, recombine=use_recombine)
         if use_split:

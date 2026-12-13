@@ -2,6 +2,7 @@
 
 from fem.assembly import assemble_matrix, assemble_system, assemble_vector
 from fem.bc import (
+    AbsorbingBC,
     BendingMomentBC,
     BoundaryCondition,
     ClampedBC,
@@ -18,7 +19,7 @@ from fem.bc import (
     RobinBC,
     SimplySupportedBC,
 )
-from fem.elements import create_element, list_elements
+from fem.elements import create_element, element_info, elements_by_category, list_elements
 from fem.forms import (
     AdvectionDiffusionForm,
     BendingMomentLinearForm,
@@ -61,7 +62,18 @@ from fem.solvers import (
     static_condense_system,
 )
 from fem.space import CellGroup, FunctionSpace
-from fem.time import HeatEquation, ParabolicProblem, TimeDependentResult, lump_mass_matrix, project_l2, solve_parabolic
+from fem.time import (
+    HeatEquation,
+    HyperbolicProblem,
+    ParabolicProblem,
+    TimeDependentResult,
+    WaveEquation,
+    estimate_cfl_dt,
+    lump_mass_matrix,
+    project_l2,
+    solve_hyperbolic,
+    solve_parabolic,
+)
 from fem.transforms import (
     AffineMap,
     BernadouCurvedMap,
@@ -77,6 +89,8 @@ from fem.transforms import (
 __all__ = [
     "create_element",
     "list_elements",
+    "elements_by_category",
+    "element_info",
     "CellGroup",
     "FunctionSpace",
     "BoundaryCurve",
@@ -109,6 +123,7 @@ __all__ = [
     "UltraWeakBiharmonicForm",
     "VeryWeakPoissonForm",
     "VeryWeakBiharmonicForm",
+    "AbsorbingBC",
     "DirichletBC",
     "LagrangeMultiplierDirichletBC",
     "PoissonHermiteBC",
@@ -133,6 +148,10 @@ __all__ = [
     "ParabolicProblem",
     "HeatEquation",
     "solve_parabolic",
+    "HyperbolicProblem",
+    "WaveEquation",
+    "solve_hyperbolic",
+    "estimate_cfl_dt",
     "project_l2",
     "lump_mass_matrix",
     "evaluate_solution",

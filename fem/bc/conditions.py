@@ -8,7 +8,7 @@ import numpy as np
 from scipy.sparse import bmat, csc_matrix, diags, lil_matrix
 from scipy.spatial import cKDTree
 
-from fem.forms.boundary import iter_boundary_facets
+from fem.forms.boundary import iter_boundary_facets, validate_exterior_facet_tag
 from fem.forms.linear import (
     DirichletLinearForm,
     NeumannLinearForm,
@@ -1427,6 +1427,7 @@ class NeumannBC(BoundaryCondition):
         direction: Sequence[float] | str | None = None,
         normalize_direction: bool = False,
     ) -> None:
+        validate_exterior_facet_tag(space.mesh, tag, context="NeumannBC")
         self.space = space
         self.value = value
         self.tag = tag
@@ -1470,7 +1471,7 @@ class BendingMomentBC(BoundaryCondition):
 
     def __init__(self, space, value: ScalarOrFn = 0.0, tag: str = "boundary", quad_order: int | None = None) -> None:
         _validate_plate_bc_space(space, "BendingMomentBC")
-        _validate_bc_tag(space, tag, "BendingMomentBC")
+        validate_exterior_facet_tag(space.mesh, tag, context="BendingMomentBC")
         if quad_order is not None:
             quad_order = validate_quad_order(quad_order, min_order=1, context="BendingMomentBC")
         self.space = space
@@ -1511,6 +1512,7 @@ class RobinBC(BoundaryCondition):
         tag: str = "boundary",
         quad_order: int | None = None,
     ) -> None:
+        validate_exterior_facet_tag(space.mesh, tag, context="RobinBC")
         self.space = space
         self.alpha = alpha
         self.value = value
@@ -1586,7 +1588,7 @@ class AbsorbingBC(BoundaryCondition):
         tag: str = "boundary",
         quad_order: int | None = None,
     ) -> None:
-        _validate_bc_tag(space, tag, "AbsorbingBC")
+        validate_exterior_facet_tag(space.mesh, tag, context="AbsorbingBC")
         if quad_order is not None:
             quad_order = validate_quad_order(quad_order, min_order=1, context="AbsorbingBC")
         if coeff is not None and not callable(coeff) and float(coeff) < 0.0:
@@ -1673,6 +1675,7 @@ class NitscheDirichletBC(BoundaryCondition):
         direction: Sequence[float] | str | None = None,
         normalize_direction: bool = False,
     ) -> None:
+        validate_exterior_facet_tag(space.mesh, tag, context="NitscheDirichletBC")
         self.space = space
         self.value = value
         self.tag = tag
@@ -1773,6 +1776,7 @@ class PenaltyDirichletBC(BoundaryCondition):
         direction: Sequence[float] | str | None = None,
         normalize_direction: bool = False,
     ) -> None:
+        validate_exterior_facet_tag(space.mesh, tag, context="PenaltyDirichletBC")
         self.space = space
         self.value = value
         self.tag = tag
@@ -1859,6 +1863,7 @@ class LagrangeMultiplierDirichletBC(BoundaryCondition):
     ) -> None:
         if space.mesh.dim != 2:
             raise NotImplementedError("LagrangeMultiplierDirichletBC currently supports 2D meshes.")
+        validate_exterior_facet_tag(space.mesh, tag, context="LagrangeMultiplierDirichletBC")
         self.space = space
         self.value = value
         self.tag = tag
@@ -1991,7 +1996,7 @@ class NitscheNormalSlopeBC(BoundaryCondition):
         if space.mesh.dim != 2:
             raise NotImplementedError("NitscheNormalSlopeBC supports 2D meshes only.")
         _validate_plate_bc_space(space, "NitscheNormalSlopeBC")
-        _validate_bc_tag(space, tag, "NitscheNormalSlopeBC")
+        validate_exterior_facet_tag(space.mesh, tag, context="NitscheNormalSlopeBC")
         if quad_order is not None:
             quad_order = validate_quad_order(quad_order, min_order=1, context="NitscheNormalSlopeBC")
         if float(penalty) <= 0.0:
@@ -2074,7 +2079,7 @@ class PlateRobinBC(BoundaryCondition):
         quad_order: int | None = None,
     ) -> None:
         _validate_plate_bc_space(space, "PlateRobinBC")
-        _validate_bc_tag(space, tag, "PlateRobinBC")
+        validate_exterior_facet_tag(space.mesh, tag, context="PlateRobinBC")
         if quad_order is not None:
             quad_order = validate_quad_order(quad_order, min_order=1, context="PlateRobinBC")
         self.space = space

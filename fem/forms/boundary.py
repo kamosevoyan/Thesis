@@ -28,13 +28,33 @@ class BoundaryFacetBatch:
     cell_dofs: np.ndarray
 
 
+def validate_exterior_facet_tag(mesh, tag: str, context: str = "Boundary integral / weak BC") -> None:
+    """Validate that `tag` exists on `mesh` and is not an interior-only (non-boundary) facet tag."""
+    if tag not in mesh.facet_tags:
+        raise KeyError(f"Unknown boundary tag '{tag}'. Available: {list(mesh.facet_tags)}")
+    tag_mask = mesh.facet_tags[tag]
+    if not np.any(tag_mask):
+        return
+    is_ext = mesh.is_boundary_edge if mesh.dim == 2 else mesh.is_boundary_face
+    if not np.any(tag_mask & is_ext):
+        kind_word = "edges" if mesh.dim == 2 else "faces"
+        n_int = int(np.sum(tag_mask))
+        raise ValueError(
+            f"{context}: facet tag '{tag}' contains only interior (non-boundary) {kind_word} "
+            f"({n_int} interior, 0 exterior boundary), so exterior boundary integrals / weak BCs "
+            f"cannot be applied on it. For physical walls or obstacles (including DG/Nitsche/Neumann/"
+            f"Robin/Absorbing BCs), cut them out of the domain with `obstacles=...` so their facets "
+            f"are true exterior boundaries, or use `DGInterfaceJumpLinearForm` / `CurveSourceLinearForm` "
+            f"for interior curves."
+        )
+
+
 def iter_boundary_facets(
     space, tag: str = "boundary", max_deriv: int = 0, quad_order: int | None = None
 ) -> Iterator[BoundaryFacetBatch]:
     """Yield vectorized BoundaryFacetBatch objects grouped by (CellGroup, local_facet) for `tag`."""
     mesh = space.mesh
-    if tag not in mesh.facet_tags:
-        raise KeyError(f"Unknown boundary tag '{tag}'. Available: {list(mesh.facet_tags)}")
+    validate_exterior_facet_tag(mesh, tag, context="iter_boundary_facets")
     if max_deriv < 0 or max_deriv > 3:
         raise ValueError(f"iter_boundary_facets max_deriv must be in 0..3, got {max_deriv}.")
     if quad_order is not None:

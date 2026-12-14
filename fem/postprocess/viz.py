@@ -756,6 +756,16 @@ def plot_solution_plotly(
     if isinstance(aspect, dict):
         scene_cfg["aspectmode"] = "manual"
         scene_cfg["aspectratio"] = dict(aspect)
+    elif aspect == "xy":
+        if not eff_sep_el:
+            dx = max(float(np.max(px) - np.min(px)), 1e-12)
+            dy = max(float(np.max(py) - np.min(py)), 1e-12)
+        else:
+            dx = max(float(np.max(phys_pts[..., 0]) - np.min(phys_pts[..., 0])), 1e-12)
+            dy = max(float(np.max(phys_pts[..., 1]) - np.min(phys_pts[..., 1])), 1e-12)
+        xy_scale = max(dx, dy)
+        scene_cfg["aspectmode"] = "manual"
+        scene_cfg["aspectratio"] = {"x": dx / xy_scale, "y": dy / xy_scale, "z": 0.55}
     else:
         scene_cfg["aspectmode"] = aspect
     fig = go.Figure(data=traces)
@@ -1258,16 +1268,31 @@ def plot_time_series_plotly(
     max_frames: int = 60,
     frame_duration_ms: int = 80,
     fixed_range: bool = True,
-    aspect: str | dict[str, float] = "cube",
+    z_range: tuple[float, float] | None = None,
+    aspect: str | dict[str, float] = "xy",
     projection: str = "orthographic",
 ):
-    """Create an interactive Plotly 3D Mesh3d animation with Play/Pause buttons and a time slider."""
+    """Create an interactive Plotly 3D Mesh3d animation with Play/Pause buttons and a time slider.
+
+    Parameters
+    ----------
+    aspect : str or dict, default ``"xy"``
+        3D scene aspect mode. ``"xy"`` (default) keeps ``x`` and ``y`` strictly proportional to
+        the physical domain dimensions with a fixed readable ``z`` height, locked via
+        ``aspectmode="manual"`` to prevent frame-to-frame box jiggling. Also accepts ``"data"``,
+        ``"cube"``, ``"auto"``, or an explicit ``{"x": ..., "y": ..., "z": ...}`` ratio dict.
+    z_range : (float, float), optional
+        Optional explicit ``(z_min, z_max)`` range applied to both the z-axis and colorscale.
+    """
     import plotly.graph_objects as go
 
     if projection not in ("orthographic", "perspective"):
         raise ValueError(f"Unknown projection '{projection}'. Expected 'orthographic' or 'perspective'.")
     if isinstance(max_frames, bool) or not isinstance(max_frames, (int, np.integer)) or int(max_frames) < 1:
         raise ValueError(f"max_frames must be an integer >= 1, got {max_frames!r}.")
+    if z_range is not None:
+        if not isinstance(z_range, (tuple, list)) or len(z_range) != 2 or float(z_range[1]) <= float(z_range[0]):
+            raise ValueError(f"z_range must be a 2-tuple (z_min, z_max) with z_max > z_min, got {z_range!r}.")
 
     n_total = len(result.times)
     if n_total <= int(max_frames):
@@ -1280,16 +1305,25 @@ def plot_time_series_plotly(
     )
     frame_times = result.times[frame_idx]
 
-    z_min = float(np.min(pz_frames))
-    z_max = float(np.max(pz_frames))
-    if abs(z_max - z_min) <= 1e-14:
-        pad = 0.5 if z_min == 0.0 else 0.1 * abs(z_min)
-        z_lo, z_hi = z_min - pad, z_max + pad
+    if z_range is not None:
+        z_lo, z_hi = float(z_range[0]), float(z_range[1])
+        use_fixed_z = True
     else:
-        z_lo, z_hi = z_min, z_max
+        z_min = float(np.min(pz_frames))
+        z_max = float(np.max(pz_frames))
+        if abs(z_max - z_min) <= 1e-14:
+            pad = 0.5 if z_min == 0.0 else 0.1 * abs(z_min)
+            z_lo, z_hi = z_min - pad, z_max + pad
+        else:
+            pad = 0.02 * (z_max - z_min)
+            z_lo, z_hi = z_min - pad, z_max + pad
+        use_fixed_z = bool(fixed_range)
 
     x_lo, x_hi = float(np.min(px)), float(np.max(px))
     y_lo, y_hi = float(np.min(py)), float(np.max(py))
+    dx = max(x_hi - x_lo, 1e-12)
+    dy = max(y_hi - y_lo, 1e-12)
+    dz = max(z_hi - z_lo, 1e-12)
 
     mesh_kw: dict = dict(
         x=px,
@@ -1302,13 +1336,30 @@ def plot_time_series_plotly(
         lighting=dict(ambient=0.55, diffuse=0.75, specular=0.2, roughness=0.6),
         colorbar=dict(title=comp_label),
     )
-    if fixed_range:
+    frame_color_kw: dict = {}
+    if use_fixed_z:
         mesh_kw["cauto"] = False
         mesh_kw["cmin"] = z_lo
         mesh_kw["cmax"] = z_hi
+        frame_color_kw = dict(cauto=False, cmin=z_lo, cmax=z_hi)
 
     z0 = pz_frames[:, 0]
-    fig = go.Figure(data=[go.Mesh3d(z=z0, intensity=z0, **mesh_kw)])
+    traces: list = [go.Mesh3d(z=z0, intensity=z0, **mesh_kw)]
+    if use_fixed_z:
+        # Static invisible corner anchor locks Plotly gl3d's internal dataBounds across all frames
+        # (prevents camera/box/axis jiggling when frame z-extents vary, e.g. starting from u0 = 0).
+        traces.append(
+            go.Scatter3d(
+                x=[x_lo, x_hi],
+                y=[y_lo, y_hi],
+                z=[z_lo, z_hi],
+                mode="markers",
+                marker=dict(size=0.001, opacity=0.0),
+                hoverinfo="skip",
+                showlegend=False,
+            )
+        )
+    fig = go.Figure(data=traces)
 
     frames = []
     slider_steps = []
@@ -1318,7 +1369,7 @@ def plot_time_series_plotly(
         frames.append(
             go.Frame(
                 name=fname,
-                data=[go.Mesh3d(z=zf, intensity=zf)],
+                data=[go.Mesh3d(z=zf, intensity=zf, **frame_color_kw)],
                 traces=[0],
                 layout=go.Layout(title_text=f"{title} (t = {tv:.4g})"),
             )
@@ -1338,13 +1389,21 @@ def plot_time_series_plotly(
     scene_cfg: dict = dict(
         xaxis=dict(title="x", range=[x_lo, x_hi], autorange=False),
         yaxis=dict(title="y", range=[y_lo, y_hi], autorange=False),
-        zaxis=dict(title=comp_label, range=[z_lo, z_hi], autorange=False) if fixed_range else dict(title=comp_label),
+        zaxis=dict(title=comp_label, range=[z_lo, z_hi], autorange=False) if use_fixed_z else dict(title=comp_label),
         camera=dict(projection=dict(type=projection)),
         uirevision="time_series",
     )
     if isinstance(aspect, dict):
         scene_cfg["aspectmode"] = "manual"
-        scene_cfg["aspectratio"] = aspect
+        scene_cfg["aspectratio"] = dict(aspect)
+    elif aspect == "xy" or (aspect == "auto" and use_fixed_z):
+        xy_scale = max(dx, dy)
+        scene_cfg["aspectmode"] = "manual"
+        scene_cfg["aspectratio"] = {"x": dx / xy_scale, "y": dy / xy_scale, "z": 0.55}
+    elif aspect == "data" and use_fixed_z:
+        d_scale = max(dx, dy, dz)
+        scene_cfg["aspectmode"] = "manual"
+        scene_cfg["aspectratio"] = {"x": dx / d_scale, "y": dy / d_scale, "z": dz / d_scale}
     else:
         scene_cfg["aspectmode"] = aspect
 

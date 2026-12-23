@@ -279,7 +279,13 @@ def test_dg_double_slit_diffraction_blocks_wall_and_forms_young_fringes():
 
     omega = 35.0
     wavelength = 2.0 * np.pi / omega
-    wave_drive = lambda x, y, t: 0.1 * (np.tanh(12.0 * t) ** 2) * np.sin(omega * t)
+    amp = 0.1
+    ramp = 12.0
+
+    def wave_drive_dt(x, y, t):
+        th = np.tanh(ramp * t)
+        sech2 = 1.0 - th * th
+        return amp * (2.0 * ramp * th * sech2 * np.sin(omega * t) + (th * th) * omega * np.cos(omega * t))
 
     x_screen = 1.8
     L = x_screen - x_wall
@@ -293,7 +299,7 @@ def test_dg_double_slit_diffraction_blocks_wall_and_forms_young_fringes():
     for el_name in ("DG_P1", "DG_P2"):
         V = FunctionSpace(mesh, create_element(el_name))
         bcs = [
-            DirichletBC(V, wave_drive, tag="left"),
+            AbsorbingBC(V, value=lambda x, y, t: 2.0 * wave_drive_dt(x, y, t), tag="left"),
             DirichletBC(V, 0.0, tag="wall"),
             AbsorbingBC(V, tag="right"),
             AbsorbingBC(V, tag="top"),
@@ -303,6 +309,9 @@ def test_dg_double_slit_diffraction_blocks_wall_and_forms_young_fringes():
             u0=0.0, v0=0.0, t_span=(0.0, 2.6), n_steps=160, save_every=2, method="newmark", backend="scipy"
         )
         steady = res.times[res.times >= 1.8]
+
+        # 0. Transparent left source keeps cavity amplitude bounded (~2 * amp, no Fabry-Perot blow-up)
+        assert float(np.max(np.abs(res.solutions))) < 0.30
 
         # 1. Verify strong wall blocking: shadow amplitude behind the barrier is << incident amplitude
         inc = res.evaluate_at_points([[0.35, 0.5]], times=steady)["values"]

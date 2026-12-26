@@ -1196,6 +1196,14 @@ def eval_boundary_delta_match(
             t_hat = dx_ds0 / np.linalg.norm(dx_ds0)
             n_cand = np.array([t_hat[1], -t_hat[0]], dtype=np.float64)
             n0 = n_cand if float(np.dot(n_cand, mesh.facet_outward_normals[facet_id])) >= 0.0 else -n_cand
+        elif mesh.dim == 3 and not grp.is_affine:
+            a_v, b_v, c_v = mesh.ref_cell.local_faces[lf]
+            dxi_dr = mesh.ref_cell.vertices[b_v] - mesh.ref_cell.vertices[a_v]
+            dxi_ds = mesh.ref_cell.vertices[c_v] - mesh.ref_cell.vertices[a_v]
+            geom0 = space.geometry_map.evaluate(mesh, ref_cell[None, :], np.array([cid], dtype=np.int64))
+            cross0 = np.cross(geom0.J[0, 0] @ dxi_dr, geom0.J[0, 0] @ dxi_ds)
+            n_cand = cross0 / np.linalg.norm(cross0)
+            n0 = n_cand if float(np.dot(n_cand, mesh.facet_outward_normals[facet_id])) >= 0.0 else -n_cand
         else:
             n0 = mesh.facet_outward_normals[facet_id].astype(np.float64, copy=False)
     else:

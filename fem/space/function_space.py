@@ -50,6 +50,7 @@ class FunctionSpace:
         self.mesh = mesh
         self.element = element
         self.geometry_map = geometry_map or self._default_geometry_map(mesh, element)
+        self._locator_cache: dict[float, object] = {}
         self._validate_geometry_compatibility()
         self._build_dofmap()
 
@@ -504,122 +505,27 @@ class FunctionSpace:
             out /= s
         return out
 
+    def locate_points(self, points: np.ndarray | list | tuple, tol: float = 1e-9) -> list[list[tuple[int, np.ndarray]]]:
+        """Batch-locate physical points `(N, dim)` or `(dim,)` using a cached bounding-box locator."""
+        pts = np.asarray(points, dtype=np.float64)
+        if pts.ndim == 1:
+            pts = pts[None, :]
+        if pts.ndim != 2 or pts.shape[1] != self.mesh.dim:
+            raise ValueError(f"Expected points of shape ({self.mesh.dim},) or (N, {self.mesh.dim}), got {pts.shape}.")
+        tol_f = float(tol)
+        if tol_f <= 0.0:
+            raise ValueError(f"tol must be > 0, got {tol}.")
+        locator = self._locator_cache.get(tol_f)
+        if locator is None:
+            from fem.forms.curve_source import _BatchPointLocator
+
+            locator = _BatchPointLocator(self, tol=tol_f)
+            self._locator_cache[tol_f] = locator
+        return locator.locate_many(pts)
+
     def locate_point(self, point: np.ndarray | list | tuple, tol: float = 1e-9) -> list[tuple[int, np.ndarray]]:
         """Return all `(cell_id, ref_pt)` pairs containing physical `point` within `tol`."""
-        mesh = self.mesh
         x_pt = np.asarray(point, dtype=np.float64).ravel()
-        if len(x_pt) != mesh.dim:
-            raise ValueError(f"Expected a {mesh.dim}D point, got shape {np.asarray(point).shape}.")
-
-        matches: list[tuple[int, np.ndarray]] = []
-        if mesh.cell_type == "triangle" and self.geometry_map.is_affine:
-            X = mesh.points[mesh.cells]
-            e1 = X[:, 1] - X[:, 0]
-            e2 = X[:, 2] - X[:, 0]
-            rhs = x_pt[None, :] - X[:, 0]
-            det = e1[:, 0] * e2[:, 1] - e1[:, 1] * e2[:, 0]
-            xi = (rhs[:, 0] * e2[:, 1] - rhs[:, 1] * e2[:, 0]) / det
-            eta = (e1[:, 0] * rhs[:, 1] - e1[:, 1] * rhs[:, 0]) / det
-            l0 = 1.0 - xi - eta
-            inside = np.where((xi >= -tol) & (eta >= -tol) & (l0 >= -tol))[0]
-            for cid in inside:
-                ref = self._clamp_ref_point("triangle", np.array([xi[cid], eta[cid]], dtype=np.float64))
-                matches.append((int(cid), ref))
-            return matches
-
-        if mesh.cell_type == "tetra" and self.geometry_map.is_affine:
-            X = mesh.points[mesh.cells]
-            J = np.stack([X[:, 1] - X[:, 0], X[:, 2] - X[:, 0], X[:, 3] - X[:, 0]], axis=-1)
-            ref_all = np.linalg.solve(J, (x_pt[None, :] - X[:, 0])[..., None])[..., 0]
-            l0 = 1.0 - np.sum(ref_all, axis=1)
-            inside = np.where(
-                (ref_all[:, 0] >= -tol) & (ref_all[:, 1] >= -tol) & (ref_all[:, 2] >= -tol) & (l0 >= -tol)
-            )[0]
-            for cid in inside:
-                matches.append((int(cid), self._clamp_ref_point("tetra", ref_all[cid])))
-            return matches
-
-        if mesh.cell_type == "quad" and isinstance(self.geometry_map, FVSDiagonalMap):
-            X = mesh.points[mesh.cells]  # (N_c, 4, 2)
-            O, _, _ = quad_diagonal_intersections(mesh.points, mesh.cells)
-            ref_verts = mesh.ref_cell.vertices
-            ref_center = np.array([0.5, 0.5], dtype=np.float64)
-            found_cells: set[int] = set()
-            for m in range(4):
-                va = X[:, m]
-                vb = X[:, (m + 1) % 4]
-                e1 = vb - va
-                e2 = O - va
-                rhs = x_pt[None, :] - va
-                det = e1[:, 0] * e2[:, 1] - e1[:, 1] * e2[:, 0]
-                l1 = (rhs[:, 0] * e2[:, 1] - rhs[:, 1] * e2[:, 0]) / det
-                l2 = (e1[:, 0] * rhs[:, 1] - e1[:, 1] * rhs[:, 0]) / det
-                l0 = 1.0 - l1 - l2
-                inside = np.where((l0 >= -tol) & (l1 >= -tol) & (l2 >= -tol))[0]
-                for cid in inside:
-                    cid_i = int(cid)
-                    if cid_i in found_cells:
-                        continue
-                    found_cells.add(cid_i)
-                    ref = l0[cid] * ref_verts[m] + l1[cid] * ref_verts[(m + 1) % 4] + l2[cid] * ref_center
-                    matches.append((cid_i, self._clamp_ref_point("quad", ref)))
-            return matches
-
-        if mesh.geo_cells is not None:
-            ctrl = mesh.points[mesh.geo_cells]
-        elif (not self.geometry_map.is_affine) and (mesh.cell_type == "triangle"):
-            sample_ref = np.array(
-                [[0.0, 0.0], [1.0, 0.0], [0.0, 1.0], [0.5, 0.5], [0.0, 0.5], [0.5, 0.0]], dtype=np.float64
-            )
-            ctrl = self.geometry_map.evaluate(mesh, sample_ref).phys_pts
-        else:
-            ctrl = mesh.points[mesh.cells]
-        bb_min = ctrl.min(axis=1)
-        bb_max = ctrl.max(axis=1)
-        diag = np.linalg.norm(bb_max - bb_min, axis=1)
-        pad = np.maximum(max(1e-4, 10.0 * tol), 0.15 * diag)
-        cand_mask = np.all((x_pt[None, :] >= bb_min - pad[:, None]) & (x_pt[None, :] <= bb_max + pad[:, None]), axis=1)
-        cand_ids = np.where(cand_mask)[0]
-
-        ref_init = (
-            np.array([0.5, 0.5], dtype=np.float64)
-            if mesh.cell_type == "quad"
-            else (
-                np.array([0.25, 0.25, 0.25], dtype=np.float64)
-                if mesh.cell_type == "tetra"
-                else np.array([1.0 / 3.0, 1.0 / 3.0], dtype=np.float64)
-            )
-        )
-        phys_tol = max(1e-7, 10.0 * tol)
-        for cid in cand_ids:
-            ref = ref_init.copy()
-            c_arr = np.array([cid], dtype=np.int64)
-            ok = True
-            for _ in range(15):
-                geom = self.geometry_map.evaluate(mesh, ref[None, :], c_arr)
-                res = x_pt - geom.phys_pts[0, 0]
-                if float(np.linalg.norm(res)) < 1e-13:
-                    break
-                try:
-                    step = np.linalg.solve(geom.J[0, 0], res)
-                except np.linalg.LinAlgError:
-                    ok = False
-                    break
-                ref = ref + step
-                if not np.all(np.isfinite(ref)) or float(np.linalg.norm(ref)) > 10.0:
-                    ok = False
-                    break
-            if not ok:
-                continue
-            geom = self.geometry_map.evaluate(mesh, ref[None, :], c_arr)
-            if float(np.linalg.norm(x_pt - geom.phys_pts[0, 0])) > phys_tol:
-                continue
-            if mesh.cell_type == "quad":
-                is_in = (-tol <= ref[0] <= 1.0 + tol) and (-tol <= ref[1] <= 1.0 + tol)
-            elif mesh.cell_type == "tetra":
-                is_in = (ref[0] >= -tol) and (ref[1] >= -tol) and (ref[2] >= -tol) and (1.0 - np.sum(ref) >= -tol)
-            else:
-                is_in = (ref[0] >= -tol) and (ref[1] >= -tol) and (1.0 - ref[0] - ref[1] >= -tol)
-            if is_in:
-                matches.append((int(cid), self._clamp_ref_point(mesh.cell_type, ref)))
-        return matches
+        if len(x_pt) != self.mesh.dim:
+            raise ValueError(f"Expected a {self.mesh.dim}D point, got shape {np.asarray(point).shape}.")
+        return self.locate_points(x_pt[None, :], tol=tol)[0]

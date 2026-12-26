@@ -447,6 +447,46 @@ def _can_use_strong_tangential(space, tag: str) -> bool:
     return n_corners < len(vert_to_edges)
 
 
+def _eval_dirichlet_bc_dofs(space, value: ScalarOrFn, bc_dofs: np.ndarray, quad_order: int | None = None) -> np.ndarray:
+    """Evaluate strong Dirichlet DOF values (exact edge averages for RannacherTurek mean variant)."""
+    if len(bc_dofs) == 0:
+        return np.zeros(0, dtype=np.float64)
+    el = space.element
+    if getattr(el, "name", "") == "RannacherTurek" and getattr(el, "variant", "midpoint") == "mean":
+        if not callable(value):
+            return np.full(len(bc_dofs), float(value), dtype=np.float64)
+        from fem.reference.quadrature import gauss_legendre_1d
+
+        mesh = space.mesh
+        q1d = gauss_legendre_1d(quad_order if quad_order is not None else 6)
+        s = q1d.points[:, 0]
+        w = q1d.weights
+        e_ids = space.dof_entity_id[bc_dofs]
+        if space.geometry_map.is_affine:
+            xa = mesh.points[mesh.edges[e_ids, 0]]
+            xb = mesh.points[mesh.edges[e_ids, 1]]
+            pts_q = (1.0 - s)[None, :, None] * xa[:, None, :] + s[None, :, None] * xb[:, None, :]
+            return eval_scalar_field(value, pts_q) @ w
+        out = np.empty(len(bc_dofs), dtype=np.float64)
+        cp = mesh.edge_to_cells[e_ids, 0]
+        lep = mesh.edge_local_idx[e_ids, 0]
+        for le in range(mesh.ref_cell.n_edges):
+            mask = lep == le
+            if not np.any(mask):
+                continue
+            ref_s = mesh.ref_cell.edge_map(le, s)
+            geom = space.geometry_map.evaluate(mesh, ref_s, cp[mask], compute_hess=False)
+            a_v, b_v = mesh.ref_cell.local_edges[le]
+            dxi_ds = mesh.ref_cell.vertices[b_v] - mesh.ref_cell.vertices[a_v]
+            dx_ds = np.einsum("cqab,b->cqa", geom.J, dxi_ds)
+            ds_det = np.linalg.norm(dx_ds, axis=-1)
+            w_ds = ds_det * w[None, :]
+            g_vals = eval_scalar_field(value, geom.phys_pts)
+            out[mask] = np.sum(g_vals * w_ds, axis=1) / np.sum(w_ds, axis=1)
+        return out
+    return eval_scalar_field(value, space.dof_coords[bc_dofs])
+
+
 class DirichletBC(BoundaryCondition):
     """Dirichlet boundary condition u = value on a boundary tag.
 
@@ -516,6 +556,7 @@ class DirichletBC(BoundaryCondition):
         self.value = value
         self.tag = tag
         self.method = method
+        self.quad_order = quad_order
         self.corner_angle_deg = float(corner_angle_deg)
         if dof_types is None:
             layout = space.element.dof_layout
@@ -667,8 +708,7 @@ class DirichletBC(BoundaryCondition):
             return self._strong_impl.collect_block_constraints()
         if len(self.bc_dofs) == 0:
             return {}, {}
-        coords = self.space.dof_coords[self.bc_dofs]
-        vals = eval_scalar_field(self.value, coords)
+        vals = _eval_dirichlet_bc_dofs(self.space, self.value, self.bc_dofs, quad_order=self.quad_order)
         return {int(d): float(v) for d, v in zip(self.bc_dofs, vals)}, {}
 
     def build_constraint_transform(self) -> tuple[csc_matrix | None, np.ndarray, np.ndarray]:
@@ -679,8 +719,7 @@ class DirichletBC(BoundaryCondition):
             return self._strong_impl.build_constraint_transform()
         if len(self.bc_dofs) == 0:
             return None, self.bc_dofs, np.zeros(0, dtype=np.float64)
-        coords = self.space.dof_coords[self.bc_dofs]
-        vals = eval_scalar_field(self.value, coords)
+        vals = _eval_dirichlet_bc_dofs(self.space, self.value, self.bc_dofs, quad_order=self.quad_order)
         return None, self.bc_dofs, vals
 
     def apply(self, A: csc_matrix, b: np.ndarray) -> tuple[csc_matrix, np.ndarray]:
@@ -1518,6 +1557,7 @@ class RobinBC(BoundaryCondition):
         self.value = value
         self.tag = tag
         self.quad_order = quad_order
+        self._rhs_cache: list[tuple[np.ndarray, np.ndarray, np.ndarray]] = []
 
     def build_boundary_terms(self) -> tuple[csc_matrix, np.ndarray]:
         """Assemble boundary mass matrix A_r and Robin RHS b_r."""
@@ -1533,8 +1573,8 @@ class RobinBC(BoundaryCondition):
             vb = batch.basis.values
             wm = batch.weights_dS
 
-            K_r = np.einsum("eq,eqi,eqj,eq->eij", a_vals, vb, vb, wm)
-            b_edge = np.einsum("eq,eqi,eq->ei", g_vals, vb, wm)
+            K_r = np.einsum("eq,eqi,eqj,eq->eij", a_vals, vb, vb, wm, optimize=True)
+            b_edge = np.einsum("eq,eqi,eq->ei", g_vals, vb, wm, optimize=True)
 
             d_sub = batch.cell_dofs
             n_loc = d_sub.shape[1]
@@ -1549,10 +1589,17 @@ class RobinBC(BoundaryCondition):
         """Assemble only the Robin boundary RHS vector (skips matrix assembly)."""
         space = self.space
         b_r = np.zeros(space.n_dofs, dtype=np.float64)
-        for batch in iter_boundary_facets(space, tag=self.tag, max_deriv=0, quad_order=self.quad_order):
-            g_vals = eval_scalar_field(self.value, batch.geom.phys_pts)
-            b_edge = np.einsum("eq,eqi,eq->ei", g_vals, batch.basis.values, batch.weights_dS)
-            np.add.at(b_r, batch.cell_dofs.ravel(), b_edge.ravel())
+        if not callable(self.value) and float(self.value) == 0.0:
+            return b_r
+        if not self._rhs_cache:
+            self._rhs_cache.extend(
+                (batch.geom.phys_pts, batch.basis.values * batch.weights_dS[..., None], batch.cell_dofs)
+                for batch in iter_boundary_facets(space, tag=self.tag, max_deriv=0, quad_order=self.quad_order)
+            )
+        for phys_pts, vw, cell_dofs in self._rhs_cache:
+            g_vals = eval_scalar_field(self.value, phys_pts)
+            b_edge = np.einsum("eq,eqi->ei", g_vals, vw)
+            np.add.at(b_r, cell_dofs.ravel(), b_edge.ravel())
         return b_r
 
     def apply(self, A: csc_matrix, b: np.ndarray) -> tuple[csc_matrix, np.ndarray]:
@@ -1599,6 +1646,7 @@ class AbsorbingBC(BoundaryCondition):
         self.value = value
         self.tag = tag
         self.quad_order = quad_order
+        self._rhs_cache: list[tuple[np.ndarray, np.ndarray, np.ndarray]] = []
 
     def build_damping_terms(self) -> tuple[csc_matrix, np.ndarray]:
         """Assemble boundary damping matrix C_abc and incoming-wave RHS b_abc."""
@@ -1614,8 +1662,8 @@ class AbsorbingBC(BoundaryCondition):
             vb = batch.basis.values
             wm = batch.weights_dS
 
-            K_a = np.einsum("eq,eqi,eqj,eq->eij", c_vals, vb, vb, wm)
-            b_edge = np.einsum("eq,eqi,eq->ei", g_vals, vb, wm)
+            K_a = np.einsum("eq,eqi,eqj,eq->eij", c_vals, vb, vb, wm, optimize=True)
+            b_edge = np.einsum("eq,eqi,eq->ei", g_vals, vb, wm, optimize=True)
 
             d_sub = batch.cell_dofs
             n_loc = d_sub.shape[1]
@@ -1632,10 +1680,15 @@ class AbsorbingBC(BoundaryCondition):
         b_a = np.zeros(space.n_dofs, dtype=np.float64)
         if not callable(self.value) and float(self.value) == 0.0:
             return b_a
-        for batch in iter_boundary_facets(space, tag=self.tag, max_deriv=0, quad_order=self.quad_order):
-            g_vals = eval_scalar_field(self.value, batch.geom.phys_pts)
-            b_edge = np.einsum("eq,eqi,eq->ei", g_vals, batch.basis.values, batch.weights_dS)
-            np.add.at(b_a, batch.cell_dofs.ravel(), b_edge.ravel())
+        if not self._rhs_cache:
+            self._rhs_cache.extend(
+                (batch.geom.phys_pts, batch.basis.values * batch.weights_dS[..., None], batch.cell_dofs)
+                for batch in iter_boundary_facets(space, tag=self.tag, max_deriv=0, quad_order=self.quad_order)
+            )
+        for phys_pts, vw, cell_dofs in self._rhs_cache:
+            g_vals = eval_scalar_field(self.value, phys_pts)
+            b_edge = np.einsum("eq,eqi->ei", g_vals, vw)
+            np.add.at(b_a, cell_dofs.ravel(), b_edge.ravel())
         return b_a
 
     def apply(self, A: csc_matrix, b: np.ndarray) -> tuple[csc_matrix, np.ndarray]:
@@ -1723,9 +1776,9 @@ class NitscheDirichletBC(BoundaryCondition):
 
             sym_sign = -1.0 if self.symmetric else 1.0
             K_n = (
-                sym_sign * np.einsum("eqi,eqj,eq->eij", q_n, vb, wm)
-                - np.einsum("eqi,eqj,eq->eij", vb, q_n, wm)
-                + np.einsum("eqi,eqj,eq->eij", vb, vb, pm_w)
+                sym_sign * np.einsum("eqi,eqj,eq->eij", q_n, vb, wm, optimize=True)
+                - np.einsum("eqi,eqj,eq->eij", vb, q_n, wm, optimize=True)
+                + np.einsum("eqi,eqj,eq->eij", vb, vb, pm_w, optimize=True)
             )
 
             d_sub = batch.cell_dofs
@@ -1808,7 +1861,7 @@ class PenaltyDirichletBC(BoundaryCondition):
             vb = batch.basis.values
             wm = batch.weights_dS
             pm = self.penalty / batch.h_facet
-            K_p = pm[:, None, None] * np.einsum("eqi,eqj,eq->eij", vb, vb, wm)
+            K_p = pm[:, None, None] * np.einsum("eqi,eqj,eq->eij", vb, vb, wm, optimize=True)
 
             d_sub = batch.cell_dofs
             n_loc = d_sub.shape[1]
@@ -1863,6 +1916,12 @@ class LagrangeMultiplierDirichletBC(BoundaryCondition):
     ) -> None:
         if space.mesh.dim != 2:
             raise NotImplementedError("LagrangeMultiplierDirichletBC currently supports 2D meshes.")
+        if space.element.dof_layout.discontinuous and space.element.degree == 0:
+            raise ValueError(
+                f"LagrangeMultiplierDirichletBC is not inf-sup stable on piecewise-constant space "
+                f"'{space.element.name}' where corner cells have multiple boundary facets per DOF; "
+                "use method='auto' or 'penalty' instead."
+            )
         validate_exterior_facet_tag(space.mesh, tag, context="LagrangeMultiplierDirichletBC")
         self.space = space
         self.value = value
@@ -1918,7 +1977,7 @@ class LagrangeMultiplierDirichletBC(BoundaryCondition):
 
             vb = batch.basis.values
             wm = batch.weights_dS
-            B_loc = -np.einsum("mq,eqj,eq->emj", mu, vb, wm)
+            B_loc = -np.einsum("mq,eqj,eq->emj", mu, vb, wm, optimize=True)
 
             slots = np.array([edge_to_slot[int(f)] for f in batch.facet_ids], dtype=np.int64)
             lam_ids = slots[:, None] * n_m + np.arange(n_m, dtype=np.int64)[None, :]
@@ -1931,7 +1990,7 @@ class LagrangeMultiplierDirichletBC(BoundaryCondition):
 
             if self._g_smooth is not None:
                 g_vals = eval_scalar_field(self._g_smooth, batch.geom.phys_pts)
-                d_loc = -np.einsum("mq,eq,eq->em", mu, g_vals, wm)
+                d_loc = -np.einsum("mq,eq,eq->em", mu, g_vals, wm, optimize=True)
                 np.add.at(d_rhs, lam_ids.ravel(), d_loc.ravel())
 
         if self._delta_points is not None and self._delta_weights is not None:
@@ -2021,7 +2080,7 @@ class NitscheNormalSlopeBC(BoundaryCondition):
 
         for batch in iter_boundary_facets(space, tag=self.tag, max_deriv=2, quad_order=self.quad_order):
             dnb = np.einsum("eqia,eqa->eqi", batch.basis.grads, batch.normals)
-            u_nn = np.einsum("eqiab,eqa,eqb->eqi", batch.basis.hess, batch.normals, batch.normals)
+            u_nn = np.einsum("eqiab,eqa,eqb->eqi", batch.basis.hess, batch.normals, batch.normals, optimize=True)
             lap = batch.basis.hess[..., 0, 0] + batch.basis.hess[..., 1, 1]
             M_nn = (1.0 - self.nu) * u_nn + self.nu * lap
 
@@ -2030,9 +2089,9 @@ class NitscheNormalSlopeBC(BoundaryCondition):
             wm = batch.weights_dS
 
             K_s = (
-                -np.einsum("eqi,eqj,eq->eij", M_nn, dnb, wm)
-                - np.einsum("eqi,eqj,eq->eij", dnb, M_nn, wm)
-                + pm[:, None, None] * np.einsum("eqi,eqj,eq->eij", dnb, dnb, wm)
+                -np.einsum("eqi,eqj,eq->eij", M_nn, dnb, wm, optimize=True)
+                - np.einsum("eqi,eqj,eq->eij", dnb, M_nn, wm, optimize=True)
+                + pm[:, None, None] * np.einsum("eqi,eqj,eq->eij", dnb, dnb, wm, optimize=True)
             )
             if self.grad_val is not None:
                 pts_flat = batch.geom.phys_pts.reshape(-1, 2)
@@ -2042,7 +2101,9 @@ class NitscheNormalSlopeBC(BoundaryCondition):
                 g1 = np.sum(g_flat * batch.normals, axis=-1)
             else:
                 g1 = eval_scalar_field(self.value, batch.geom.phys_pts)
-            b_edge = -np.einsum("eq,eqi,eq->ei", g1, M_nn, wm) + pm[:, None] * np.einsum("eq,eqi,eq->ei", g1, dnb, wm)
+            b_edge = -np.einsum("eq,eqi,eq->ei", g1, M_nn, wm, optimize=True) + pm[:, None] * np.einsum(
+                "eq,eqi,eq->ei", g1, dnb, wm, optimize=True
+            )
 
             d_sub = batch.cell_dofs
             n_loc = d_sub.shape[1]
@@ -2107,10 +2168,12 @@ class PlateRobinBC(BoundaryCondition):
             q_vals = eval_scalar_field(self.shear, batch.geom.phys_pts)
             m_vals = eval_scalar_field(self.moment, batch.geom.phys_pts)
 
-            K_b = np.einsum("eq,eqi,eqj,eq->eij", kw_vals, vb, vb, wm) + np.einsum(
-                "eq,eqi,eqj,eq->eij", kt_vals, dnb, dnb, wm
+            K_b = np.einsum("eq,eqi,eqj,eq->eij", kw_vals, vb, vb, wm, optimize=True) + np.einsum(
+                "eq,eqi,eqj,eq->eij", kt_vals, dnb, dnb, wm, optimize=True
             )
-            b_edge = np.einsum("eq,eqi,eq->ei", q_vals, vb, wm) + np.einsum("eq,eqi,eq->ei", m_vals, dnb, wm)
+            b_edge = np.einsum("eq,eqi,eq->ei", q_vals, vb, wm, optimize=True) + np.einsum(
+                "eq,eqi,eq->ei", m_vals, dnb, wm, optimize=True
+            )
 
             d_sub = batch.cell_dofs
             n_loc = d_sub.shape[1]
@@ -2172,10 +2235,15 @@ class PeriodicBC(BoundaryCondition):
     def _dof_group_key(space, d: int) -> tuple[str, str]:
         dtype = str(space.dof_types[d])
         kind = str(space.dof_entity_kind[d])
-        if kind == "edge" and (dtype == "u" or dtype.startswith("u_")):
-            return (kind, "edge_u_interior")
-        if kind == "edge" and (dtype == "dn" or dtype.startswith("dn_")):
-            return (kind, "edge_dn_interior")
+        if kind == "edge":
+            if dtype == "u" or dtype.startswith("u_"):
+                return (kind, "edge_u_interior")
+            if dtype == "dn" or dtype.startswith("dn_"):
+                return (kind, "edge_dn_interior")
+            if dtype == "d2n" or dtype.startswith("d2n_"):
+                return (kind, "edge_d2n_interior")
+        if kind == "face" and (dtype == "u" or dtype.startswith("u_")):
+            return (kind, "face_u_interior")
         return (kind, dtype)
 
     def build_prolongation(self) -> tuple[csc_matrix, np.ndarray, np.ndarray]:
@@ -2254,6 +2322,13 @@ class PeriodicBC(BoundaryCondition):
                     if not np.all(np.abs(dots) > 1.0 - 1e-5):
                         raise ValueError("Matched periodic edges do not have parallel normals.")
                     sgns = np.where(dots >= 0.0, 1.0, -1.0)
+                elif gkey[1] in ("d2n", "edge_d2n_interior"):
+                    e_m = space.dof_entity_id[dm_matched]
+                    e_s = space.dof_entity_id[sg_arr]
+                    dots = np.sum(mesh.edge_normals[e_m] * mesh.edge_normals[e_s], axis=1)
+                    if not np.all(np.abs(dots) > 1.0 - 1e-5):
+                        raise ValueError("Matched periodic edges do not have parallel normals.")
+                    sgns = np.ones(len(sg_arr), dtype=np.float64)
                 else:
                     sgns = np.ones(len(sg_arr), dtype=np.float64)
 

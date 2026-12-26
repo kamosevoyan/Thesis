@@ -96,9 +96,9 @@ class Mesh:
                     if self.geo_cells.shape[1] == len(perm):
                         self.geo_cells[neg] = self.geo_cells[neg][:, perm]
         elif self.cell_type == "quad":
-            v1 = pts[:, 1] - pts[:, 0]
-            v2 = pts[:, 2] - pts[:, 0]
-            signed = v1[:, 0] * v2[:, 1] - v1[:, 1] * v2[:, 0]
+            d0 = pts[:, 2] - pts[:, 0]
+            d1 = pts[:, 3] - pts[:, 1]
+            signed = d0[:, 0] * d1[:, 1] - d0[:, 1] * d1[:, 0]
             neg = signed < 0.0
             if np.any(neg):
                 self.cells[neg] = self.cells[neg][:, [0, 3, 2, 1]]
@@ -182,11 +182,16 @@ class Mesh:
         bnd_verts = self.edges[self.is_boundary_edge].ravel()
         self.is_boundary_vertex[bnd_verts] = True
 
-        # Guaranteed outward normal from edge_to_cells[:, 0]
-        cell0_centroids = self.points[self.cells[edge_to_cells[:, 0]]].mean(axis=1)
-        edge_midpoints = 0.5 * (self.points[self.edges[:, 0]] + self.points[self.edges[:, 1]])
-        dot = np.sum((edge_midpoints - cell0_centroids) * self.edge_normals, axis=1)
-        self.facet_outward_normals = np.where(dot[:, None] >= 0.0, self.edge_normals, -self.edge_normals)
+        # Guaranteed outward normal from edge_to_cells[:, 0] via exact topological orientation
+        c0 = edge_to_cells[:, 0]
+        le0 = edge_local_idx[:, 0]
+        local_ccw = (
+            np.array([1, -1, 1], dtype=np.int64)
+            if self.cell_type == "triangle"
+            else np.array([1, 1, 1, 1], dtype=np.int64)
+        )
+        out_sign = (local_ccw[le0] * self.cell_edge_signs[c0, le0]).astype(np.float64)
+        self.facet_outward_normals = out_sign[:, None] * self.edge_normals
 
         # Exact facet tags
         self.facet_tags: dict[str, np.ndarray] = {"boundary": self.is_boundary_edge.copy()}
@@ -280,16 +285,9 @@ class Mesh:
             v2 = pts[:, 2] - pts[:, 0]
             return 0.5 * np.abs(v1[:, 0] * v2[:, 1] - v1[:, 1] * v2[:, 0])
         if self.cell_type == "quad":
-            # Split quad (0,1,2,3) into (0,1,2) and (0,2,3)
-            a1 = 0.5 * np.abs(
-                (pts[:, 1, 0] - pts[:, 0, 0]) * (pts[:, 2, 1] - pts[:, 0, 1])
-                - (pts[:, 1, 1] - pts[:, 0, 1]) * (pts[:, 2, 0] - pts[:, 0, 0])
-            )
-            a2 = 0.5 * np.abs(
-                (pts[:, 2, 0] - pts[:, 0, 0]) * (pts[:, 3, 1] - pts[:, 0, 1])
-                - (pts[:, 2, 1] - pts[:, 0, 1]) * (pts[:, 3, 0] - pts[:, 0, 0])
-            )
-            return a1 + a2
+            d0 = pts[:, 2] - pts[:, 0]
+            d1 = pts[:, 3] - pts[:, 1]
+            return 0.5 * np.abs(d0[:, 0] * d1[:, 1] - d0[:, 1] * d1[:, 0])
         if self.cell_type == "tetra":
             d1 = pts[:, 1] - pts[:, 0]
             d2 = pts[:, 2] - pts[:, 0]

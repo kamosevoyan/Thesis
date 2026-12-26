@@ -261,6 +261,66 @@ def _bc_time_flags(bc_spec, dim: int) -> tuple[bool, bool]:
     return has_val, has_mat
 
 
+def _bc_essential_time_flag(bc_spec, dim: int) -> bool:
+    """Return True only if strong essential or saddle BCs have time-varying values (or `bc_spec` is a factory)."""
+    if bc_spec is None:
+        return False
+    if callable(bc_spec):
+        return True
+
+    items = list(bc_spec) if isinstance(bc_spec, (list, tuple)) else [bc_spec]
+    has_ess = False
+
+    def _inspect(obj) -> None:
+        nonlocal has_ess
+        if has_ess:
+            return
+        if isinstance(obj, CompositeBC):
+            for sub in (*obj.strong_bcs, *obj.saddle_bcs):
+                _inspect(sub)
+            return
+        if isinstance(obj, ClampedBC):
+            if obj._composite_impl is not None:
+                _inspect(obj._composite_impl)
+                return
+            for attr in ("u_val", "grad_val", "hess_val"):
+                if _field_is_time_dependent(getattr(obj, attr, None), dim):
+                    has_ess = True
+            return
+        if isinstance(obj, DirichletBC):
+            if obj._is_weak:
+                return
+            if _field_is_time_dependent(obj.value, dim):
+                has_ess = True
+            if obj._strong_impl is not None:
+                _inspect(obj._strong_impl)
+            if obj._saddle_impl is not None:
+                _inspect(obj._saddle_impl)
+            return
+        if isinstance(obj, SimplySupportedBC):
+            if obj._is_weak:
+                return
+            for attr in ("u_val", "grad_val", "hess_val"):
+                if _field_is_time_dependent(getattr(obj, attr, None), dim):
+                    has_ess = True
+            if getattr(obj, "_impl", None) is not None:
+                _inspect(obj._impl)
+            return
+        if isinstance(obj, PoissonHermiteBC):
+            for attr in ("u_val", "grad_val", "hess_val"):
+                if _field_is_time_dependent(getattr(obj, attr, None), dim):
+                    has_ess = True
+            return
+        if isinstance(obj, LagrangeMultiplierDirichletBC):
+            if _field_is_time_dependent(obj.value, dim):
+                has_ess = True
+            return
+
+    for it in items:
+        _inspect(it)
+    return has_ess
+
+
 def _bind_bc_instance(obj: BoundaryCondition, t: float, dim: int, kappa) -> BoundaryCondition:
     """Return a shallow time-bound clone of `obj` at time `t` with optional Nitsche/Penalty `kappa` propagation."""
     c = copy.copy(obj)
@@ -502,7 +562,10 @@ class _ParabolicOperatorEngine:
         # BC time-dependence classification
         self._bc_is_factory = callable(bc_spec)
         self._bc_has_time_vals, self._bc_has_time_mat = _bc_time_flags(bc_spec, self.dim)
+        self._bc_has_time_essential = _bc_essential_time_flag(bc_spec, self.dim)
         self._static_bc_state: _BCState | None = None
+        self._static_bc_vals: np.ndarray = np.zeros(0, dtype=np.float64)
+        self._static_d_rhs: np.ndarray | None = None
 
         # Cached transformed matrices & factorized solvers (keyed by rounded alpha)
         self.P: csc_matrix | None = None
@@ -627,21 +690,37 @@ class _ParabolicOperatorEngine:
             A_w = None
             b_w = np.zeros(self.n_full, dtype=np.float64)
 
-        P, _, _ = comp.build_prolongation()
-        Q, bc_dofs, bc_vals = comp.build_constraint_transform()
+        if (
+            self._initialized
+            and not self._bc_has_time_essential
+            and not self._bc_has_time_mat
+            and not self._bc_is_factory
+        ):
+            P = self.P
+            Q = self.Q
+            bc_dofs = self.bc_dofs
+            bc_vals = self._static_bc_vals
+            B_full = self.B_full
+            d_rhs = self._static_d_rhs
+        else:
+            P, _, _ = comp.build_prolongation()
+            Q, bc_dofs, bc_vals = comp.build_constraint_transform()
 
-        B_full: csc_matrix | None = None
-        d_rhs: np.ndarray | None = None
-        if comp.saddle_bcs:
-            B_list, d_list = [], []
-            for sbc in comp.saddle_bcs:
-                Bi, di = sbc.build_constraint_system()
-                if Bi.shape[0] > 0:
-                    B_list.append(Bi)
-                    d_list.append(di)
-            if B_list:
-                B_full = vstack(B_list, format="csc")
-                d_rhs = np.concatenate(d_list)
+            B_full = None
+            d_rhs = None
+            if comp.saddle_bcs:
+                B_list, d_list = [], []
+                for sbc in comp.saddle_bcs:
+                    Bi, di = sbc.build_constraint_system()
+                    if Bi.shape[0] > 0:
+                        B_list.append(Bi)
+                        d_list.append(di)
+                if B_list:
+                    B_full = vstack(B_list, format="csc")
+                    d_rhs = np.concatenate(d_list)
+            if not self._bc_has_time_essential and not self._bc_has_time_mat and not self._bc_is_factory:
+                self._static_bc_vals = bc_vals
+                self._static_d_rhs = d_rhs
 
         st = _BCState(
             t=float(t), A_w=A_w, b_w=b_w, P=P, Q=Q, bc_dofs=bc_dofs, bc_vals=bc_vals, B_full=B_full, d_rhs=d_rhs
@@ -880,7 +959,7 @@ class _UltraWeakParabolicEngine:
         self.bc_spec = bc_spec
         self.quad_order = quad_order
         self.backend = backend
-        self.preconditioner = preconditioner
+        self.preconditioner = "ruiz" if preconditioner == "auto" else preconditioner
         self.refine_steps = refine_steps
 
         # 1. Assemble stationary volume operators once
@@ -1166,7 +1245,7 @@ class ParabolicProblem:
     ) -> tuple[csc_matrix, csc_matrix, np.ndarray]:
         M_base = assemble_matrix(self.space, self.mass_form, quad_order=quad_order)
         if mass_lumping:
-            M_base = lump_mass_matrix(M_base)
+            M_base = lump_mass_matrix(M_base, space=self.space)
 
         if isinstance(self.stiffness_form, (DGPoissonSIPGForm, DGPoissonRDGP0Form)):
             A_base, b_dg = self.stiffness_form.assemble(self.space, quad_order=quad_order)
@@ -1632,10 +1711,10 @@ class HeatEquation(ParabolicProblem):
             return
 
         el = space.element
-        if el.dof_layout.discontinuous:
+        if el.dof_layout.discontinuous or el.name == "Morley":
             if has_vel or has_react:
                 raise ValueError(
-                    "HeatEquation with discontinuous elements currently supports pure diffusion "
+                    f"HeatEquation with element '{el.name}' currently supports pure diffusion "
                     "(velocity=None, reaction=0.0); pass a custom stiffness_form to ParabolicProblem for DG advection."
                 )
             if el.degree == 0:

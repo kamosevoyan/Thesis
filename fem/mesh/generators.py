@@ -664,10 +664,7 @@ def _points_on_obstacle_boundary(pts: np.ndarray, kind: str, payload: Any, tol: 
     if kind == "rect":
         ox0, ox1, oy0, oy1 = payload
         in_box = (x >= ox0 - tol) & (x <= ox1 + tol) & (y >= oy0 - tol) & (y <= oy1 + tol)
-        d_edge = np.minimum(
-            np.minimum(np.abs(x - ox0), np.abs(x - ox1)),
-            np.minimum(np.abs(y - oy0), np.abs(y - oy1)),
-        )
+        d_edge = np.minimum(np.minimum(np.abs(x - ox0), np.abs(x - ox1)), np.minimum(np.abs(y - oy0), np.abs(y - oy1)))
         return bool(np.all(in_box & (d_edge <= tol)))
     if kind == "circle":
         cx, cy, r = payload
@@ -1703,9 +1700,7 @@ def gmsh_rectangle(
     y0, y1 = float(y_bounds[0]), float(y_bounds[1])
     outer_tags = {"bottom", "right", "top", "left"}
     norm_curves = _normalize_embed_curves(embed_curves, reserved_tags=outer_tags)
-    norm_obstacles = _normalize_obstacles(
-        obstacles, reserved_tags=outer_tags | {t for t, _, _, _ in norm_curves}
-    )
+    norm_obstacles = _normalize_obstacles(obstacles, reserved_tags=outer_tags | {t for t, _, _, _ in norm_curves})
     use_recombine = recombine or (to_quads is True) or (to_quads == "recombine")
     use_split = to_quads == "split"
     if use_split and order > 1:
@@ -1944,9 +1939,7 @@ def gmsh_ellipse(
 
     order = _validate_gmsh_order(order)
     norm_curves = _normalize_embed_curves(embed_curves, reserved_tags={"outer"})
-    norm_obstacles = _normalize_obstacles(
-        obstacles, reserved_tags={"outer"} | {t for t, _, _, _ in norm_curves}
-    )
+    norm_obstacles = _normalize_obstacles(obstacles, reserved_tags={"outer"} | {t for t, _, _, _ in norm_curves})
     if transfinite_n is not None and (norm_curves or norm_obstacles):
         raise ValueError("`transfinite_n` O-grid structured meshing is incompatible with `embed_curves` / `obstacles`.")
 
@@ -2054,26 +2047,106 @@ def split_double_boundary_cells(mesh: Mesh, tag: str = "boundary") -> Mesh:
     new_cells = []
     extra_pts = []
 
+    if mesh.geo_cells is None or mesh.geo_order < 2:
+        for cid in range(mesh.n_cells):
+            tri = mesh.cells[cid]
+            if cid not in split_set:
+                new_cells.append(tri)
+            else:
+                vc = next_v
+                next_v += 1
+                extra_pts.append(mesh.points[tri].mean(axis=0))
+                v0, v1, v2 = int(tri[0]), int(tri[1]), int(tri[2])
+                new_cells.append(np.array([v0, v1, vc], dtype=np.int64))
+                new_cells.append(np.array([v1, v2, vc], dtype=np.int64))
+                new_cells.append(np.array([v2, v0, vc], dtype=np.int64))
+
+        points_out = np.vstack(new_pts + [np.asarray(extra_pts, dtype=np.float64)])
+        cells_out = np.asarray(new_cells, dtype=np.int64)
+        return Mesh(
+            points=points_out,
+            cells=cells_out,
+            cell_type="triangle",
+            boundary_facets={k: v.copy() for k, v in mesh.boundary_facets.items()},
+        )
+
+    from fem.elements.lagrange import LagrangeTriangle
+    from fem.transforms.geometry import IsoparametricMap
+
+    p = int(mesh.geo_order)
+    gmap = IsoparametricMap(LagrangeTriangle(p), use_geo_cells=True)
+    v_hat = np.array([[0.0, 0.0], [1.0, 0.0], [0.0, 1.0]], dtype=np.float64)
+    b_hat = np.array([1.0 / 3.0, 1.0 / 3.0], dtype=np.float64)
+
+    # Build reference query points for one split cell:
+    # [barycenter (1), ray0 (p-1), ray1 (p-1), ray2 (p-1), sub0_int, sub1_int, sub2_int]
+    ref_list = [b_hat]
+    for m in range(3):
+        for k in range(1, p):
+            t = k / p
+            ref_list.append((1.0 - t) * v_hat[m] + t * b_hat)
+    sub_verts_ref = ((v_hat[0], v_hat[1], b_hat), (v_hat[1], v_hat[2], b_hat), (v_hat[2], v_hat[0], b_hat))
+    int_ij = [(i, j) for i in range(1, p - 1) for j in range(1, p - i)]
+    n_int = len(int_ij)
+    for a_h, b_h, c_h in sub_verts_ref:
+        for i, j in int_ij:
+            i0 = p - i - j
+            ref_list.append((i0 / p) * a_h + (i / p) * b_h + (j / p) * c_h)
+    ref_query = np.asarray(ref_list, dtype=np.float64)
+    phys_split = gmap.evaluate(mesh, ref_query, split_ids, compute_hess=False).phys_pts  # (N_split, n_q, 2)
+    split_pos = {int(cid): pos for pos, cid in enumerate(split_ids)}
+
+    n_edge = p - 1
+    new_geo_cells = []
     for cid in range(mesh.n_cells):
         tri = mesh.cells[cid]
         if cid not in split_set:
             new_cells.append(tri)
+            new_geo_cells.append(mesh.geo_cells[cid])
         else:
-            vc = next_v
-            next_v += 1
-            extra_pts.append(mesh.points[tri].mean(axis=0))
+            row = mesh.geo_cells[cid]
             v0, v1, v2 = int(tri[0]), int(tri[1]), int(tri[2])
-            new_cells.append(np.array([v0, v1, vc], dtype=np.int64))
-            new_cells.append(np.array([v1, v2, vc], dtype=np.int64))
-            new_cells.append(np.array([v2, v0, vc], dtype=np.int64))
+            e0_nodes = row[3 : 3 + n_edge]  # v1 -> v2
+            e1_nodes = row[3 + n_edge : 3 + 2 * n_edge]  # v0 -> v2
+            e2_nodes = row[3 + 2 * n_edge : 3 + 3 * n_edge]  # v0 -> v1
 
-    points_out = np.vstack(new_pts + [np.asarray(extra_pts, dtype=np.float64)])
+            pts_c = phys_split[split_pos[cid]]
+            base_id = next_v
+            next_v += len(pts_c)
+            extra_pts.append(pts_c)
+
+            vc = base_id
+            off = base_id + 1
+            ray0 = np.arange(off, off + n_edge, dtype=np.int64)
+            off += n_edge
+            ray1 = np.arange(off, off + n_edge, dtype=np.int64)
+            off += n_edge
+            ray2 = np.arange(off, off + n_edge, dtype=np.int64)
+            off += n_edge
+            sub_ints = [np.arange(off + s_i * n_int, off + (s_i + 1) * n_int, dtype=np.int64) for s_i in range(3)]
+
+            # Sub 0: (v0, v1, vc) -> e0: v1->vc (ray1), e1: v0->vc (ray0), e2: v0->v1 (e2_nodes)
+            new_cells.append(np.array([v0, v1, vc], dtype=np.int64))
+            new_geo_cells.append(np.concatenate(([v0, v1, vc], ray1, ray0, e2_nodes, sub_ints[0])).astype(np.int64))
+            # Sub 1: (v1, v2, vc) -> e0: v2->vc (ray2), e1: v1->vc (ray1), e2: v1->v2 (e0_nodes)
+            new_cells.append(np.array([v1, v2, vc], dtype=np.int64))
+            new_geo_cells.append(np.concatenate(([v1, v2, vc], ray2, ray1, e0_nodes, sub_ints[1])).astype(np.int64))
+            # Sub 2: (v2, v0, vc) -> e0: v0->vc (ray0), e1: v2->vc (ray2), e2: v2->v0 (e1_nodes[::-1])
+            new_cells.append(np.array([v2, v0, vc], dtype=np.int64))
+            new_geo_cells.append(
+                np.concatenate(([v2, v0, vc], ray0, ray2, e1_nodes[::-1], sub_ints[2])).astype(np.int64)
+            )
+
+    points_out = np.vstack(new_pts + extra_pts)
     cells_out = np.asarray(new_cells, dtype=np.int64)
+    geo_cells_out = np.asarray(new_geo_cells, dtype=np.int64)
     return Mesh(
         points=points_out,
         cells=cells_out,
         cell_type="triangle",
         boundary_facets={k: v.copy() for k, v in mesh.boundary_facets.items()},
+        geo_cells=geo_cells_out,
+        geo_order=p,
     )
 
 

@@ -55,15 +55,18 @@ class UltraWeakResult:
     residual_norm : float
         Exact dual residual norm ``||ell - B u_h||_{G^{-1}} = ||e_h||_G`` (a-posteriori error indicator).
     error_rep : np.ndarray
-        Riesz representer ``e_h`` in the test space (or concatenated test spaces for Biharmonic).
+        Riesz representer ``e_h`` in ``test_space`` (primary test field ``e_psi`` for Biharmonic).
     w : np.ndarray, optional
         Auxiliary variable ``w_h = -Delta u_h`` in ``w_trial_space`` (populated by ``UltraWeakBiharmonicForm``).
+    w_error_rep : np.ndarray, optional
+        Auxiliary Riesz representer ``e_phi`` in ``test_space`` (populated by ``UltraWeakBiharmonicForm``).
     """
 
     u: np.ndarray
     residual_norm: float
     error_rep: np.ndarray
     w: np.ndarray | None = None
+    w_error_rep: np.ndarray | None = None
 
 
 # ---------------------------------------------------------------------------
@@ -212,10 +215,10 @@ def _solve_saddle_system(
     r_pardiso: float = np.inf
     if eff_backend == "auto":
         try:
-            import pypardiso
+            from fem.solvers.linear import _create_pardiso_solver
 
             A_csr = A_work.tocsr()
-            solver = pypardiso.PyPardisoSolver()
+            solver = _create_pardiso_solver()
             try:
                 y = solver.solve(A_csr, b_work)
                 y = _refine_one(y, lambda r_vec: solver.solve(A_csr, r_vec))
@@ -1469,11 +1472,16 @@ class UltraWeakBiharmonicForm:
             stability_tol=stability_tol,
         )
         n_u = info["n_u"]
+        n_psi = info["n_psi"]
         e_r = sol[:n_tf]
         u_h = sol[n_tf : n_tf + n_u]
         w_h = sol[n_tf + n_u :]
         res_sq = float(e_r @ (info["G_r"] @ e_r))
-        return UltraWeakResult(u=u_h, w=w_h, residual_norm=float(np.sqrt(max(res_sq, 0.0))), error_rep=e_r)
+        e_psi_full = info["P_psi"].T @ e_r[:n_psi]
+        e_phi_full = info["P_phi"].T @ e_r[n_psi:]
+        return UltraWeakResult(
+            u=u_h, w=w_h, residual_norm=float(np.sqrt(max(res_sq, 0.0))), error_rep=e_psi_full, w_error_rep=e_phi_full
+        )
 
 
 # Idiomatic aliases

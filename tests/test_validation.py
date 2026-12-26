@@ -686,3 +686,38 @@ def test_block_cholesky_precondition_edge_cases_and_large_matrix_scaling():
     u_lg, v_lg = rng.standard_normal(n_lg), rng.standard_normal(n_lg)
     assert np.isclose(u_lg @ (A_lg_pre @ v_lg), rec_lg(u_lg) @ (A_lg @ rec_lg(v_lg)), rtol=1e-11, atol=1e-11)
     assert np.isclose(u_lg @ b_lg_pre, rec_lg(u_lg) @ b_lg, rtol=1e-11, atol=1e-11)
+
+
+def test_high_order_mesh_ignored_geometry_warnings():
+    """Warn when BernadouCurvedMap or other primary-corner maps ignore high-order `mesh.geo_cells`."""
+    m_q2 = gmsh_disk(transfinite_n=4, transfinite_radial_n=4, order=2, to_quads=True)
+    m_q1 = gmsh_disk(transfinite_n=4, transfinite_radial_n=4, order=1, to_quads=True)
+    m_t2 = gmsh_disk(1.0, 0.5, order=2, to_quads=False)
+
+    # 1. BernadouCurvedMap on order=2 quad mesh warns once at construction and does not duplicate in FunctionSpace
+    with pytest.warns(UserWarning, match="geo_order=2"):
+        gmap_q2 = BernadouCurvedMap(m_q2, CircleBoundary(1.0), degree=3, tag="boundary")
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        V_q2_bern = FunctionSpace(m_q2, create_element("DG_Q1"), geometry_map=gmap_q2)
+    assert V_q2_bern.n_dofs > 0
+    assert len(caught) == 0
+
+    # 2. Non-Bernadou maps ignoring geo_cells warn in FunctionSpace
+    with pytest.warns(UserWarning, match="geo_order=2"):
+        FunctionSpace(m_t2, create_element("P2"), geometry_map=AffineMap())
+    with pytest.warns(UserWarning, match="geo_order=2"):
+        FunctionSpace(
+            m_q2, create_element("DG_Q1"), geometry_map=IsoparametricMap(create_element("Q1"), use_geo_cells=False)
+        )
+    with pytest.warns(UserWarning, match="geo_order=2"):
+        FunctionSpace(m_q2, create_element("FVS"), geometry_map=FVSDiagonalMap())
+
+    # 3. Clean pairings emit zero warnings: order=1 + BernadouCurvedMap, and order=2 + default IsoparametricMap
+    with warnings.catch_warnings(record=True) as caught_clean:
+        warnings.simplefilter("always")
+        gmap_q1 = BernadouCurvedMap(m_q1, CircleBoundary(1.0), degree=3, tag="boundary")
+        FunctionSpace(m_q1, create_element("DG_Q1"), geometry_map=gmap_q1)
+        FunctionSpace(m_q2, create_element("DG_Q1"))
+        FunctionSpace(m_t2, create_element("P2"))
+    assert len(caught_clean) == 0

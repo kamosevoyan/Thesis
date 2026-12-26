@@ -47,11 +47,7 @@ def test_gmsh_rectangle_double_slit_obstacles_tri_and_quad():
 
     # Shared tag ("wall") with triangle mesh
     m_tri = gmsh_rectangle(
-        x_bounds=(0.0, 2.0),
-        y_bounds=(0.0, 1.0),
-        mesh_size=0.08,
-        obstacles={"wall": (rects, 0.02)},
-        recombine=False,
+        x_bounds=(0.0, 2.0), y_bounds=(0.0, 1.0), mesh_size=0.08, obstacles={"wall": (rects, 0.02)}, recombine=False
     )
     assert m_tri.cell_type == "triangle"
     assert abs(float(m_tri.cell_measures.sum()) - expected_area) < 1e-10
@@ -142,12 +138,7 @@ def test_curved_annulus_poisson_with_dg_and_isoparametric_p2():
     r0, r1 = 0.4, 1.0
     u_ex = lambda x, y: np.log(np.hypot(x, y) / r0) / np.log(r1 / r0)
 
-    mesh = gmsh_disk(
-        radius=r1,
-        mesh_size=0.14,
-        order=2,
-        obstacles={"inner": (CircleBoundary(r0), 0.08)},
-    )
+    mesh = gmsh_disk(radius=r1, mesh_size=0.14, order=2, obstacles={"inner": (CircleBoundary(r0), 0.08)})
     gmap = IsoparametricMap(create_element("P2"))
 
     errs: dict[str, float] = {}
@@ -188,20 +179,13 @@ def test_gmsh_obstacles_validation_errors():
         gmsh_rectangle((0, 1), (0, 1), mesh_size=0.2, obstacles={"out": ((1.5, 1.8), (0.2, 0.8))})
     with pytest.raises(ValueError, match="does not overlap"):
         gmsh_rectangle(
-            (0, 1),
-            (0, 1),
-            mesh_size=0.2,
-            obstacles={"wall": [((0.4, 0.5), (0.0, 0.4)), ((2.0, 2.2), (0.0, 0.4))]},
+            (0, 1), (0, 1), mesh_size=0.2, obstacles={"wall": [((0.4, 0.5), (0.0, 0.4)), ((2.0, 2.2), (0.0, 0.4))]}
         )
     with pytest.raises(ValueError, match="remove the entire domain"):
         gmsh_rectangle((0, 1), (0, 1), mesh_size=0.2, obstacles={"all": ((-0.1, 1.1), (-0.1, 1.1))})
     with pytest.raises(ValueError, match="strictly inside cut-out obstacle"):
         gmsh_rectangle(
-            (0, 1),
-            (0, 1),
-            mesh_size=0.2,
-            obstacles={"box": ((0.3, 0.7), (0.3, 0.7))},
-            embed_points=[(0.5, 0.5, 0.05)],
+            (0, 1), (0, 1), mesh_size=0.2, obstacles={"box": ((0.3, 0.7), (0.3, 0.7))}, embed_points=[(0.5, 0.5, 0.05)]
         )
     with pytest.raises(ValueError, match="completely inside cut-out obstacles"):
         gmsh_rectangle(

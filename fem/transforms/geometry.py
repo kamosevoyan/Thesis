@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+import warnings
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Callable
@@ -805,6 +806,15 @@ class BernadouCurvedMap(GeometryMap):
                         f"Degenerate or inverted curved quad cell {bad_cid} in BernadouCurvedMap "
                         f"(min corner det(J)={float(min_det[bad_q[0]]):.3e}){extra}."
                     )
+
+        if mesh.geo_cells is not None or int(getattr(mesh, "geo_order", 1)) >= 2:
+            warnings.warn(
+                f"Mesh has high-order geometry nodes (geo_order={mesh.geo_order}) that BernadouCurvedMap ignores "
+                "(only primary corner vertices `mesh.cells` are used). Pass `order=1` when generating the mesh for "
+                "BernadouCurvedMap, or omit `geometry_map` in FunctionSpace to use the mesh's IsoparametricMap.",
+                UserWarning,
+                stacklevel=2,
+            )
 
     def _eval_curved_group(
         self, cids: np.ndarray, le: int, ref_pts: np.ndarray, max_order: int = 1

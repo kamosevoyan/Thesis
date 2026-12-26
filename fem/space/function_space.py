@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import warnings
 from dataclasses import dataclass
 
 import numpy as np
@@ -92,6 +93,20 @@ class FunctionSpace:
         from fem.elements.base import validate_curved_geometry_map
 
         validate_curved_geometry_map(el, gmap, mesh=mesh)
+
+        # 5. Warn when a non-Bernadou geometry map ignores high-order mesh geometry nodes
+        if (
+            (mesh.geo_cells is not None or int(mesh.geo_order) >= 2)
+            and not isinstance(gmap, BernadouCurvedMap)
+            and not (isinstance(gmap, IsoparametricMap) and gmap.use_geo_cells)
+        ):
+            warnings.warn(
+                f"Mesh has high-order geometry nodes (geo_order={mesh.geo_order}) that {type(gmap).__name__} ignores "
+                "(only primary corner vertices `mesh.cells` are used). Pass `order=1` when generating the mesh, or "
+                "omit `geometry_map` in FunctionSpace to use the mesh's IsoparametricMap.",
+                UserWarning,
+                stacklevel=3,
+            )
 
     @staticmethod
     def _default_geometry_map(mesh: Mesh, element: FiniteElement | None = None) -> GeometryMap:

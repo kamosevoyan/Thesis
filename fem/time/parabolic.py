@@ -60,6 +60,7 @@ from fem.forms.ultra_weak import (
 )
 from fem.reference.quadrature import get_quadrature, recommended_quad_order, validate_quad_order
 from fem.solvers.linear import FactorizedLinearSolver
+from fem.time.impulse import _assemble_impulse_vector, _partition_source_spec, _schedule_impulses_on_grid
 from fem.time.projection import _extract_essential_bc, lump_mass_matrix, project_l2
 from fem.time.result import TimeDependentResult, bind_space_time_field, classify_time_callable
 from fem.transforms.geometry import AffineMap
@@ -532,6 +533,7 @@ class _ParabolicOperatorEngine:
         bc_spec,
         kappa,
         *,
+        static_forms: Sequence[LinearForm] = (),
         quad_order: int | None,
         mass_lumping: bool,
         backend: str,
@@ -545,6 +547,7 @@ class _ParabolicOperatorEngine:
         self.A_base = A_base
         self.b_dg_static = b_dg_static
         self.source_spec = source_spec
+        self.static_forms = tuple(static_forms)
         self.bc_spec = bc_spec
         self.kappa = kappa
         self.quad_order = quad_order
@@ -585,6 +588,11 @@ class _ParabolicOperatorEngine:
         self._synced_state: _BCState | None = None
 
     def _init_source(self) -> None:
+        if self.static_forms:
+            b_st = np.zeros(self.n_full, dtype=np.float64)
+            for lf in self.static_forms:
+                lf.assemble(self.space, b_st, quad_order=self.quad_order)
+            self._b_src_static = self._b_src_static + b_st
         src = self.source_spec
         if src is None:
             self._src_kind = "static"
@@ -845,6 +853,7 @@ class _ParabolicOperatorEngine:
         key = _alpha_key(alpha)
         cached = self._solvers.get(key)
         if cached is not None:
+            self._solvers[key] = self._solvers.pop(key)
             return cached
 
         L = self.M_y if alpha == 0.0 else (self.M_y + alpha * self.A_y).tocsc()
@@ -870,11 +879,38 @@ class _ParabolicOperatorEngine:
             pre = self.preconditioner
             sp_arg = self.space if (self.P is None and self.Q is None and K_sys.shape[0] == self.n_full) else None
 
+        mass_key = _alpha_key(0.0)
+        if len(self._solvers) >= 6:
+            for old_k in list(self._solvers.keys()):
+                if old_k != mass_key:
+                    _, old_solver = self._solvers.pop(old_k)
+                    if old_solver is not None:
+                        old_solver.close()
+                    break
+
         solver = FactorizedLinearSolver(
             K_sys, backend=self.backend, preconditioner=pre, space=sp_arg, refine_steps=self.refine_steps
         )
         self._solvers[key] = (L, solver)
         return L, solver
+
+    def solve_impulse_jump(self, b_full: np.ndarray) -> np.ndarray:
+        """Solve `M_y dy = rhs_to_y(b_full)` subject to homogeneous strong and saddle constraints."""
+        rhs_y = self.rhs_to_y(b_full)
+        _, solver = self._get_solver(0.0)
+        r_mod = rhs_y.copy()
+        if len(self.bc_dofs) > 0:
+            r_mod[self.bc_dofs] = 0.0
+        if solver is None:
+            y_new = r_mod / self.M_y.diagonal()
+            if len(self.bc_dofs) > 0:
+                y_new[self.bc_dofs] = 0.0
+            return y_new
+        if self.B_elim is not None:
+            z_d = np.zeros(self.B_elim.shape[0], dtype=np.float64)
+            sol_aug = solver.solve(np.concatenate([r_mod, z_d]))
+            return sol_aug[: self.M_y.shape[0]]
+        return solver.solve(r_mod)
 
     def drop_solver(self, alpha: float) -> None:
         key = _alpha_key(alpha)
@@ -944,6 +980,7 @@ class _UltraWeakParabolicEngine:
         source_spec,
         bc_spec,
         *,
+        static_forms: Sequence[LinearForm] = (),
         quad_order: int | None,
         backend: str,
         preconditioner: str | None,
@@ -956,6 +993,7 @@ class _UltraWeakParabolicEngine:
         self.kappa = float(diffusivity)
         self.dim = trial_space.mesh.dim
         self.source_spec = source_spec
+        self.static_forms = tuple(static_forms)
         self.bc_spec = bc_spec
         self.quad_order = quad_order
         self.backend = backend
@@ -1001,6 +1039,14 @@ class _UltraWeakParabolicEngine:
         self._solvers: dict[float, FactorizedLinearSolver] = {}
 
     def _init_source(self) -> None:
+        if self.static_forms:
+            _assemble_linear_forms_into(
+                self.test_space,
+                self.static_forms,
+                self._ell_src_static,
+                quad_order=self.quad_order,
+                context="ParabolicProblem",
+            )
         src = self.source_spec
         if src is None:
             self._src_kind = "static"
@@ -1151,6 +1197,7 @@ class _UltraWeakParabolicEngine:
         key = _alpha_key(alpha)
         cached = self._solvers.get(key)
         if cached is not None:
+            self._solvers[key] = self._solvers.pop(key)
             return cached
 
         assert self.G_r is not None and self.M_vu_r is not None and self.B_stiff_r is not None
@@ -1159,11 +1206,27 @@ class _UltraWeakParabolicEngine:
             B_r, "UltraWeakParabolic", self.trial_space.element.name, self.test_space.element.name
         )
         K_sys = bmat([[self.G_r, B_r], [B_r.T, None]], format="csc")
+        mass_key = _alpha_key(0.0)
+        if len(self._solvers) >= 6:
+            for old_k in list(self._solvers.keys()):
+                if old_k != mass_key:
+                    self._solvers.pop(old_k).close()
+                    break
         solver = FactorizedLinearSolver(
             K_sys, backend=self.backend, preconditioner=self.preconditioner, space=None, refine_steps=self.refine_steps
         )
         self._solvers[key] = solver
         return solver
+
+    def solve_impulse_jump(self, ell_full: np.ndarray) -> np.ndarray:
+        """Solve ultra-weak mass projection for trial-space state jump from test functional `ell_full`."""
+        assert self.G_r is not None and self.P_free is not None
+        rhs_y = self.P_free @ ell_full
+        n_tf = self.G_r.shape[0]
+        n_tr = self.trial_space.n_dofs
+        solver = self._get_solver(0.0)
+        sol_aug = solver.solve(np.concatenate([rhs_y, np.zeros(n_tr, dtype=np.float64)]))
+        return sol_aug[n_tf:]
 
     def drop_solver(self, alpha: float) -> None:
         key = _alpha_key(alpha)
@@ -1324,7 +1387,9 @@ class ParabolicProblem:
         if save_times is not None and save_every_i != 1:
             raise ValueError("Cannot specify both `save_times` and `save_every != 1`.")
 
+        static_forms, reg_source, impulse_events = _partition_source_spec(self.source, self.space.mesh.dim)
         times_grid, dts = _build_time_grid(t_span, dt, n_steps)
+        times_grid, dts, impulse_schedule, inserted_mask = _schedule_impulses_on_grid(times_grid, impulse_events)
         t0, t_end = float(times_grid[0]), float(times_grid[-1])
         total_steps = len(dts)
 
@@ -1356,8 +1421,9 @@ class ParabolicProblem:
                 self.stiffness_form,
                 self.mass_form,
                 self._uw_diffusivity,
-                self.source,
+                reg_source,
                 self.bc,
+                static_forms=static_forms,
                 quad_order=q_eff,
                 backend=backend,
                 preconditioner=preconditioner,
@@ -1371,9 +1437,10 @@ class ParabolicProblem:
                 M_base,
                 A_base,
                 b_dg_static,
-                self.source,
+                reg_source,
                 self.bc,
                 kappa,
+                static_forms=static_forms,
                 quad_order=q_eff,
                 mass_lumping=mass_lumping,
                 backend=backend,
@@ -1381,6 +1448,9 @@ class ParabolicProblem:
                 refine_steps=refine_steps,
             )
             uw_diag_mode = False
+
+        imp_cache: dict[int, np.ndarray] = {}
+        imp_target_space = self.test_space if uw_diag_mode else self.space
 
         try:
             st_prev = engine.eval_bc_state(t0)
@@ -1417,19 +1487,39 @@ class ParabolicProblem:
             if not uw_diag_mode and getattr(engine, "P", None) is not None:
                 u0_full = engine.to_full(y_curr)
 
+            if 0 in impulse_schedule:
+                imp_vec0 = _assemble_impulse_vector(imp_target_space, impulse_schedule[0], t0, q_eff, imp_cache)
+                y_curr = y_curr + engine.solve_impulse_jump(imp_vec0)
+                u0_full = engine.to_full(y_curr)
+
             saved_times: list[float] = []
             saved_sols: list[np.ndarray] = []
             st_ptr = 0
 
-            def _record_interval(ta: float, ua: np.ndarray, tb: float, ub: np.ndarray, step_idx: int) -> None:
+            def _record_interval(
+                ta: float,
+                ua: np.ndarray,
+                tb: float,
+                ub: np.ndarray,
+                step_idx: int,
+                orig_idx: int = 0,
+                strict_upper: bool = False,
+            ) -> None:
                 nonlocal st_ptr
                 if target_save_times is None:
-                    if step_idx % save_every_i == 0 or step_idx == total_steps:
+                    should_save = (
+                        (save_every_i == 1)
+                        or (not inserted_mask[step_idx] and orig_idx % save_every_i == 0)
+                        or (step_idx == total_steps)
+                    )
+                    if should_save:
                         saved_times.append(tb)
                         saved_sols.append(ub)
                     return
                 tol_t = 1e-12 * max(1.0, t_end - t0)
-                while st_ptr < len(target_save_times) and target_save_times[st_ptr] <= tb + tol_t:
+                while st_ptr < len(target_save_times) and (
+                    target_save_times[st_ptr] < tb - tol_t if strict_upper else target_save_times[st_ptr] <= tb + tol_t
+                ):
                     ts = float(target_save_times[st_ptr])
                     if abs(ts - ta) <= tol_t:
                         u_interp = ua.copy()
@@ -1494,6 +1584,8 @@ class ParabolicProblem:
             b_prev_y: np.ndarray | None = None
             u_prev_full: np.ndarray = u0_full
             startup_alpha_to_drop: float | None = None
+            substep_age = 0
+            orig_step_idx = 0
 
             for step in range(total_steps):
                 t_n = float(times_grid[step])
@@ -1525,7 +1617,7 @@ class ParabolicProblem:
                     st_prev = st_next
                     b_prev_y = None
 
-                elif canon_method in ("crank_nicolson", "theta") or (canon_method == "rannacher" and step >= 1):
+                elif canon_method in ("crank_nicolson", "theta") or (canon_method == "rannacher" and substep_age >= 1):
                     if b_prev_y is None:
                         b_prev_y = engine.eval_total_rhs_y(t_n, st_prev)
                     one_m_th = 1.0 - th
@@ -1543,7 +1635,7 @@ class ParabolicProblem:
                     st_prev = st_next
                     b_prev_y = b_next
 
-                elif canon_method == "rannacher" and step == 0:
+                elif canon_method == "rannacher" and substep_age == 0:
                     # Two half-steps of Backward Euler with step dt_n / 2 (reuses CN matrix M + 0.5*dt*A!)
                     dt_half = 0.5 * dt_n
                     t_mid = t_n + dt_half
@@ -1568,7 +1660,7 @@ class ParabolicProblem:
                     y_next, st_prev, b_prev_y = _tr_bdf2_step(t_n, t_np1, y_curr, st_prev, b_prev_y)
 
                 elif canon_method == "bdf2":
-                    if step == 0:
+                    if substep_age == 0:
                         y_next, st_prev, b_prev_y = _tr_bdf2_step(t_n, t_np1, y_curr, st_prev, b_prev_y)
                         startup_alpha_to_drop = _TR_BDF2_D * dt_n
                     else:
@@ -1587,7 +1679,7 @@ class ParabolicProblem:
                         b_prev_y = b_next
 
                 elif canon_method == "bdf3":
-                    if step < 2:
+                    if substep_age < 2:
                         y_next, st_prev, b_prev_y = _tr_bdf2_step(t_n, t_np1, y_curr, st_prev, b_prev_y)
                         startup_alpha_to_drop = _TR_BDF2_D * dt_n
                     else:
@@ -1611,6 +1703,10 @@ class ParabolicProblem:
                     raise RuntimeError(f"Unhandled method '{canon_method}'.")
 
                 y_curr = y_next
+                substep_age += 1
+                if not inserted_mask[step + 1]:
+                    orig_step_idx += 1
+
                 if canon_method in ("bdf2", "bdf3"):
                     y_hist.append(y_curr)
                     t_hist.append(t_np1)
@@ -1619,15 +1715,36 @@ class ParabolicProblem:
                         y_hist.pop(0)
                         t_hist.pop(0)
 
-                need_full = (
-                    (callback is not None)
-                    or (target_save_times is not None)
-                    or ((step + 1) % save_every_i == 0)
+                if (step + 1) in impulse_schedule:
+                    if target_save_times is not None:
+                        tol_t = 1e-12 * max(1.0, t_end - t0)
+                        if st_ptr < len(target_save_times) and target_save_times[st_ptr] < t_np1 - tol_t:
+                            u_pre_full = engine.to_full(y_curr)
+                            _record_interval(
+                                t_n, u_prev_full, t_np1, u_pre_full, step + 1, orig_step_idx, strict_upper=True
+                            )
+                    box_imp = [y_curr]
+                    engine.sync_operators(st_prev, box_imp)
+                    y_curr = box_imp[0]
+                    imp_vec = _assemble_impulse_vector(
+                        imp_target_space, impulse_schedule[step + 1], t_np1, q_eff, imp_cache
+                    )
+                    y_curr = y_curr + engine.solve_impulse_jump(imp_vec)
+                    substep_age = 0
+                    b_prev_y = None
+                    if canon_method in ("bdf2", "bdf3"):
+                        y_hist = [y_curr]
+                        t_hist = [t_np1]
+
+                should_save_step = (
+                    (save_every_i == 1)
+                    or (not inserted_mask[step + 1] and orig_step_idx % save_every_i == 0)
                     or ((step + 1) == total_steps)
                 )
+                need_full = (callback is not None) or (target_save_times is not None) or should_save_step
                 if need_full:
                     u_curr_full = engine.to_full(y_curr)
-                    _record_interval(t_n, u_prev_full, t_np1, u_curr_full, step + 1)
+                    _record_interval(t_n, u_prev_full, t_np1, u_curr_full, step + 1, orig_step_idx)
                     if callback is not None:
                         callback(step + 1, t_np1, u_curr_full)
                     u_prev_full = u_curr_full

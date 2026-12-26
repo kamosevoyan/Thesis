@@ -45,6 +45,7 @@ from fem.forms.ultra_weak import (
 )
 from fem.reference.quadrature import validate_quad_order
 from fem.solvers.linear import FactorizedLinearSolver
+from fem.time.impulse import _assemble_impulse_vector, _partition_source_spec, _schedule_impulses_on_grid
 from fem.time.parabolic import (
     _alpha_key,
     _bc_essential_time_flag,
@@ -291,6 +292,7 @@ class _HyperbolicOperatorEngine:
         kappa,
         absorbing_coeff,
         *,
+        static_forms: Sequence[LinearForm] = (),
         quad_order: int | None,
         mass_lumping: bool,
         backend: str,
@@ -305,6 +307,7 @@ class _HyperbolicOperatorEngine:
         self.A_base = A_base
         self.b_dg_static = b_dg_static
         self.source_spec = source_spec
+        self.static_forms = tuple(static_forms)
         self.bc_spec = bc_spec
         self.kappa = kappa
         self.absorbing_coeff = absorbing_coeff
@@ -349,6 +352,11 @@ class _HyperbolicOperatorEngine:
         self._synced_state: _HyperbolicBCState | None = None
 
     def _init_source(self) -> None:
+        if self.static_forms:
+            b_st = np.zeros(self.n_full, dtype=np.float64)
+            for lf in self.static_forms:
+                lf.assemble(self.space, b_st, quad_order=self.quad_order)
+            self._b_src_static = self._b_src_static + b_st
         src = self.source_spec
         if src is None:
             self._src_kind = "static"
@@ -731,6 +739,7 @@ class _HyperbolicOperatorEngine:
         key = _pair_key(eff_c, eff_a)
         cached = self._solvers.get(key)
         if cached is not None:
+            self._solvers[key] = self._solvers.pop(key)
             return cached
 
         L = self.M_y
@@ -760,11 +769,27 @@ class _HyperbolicOperatorEngine:
             pre = self.preconditioner
             sp_arg = self.space if (self.P is None and self.Q is None and K_sys.shape[0] == self.n_full) else None
 
+        mass_key = _pair_key(0.0, 0.0)
+        if len(self._solvers) >= 6:
+            for old_k in list(self._solvers.keys()):
+                if old_k != mass_key:
+                    _, old_solver = self._solvers.pop(old_k)
+                    if old_solver is not None:
+                        old_solver.close()
+                    break
+
         solver = FactorizedLinearSolver(
             K_sys, backend=self.backend, preconditioner=pre, space=sp_arg, refine_steps=self.refine_steps
         )
         self._solvers[key] = (L, solver)
         return L, solver
+
+    def solve_impulse_jump(self, b_full: np.ndarray) -> np.ndarray:
+        """Solve `M_y dy = rhs_to_y(b_full)` subject to homogeneous essential and saddle constraints."""
+        rhs_y = self.rhs_to_y(b_full)
+        z_bc = np.zeros(len(self.bc_dofs), dtype=np.float64)
+        z_d = np.zeros(self.B_elim.shape[0], dtype=np.float64) if self.B_elim is not None else None
+        return self.solve_linear_step(0.0, 0.0, rhs_y, z_bc, z_d)
 
     def solve_linear_step(
         self, c_c: float, c_a: float, rhs_y: np.ndarray, bc_vals: np.ndarray, d_rhs: np.ndarray | None = None
@@ -831,6 +856,7 @@ class _UltraWeakHyperbolicEngine:
         source_spec,
         bc_spec,
         *,
+        static_forms: Sequence[LinearForm] = (),
         quad_order: int | None,
         backend: str,
         preconditioner: str | None,
@@ -846,6 +872,7 @@ class _UltraWeakHyperbolicEngine:
         self.kappa = float(wave_speed_sq)
         self.dim = trial_space.mesh.dim
         self.source_spec = source_spec
+        self.static_forms = tuple(static_forms)
         self.bc_spec = bc_spec
         self.quad_order = quad_order
         self.backend = backend
@@ -907,6 +934,14 @@ class _UltraWeakHyperbolicEngine:
         return self.C_vu_r is not None
 
     def _init_source(self) -> None:
+        if self.static_forms:
+            _assemble_linear_forms_into(
+                self.test_space,
+                self.static_forms,
+                self._ell_src_static,
+                quad_order=self.quad_order,
+                context="HyperbolicProblem",
+            )
         src = self.source_spec
         if src is None:
             self._src_kind = "static"
@@ -1080,6 +1115,7 @@ class _UltraWeakHyperbolicEngine:
         key = _pair_key(eff_c, eff_a)
         cached = self._solvers.get(key)
         if cached is not None:
+            self._solvers[key] = self._solvers.pop(key)
             return cached
 
         assert self.G_r is not None and self.M_vu_r is not None and self.B_stiff_r is not None
@@ -1092,11 +1128,22 @@ class _UltraWeakHyperbolicEngine:
             B_r, "UltraWeakHyperbolic", self.trial_space.element.name, self.test_space.element.name
         )
         K_sys = bmat([[self.G_r, B_r], [B_r.T, None]], format="csc")
+        mass_key = _pair_key(0.0, 0.0)
+        if len(self._solvers) >= 6:
+            for old_k in list(self._solvers.keys()):
+                if old_k != mass_key:
+                    self._solvers.pop(old_k).close()
+                    break
         solver = FactorizedLinearSolver(
             K_sys, backend=self.backend, preconditioner=self.preconditioner, space=None, refine_steps=self.refine_steps
         )
         self._solvers[key] = solver
         return solver
+
+    def solve_impulse_jump(self, ell_full: np.ndarray) -> np.ndarray:
+        """Solve ultra-weak mass projection for trial-space velocity jump from test functional `ell_full`."""
+        assert self.P_free is not None
+        return self.solve_linear_step(0.0, 0.0, self.P_free @ ell_full, np.zeros(0, dtype=np.float64), None)
 
     def solve_linear_step(
         self, c_c: float, c_a: float, rhs_y: np.ndarray, bc_vals: np.ndarray, d_rhs: np.ndarray | None = None
@@ -1166,7 +1213,8 @@ class HyperbolicProblem:
                 )
             if damping_form is not None and not isinstance(damping_form, MassForm):
                 raise TypeError(
-                    f"Ultra-weak HyperbolicProblem damping_form must be MassForm or None, got {type(damping_form).__name__}."
+                    "Ultra-weak HyperbolicProblem damping_form must be MassForm or None, "
+                    f"got {type(damping_form).__name__}."
                 )
             self._uw_wave_speed_sq: float = 1.0
         else:
@@ -1307,7 +1355,9 @@ class HyperbolicProblem:
         if save_times is not None and save_every_i != 1:
             raise ValueError("Cannot specify both `save_times` and `save_every != 1`.")
 
+        static_forms, reg_source, impulse_events = _partition_source_spec(self.source, self.space.mesh.dim)
         times_grid, dts = _build_time_grid(t_span, dt, n_steps)
+        times_grid, dts, impulse_schedule, inserted_mask = _schedule_impulses_on_grid(times_grid, impulse_events)
         t0, t_end = float(times_grid[0]), float(times_grid[-1])
         total_steps = len(dts)
 
@@ -1342,8 +1392,9 @@ class HyperbolicProblem:
                 self.damping_form,
                 self.rayleigh,
                 self._uw_wave_speed_sq,
-                self.source,
+                reg_source,
                 self.bc,
+                static_forms=static_forms,
                 quad_order=q_eff,
                 backend=backend,
                 preconditioner=preconditioner,
@@ -1358,10 +1409,11 @@ class HyperbolicProblem:
                 C_base,
                 A_base,
                 b_dg_static,
-                self.source,
+                reg_source,
                 self.bc,
                 kappa,
                 self._absorbing_coeff,
+                static_forms=static_forms,
                 quad_order=q_eff,
                 mass_lumping=mass_lumping,
                 backend=backend,
@@ -1370,6 +1422,9 @@ class HyperbolicProblem:
             )
             uw_mode = False
 
+        imp_cache: dict[int, np.ndarray] = {}
+        imp_target_space = self.test_space if uw_mode else self.space
+
         try:
             st0 = engine.eval_bc_state(t0)
             engine.sync_operators(st0)
@@ -1377,7 +1432,8 @@ class HyperbolicProblem:
             if canon_method in ("leapfrog", "rk4") and engine.B_elim is not None:
                 raise ValueError(
                     f"Explicit method '{canon_method}' does not support saddle-point LagrangeMultiplierDirichletBC; "
-                    "use an implicit method ('newmark', 'generalized_alpha', 'hht_alpha', or 'bathe') or strong/Nitsche BCs."
+                    "use an implicit method ('newmark', 'generalized_alpha', 'hht_alpha', or 'bathe') "
+                    "or strong/Nitsche BCs."
                 )
 
             v_bc0, a_bc0, d_dot0, d_ddot0 = engine.eval_bc_time_derivs(t0, st0, float(dts[0]))
@@ -1451,6 +1507,11 @@ class HyperbolicProblem:
                 u0_full = engine.to_full(y_u)
                 v0_full = engine.to_full(y_v)
 
+            if 0 in impulse_schedule:
+                imp_vec0 = _assemble_impulse_vector(imp_target_space, impulse_schedule[0], t0, q_eff, imp_cache)
+                y_v = y_v + engine.solve_impulse_jump(imp_vec0)
+                v0_full = engine.to_full(y_v)
+
             # Consistent initial acceleration a0: M a0 = b(t0) - C v0 - A u0
             b0_y = engine.eval_total_rhs_y(t0, st0)
             rhs_a0 = b0_y - engine.apply_C(y_v) - engine.apply_A(y_u)
@@ -1477,10 +1538,17 @@ class HyperbolicProblem:
                 ab: np.ndarray,
                 eb: float | None,
                 step_idx: int,
+                orig_idx: int = 0,
+                strict_upper: bool = False,
             ) -> None:
                 nonlocal st_ptr
                 if target_save_times is None:
-                    if step_idx % save_every_i == 0 or step_idx == total_steps:
+                    should_save = (
+                        (save_every_i == 1)
+                        or (not inserted_mask[step_idx] and orig_idx % save_every_i == 0)
+                        or (step_idx == total_steps)
+                    )
+                    if should_save:
                         saved_times.append(tb)
                         saved_u.append(ub)
                         saved_v.append(vb)
@@ -1489,7 +1557,9 @@ class HyperbolicProblem:
                             saved_e.append(eb)
                     return
                 tol_t = 1e-12 * max(1.0, t_end - t0)
-                while st_ptr < len(target_save_times) and target_save_times[st_ptr] <= tb + tol_t:
+                while st_ptr < len(target_save_times) and (
+                    target_save_times[st_ptr] < tb - tol_t if strict_upper else target_save_times[st_ptr] <= tb + tol_t
+                ):
                     ts = float(target_save_times[st_ptr])
                     if abs(ts - ta) <= tol_t:
                         ui, vi, ai, ei = ua.copy(), va.copy(), aa.copy(), ea
@@ -1587,6 +1657,7 @@ class HyperbolicProblem:
                         b_eff = b_eff - engine.apply_C(v_bc_vec)
                 return b_eff, u_bc_vec, v_bc_vec, a_bc_vec
 
+            orig_step_idx = 0
             for step in range(total_steps):
                 t_n = float(times_grid[step])
                 t_np1 = float(times_grid[step + 1])
@@ -1762,12 +1833,50 @@ class HyperbolicProblem:
                 else:
                     raise RuntimeError(f"Unhandled method '{canon_method}'.")
 
-                need_full = (
-                    (callback is not None)
-                    or (target_save_times is not None)
-                    or ((step + 1) % save_every_i == 0)
+                if not inserted_mask[step + 1]:
+                    orig_step_idx += 1
+
+                if (step + 1) in impulse_schedule:
+                    if target_save_times is not None:
+                        tol_t = 1e-12 * max(1.0, t_end - t0)
+                        if st_ptr < len(target_save_times) and target_save_times[st_ptr] < t_np1 - tol_t:
+                            u_pre_full = engine.to_full(y_u)
+                            v_pre_full = engine.to_full(y_v)
+                            a_pre_full = engine.to_full(y_a)
+                            e_pre = engine.compute_energy(y_u, y_v) if eff_track_energy else None
+                            _record_interval(
+                                t_n,
+                                u_prev_full,
+                                v_prev_full,
+                                a_prev_full,
+                                e_prev,
+                                t_np1,
+                                u_pre_full,
+                                v_pre_full,
+                                a_pre_full,
+                                e_pre,
+                                step + 1,
+                                orig_step_idx,
+                                strict_upper=True,
+                            )
+                    box_imp = [y_u, y_v, y_a]
+                    engine.sync_operators(st_prev, box_imp)
+                    y_u, y_v, y_a = box_imp
+                    imp_vec = _assemble_impulse_vector(
+                        imp_target_space, impulse_schedule[step + 1], t_np1, q_eff, imp_cache
+                    )
+                    y_v = y_v + engine.solve_impulse_jump(imp_vec)
+                    _, a_bc_imp, _, d_dd_imp = engine.eval_bc_time_derivs(t_np1, st_prev, dt_n)
+                    b_imp_rhs = engine.eval_total_rhs_y(t_np1, st_prev)
+                    rhs_a_post = b_imp_rhs - engine.apply_C(y_v) - engine.apply_A(y_u)
+                    y_a = engine.solve_linear_step(0.0, 0.0, rhs_a_post, a_bc_imp, d_dd_imp)
+
+                should_save_step = (
+                    (save_every_i == 1)
+                    or (not inserted_mask[step + 1] and orig_step_idx % save_every_i == 0)
                     or ((step + 1) == total_steps)
                 )
+                need_full = (callback is not None) or (target_save_times is not None) or should_save_step
                 if need_full:
                     u_curr_full = engine.to_full(y_u)
                     v_curr_full = engine.to_full(y_v)
@@ -1785,6 +1894,7 @@ class HyperbolicProblem:
                         a_curr_full,
                         e_curr,
                         step + 1,
+                        orig_step_idx,
                     )
                     if callback is not None:
                         callback(step + 1, t_np1, u_curr_full, v_curr_full)

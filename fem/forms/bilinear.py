@@ -83,23 +83,23 @@ def _diffusion_element_matrices(
     """Compute element diffusion matrices `int (kappa grad u) . grad v dx`."""
     if isinstance(kappa, (float, int, np.floating, np.integer)):
         k_val = float(kappa)
-        K = np.einsum("cqia,cqja,cq->cij", grads, grads, weights_detJ)
+        K = np.einsum("cqia,cqja,cq->cij", grads, grads, weights_detJ, optimize=True)
         return K if k_val == 1.0 else (k_val * K)
 
     if phys_pts is None:
         if isinstance(kappa, np.ndarray) and kappa.ndim == 2:
-            return np.einsum("ab,cqjb,cqia,cq->cij", kappa, grads, grads, weights_detJ)
+            return np.einsum("ab,cqjb,cqia,cq->cij", kappa, grads, grads, weights_detJ, optimize=True)
         raise ValueError("Spatially varying diffusivity kappa requires `phys_pts` during assembly.")
 
     kind, val = eval_diffusivity(kappa, phys_pts)
     if kind == "const_scalar":
-        K = np.einsum("cqia,cqja,cq->cij", grads, grads, weights_detJ)
+        K = np.einsum("cqia,cqja,cq->cij", grads, grads, weights_detJ, optimize=True)
         return K if val == 1.0 else (float(val) * K)
     if kind == "field_scalar":
-        return np.einsum("cq,cqia,cqja,cq->cij", val, grads, grads, weights_detJ)
+        return np.einsum("cq,cqia,cqja,cq->cij", val, grads, grads, weights_detJ, optimize=True)
     if kind == "const_tensor":
-        return np.einsum("ab,cqjb,cqia,cq->cij", val, grads, grads, weights_detJ)
-    return np.einsum("cqab,cqjb,cqia,cq->cij", val, grads, grads, weights_detJ)
+        return np.einsum("ab,cqjb,cqia,cq->cij", val, grads, grads, weights_detJ, optimize=True)
+    return np.einsum("cqab,cqjb,cqia,cq->cij", val, grads, grads, weights_detJ, optimize=True)
 
 
 def eval_normal_flux_and_kappa(
@@ -136,11 +136,11 @@ def eval_normal_flux_and_kappa(
         dnb = np.einsum("...ia,...a->...i", grads, normals)
         return val[..., None] * dnb, val
     if kind == "const_tensor":
-        q_n = np.einsum("ab,...ib,...a->...i", val, grads, normals)
-        k_n = np.einsum("...a,ab,...b->...", normals, val, normals)
+        q_n = np.einsum("ab,...ib,...a->...i", val, grads, normals, optimize=True)
+        k_n = np.einsum("...a,ab,...b->...", normals, val, normals, optimize=True)
         return q_n, k_n
-    q_n = np.einsum("...ab,...ib,...a->...i", val, grads, normals)
-    k_n = np.einsum("...a,...ab,...b->...", normals, val, normals)
+    q_n = np.einsum("...ab,...ib,...a->...i", val, grads, normals, optimize=True)
+    k_n = np.einsum("...a,...ab,...b->...", normals, val, normals, optimize=True)
     return q_n, k_n
 
 
@@ -208,12 +208,12 @@ class MassForm(BilinearForm):
     ) -> np.ndarray:
         if not callable(self.coeff):
             c_val = float(self.coeff)
-            M = np.einsum("cqi,cqj,cq->cij", basis.values, basis.values, weights_detJ)
+            M = np.einsum("cqi,cqj,cq->cij", basis.values, basis.values, weights_detJ, optimize=True)
             return M if c_val == 1.0 else (c_val * M)
         if phys_pts is None:
             raise ValueError("Spatially varying MassForm coeff requires `phys_pts` during assembly.")
         c_vals = eval_scalar_field(self.coeff, phys_pts)
-        return np.einsum("cq,cqi,cqj,cq->cij", c_vals, basis.values, basis.values, weights_detJ)
+        return np.einsum("cq,cqi,cqj,cq->cij", c_vals, basis.values, basis.values, weights_detJ, optimize=True)
 
 
 class AdvectionDiffusionForm(BilinearForm):
@@ -280,18 +280,20 @@ class AdvectionDiffusionForm(BilinearForm):
                 beta_vec = np.asarray(self.velocity, dtype=np.float64)
                 if beta_vec.shape != (dim,):
                     raise ValueError(f"Constant velocity must have shape ({dim},), got {beta_vec.shape}.")
-                K += np.einsum("a,cqja,cqi,cq->cij", beta_vec, basis.grads, basis.values, weights_detJ)
+                K += np.einsum("a,cqja,cqi,cq->cij", beta_vec, basis.grads, basis.values, weights_detJ, optimize=True)
             else:
                 beta = eval_vector_field(self.velocity, phys_pts)
-                K += np.einsum("cqa,cqja,cqi,cq->cij", beta, basis.grads, basis.values, weights_detJ)
+                K += np.einsum("cqa,cqja,cqi,cq->cij", beta, basis.grads, basis.values, weights_detJ, optimize=True)
 
         if callable(self.reaction):
             if phys_pts is None:
                 raise ValueError("Spatially varying reaction requires `phys_pts` during assembly.")
             r_vals = eval_scalar_field(self.reaction, phys_pts)
-            K += np.einsum("cq,cqi,cqj,cq->cij", r_vals, basis.values, basis.values, weights_detJ)
+            K += np.einsum("cq,cqi,cqj,cq->cij", r_vals, basis.values, basis.values, weights_detJ, optimize=True)
         elif float(self.reaction) != 0.0:
-            K += float(self.reaction) * np.einsum("cqi,cqj,cq->cij", basis.values, basis.values, weights_detJ)
+            K += float(self.reaction) * np.einsum(
+                "cqi,cqj,cq->cij", basis.values, basis.values, weights_detJ, optimize=True
+            )
 
         return K
 
@@ -318,10 +320,10 @@ class BiharmonicForm(BilinearForm):
         if basis.hess is None:
             raise ValueError("BiharmonicForm requires 2nd derivatives.")
         if self.variant == "hessian" and self.nu == 0.0:
-            return np.einsum("cqiab,cqjab,cq->cij", basis.hess, basis.hess, weights_detJ)
+            return np.einsum("cqiab,cqjab,cq->cij", basis.hess, basis.hess, weights_detJ, optimize=True)
         lap = basis.hess[..., 0, 0] + basis.hess[..., 1, 1]
         if self.variant == "laplacian" and self.nu == 1.0:
-            return np.einsum("cqi,cqj,cq->cij", lap, lap, weights_detJ)
-        hess_part = np.einsum("cqiab,cqjab,cq->cij", basis.hess, basis.hess, weights_detJ)
-        lap_part = np.einsum("cqi,cqj,cq->cij", lap, lap, weights_detJ)
+            return np.einsum("cqi,cqj,cq->cij", lap, lap, weights_detJ, optimize=True)
+        hess_part = np.einsum("cqiab,cqjab,cq->cij", basis.hess, basis.hess, weights_detJ, optimize=True)
+        lap_part = np.einsum("cqi,cqj,cq->cij", lap, lap, weights_detJ, optimize=True)
         return (1.0 - self.nu) * hess_part + self.nu * lap_part

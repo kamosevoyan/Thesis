@@ -103,17 +103,18 @@ def evaluate_at_points(
     has_grads = max_deriv >= 1 and el.max_supported_deriv >= 1
     has_hess = max_deriv >= 2 and el.max_supported_deriv >= 2
     has_d3 = max_deriv >= 3 and el.max_supported_deriv >= 3
-    vals = np.empty(n_pts, dtype=np.float64)
-    grads = np.empty((n_pts, mesh.dim), dtype=np.float64) if has_grads else None
-    hess = np.empty((n_pts, mesh.dim, mesh.dim), dtype=np.float64) if has_hess else None
-    d3 = np.empty((n_pts, mesh.dim, mesh.dim, mesh.dim), dtype=np.float64) if has_d3 else None
+    vals = np.zeros(n_pts, dtype=np.float64)
+    grads = np.zeros((n_pts, mesh.dim), dtype=np.float64) if has_grads else None
+    hess = np.zeros((n_pts, mesh.dim, mesh.dim), dtype=np.float64) if has_hess else None
+    d3 = np.zeros((n_pts, mesh.dim, mesh.dim, mesh.dim), dtype=np.float64) if has_d3 else None
     req_deriv = 3 if has_d3 else (2 if has_hess else (1 if has_grads else 0))
 
-    for i, pt in enumerate(pts):
-        matches = space.locate_point(pt, tol=tol)
+    matches_all = space.locate_points(pts, tol=tol)
+    cell_hits: dict[int, list[tuple[int, float, np.ndarray]]] = {}
+    for i, matches in enumerate(matches_all):
         if not matches:
             if fill_value is None:
-                raise ValueError(f"Point {pt.tolist()} lies outside the mesh.")
+                raise ValueError(f"Point {pts[i].tolist()} lies outside the mesh.")
             vals[i] = fill_value
             if grads is not None:
                 grads[i] = fill_value
@@ -122,41 +123,40 @@ def evaluate_at_points(
             if d3 is not None:
                 d3[i] = fill_value
             continue
-
-        val_acc = 0.0
-        grad_acc = np.zeros(mesh.dim, dtype=np.float64) if grads is not None else None
-        hess_acc = np.zeros((mesh.dim, mesh.dim), dtype=np.float64) if hess is not None else None
-        d3_acc = np.zeros((mesh.dim, mesh.dim, mesh.dim), dtype=np.float64) if d3 is not None else None
-        for cid, ref_pt in matches:
-            grp, loc = space.cell_group_for(cid)
-            el_c = grp.element
-            c_arr = np.array([cid], dtype=np.int64)
-            geom = (
-                aff_map.evaluate(mesh, ref_pt[None, :], c_arr)
-                if grp.is_affine
-                else space.geometry_map.evaluate(
-                    mesh, ref_pt[None, :], c_arr, compute_hess=(req_deriv >= 2), compute_d3=(req_deriv >= 3)
-                )
-            )
-            tab = el_c.tabulate(ref_pt[None, :], max_deriv=req_deriv)
-            basis = el_c.pushforward(tab, geom, mesh, c_arr, is_affine=grp.is_affine, geometry_map=space.geometry_map)
-            u_loc = u_h[grp.cell_dofs[loc]]
-            val_acc += float(np.dot(u_loc, basis.values[0, 0]))
-            if grad_acc is not None and basis.grads is not None:
-                grad_acc += np.einsum("i,ia->a", u_loc, basis.grads[0, 0])
-            if hess_acc is not None and basis.hess is not None:
-                hess_acc += np.einsum("i,iab->ab", u_loc, basis.hess[0, 0])
-            if d3_acc is not None and basis.d3 is not None:
-                d3_acc += np.einsum("i,iabd->abd", u_loc, basis.d3[0, 0])
-
         inv_m = 1.0 / len(matches)
-        vals[i] = val_acc * inv_m
-        if grads is not None and grad_acc is not None:
-            grads[i] = grad_acc * inv_m
-        if hess is not None and hess_acc is not None:
-            hess[i] = hess_acc * inv_m
-        if d3 is not None and d3_acc is not None:
-            d3[i] = d3_acc * inv_m
+        for cid, ref_pt in matches:
+            cell_hits.setdefault(cid, []).append((i, inv_m, ref_pt))
+
+    for cid, entries in cell_hits.items():
+        grp, loc = space.cell_group_for(cid)
+        el_c = grp.element
+        c_arr = np.array([cid], dtype=np.int64)
+        p_ids = np.array([e[0] for e in entries], dtype=np.int64)
+        wts = np.array([e[1] for e in entries], dtype=np.float64)
+        ref_arr = np.vstack([e[2] for e in entries])
+
+        geom = (
+            aff_map.evaluate(mesh, ref_arr, c_arr)
+            if grp.is_affine
+            else space.geometry_map.evaluate(
+                mesh, ref_arr, c_arr, compute_hess=(req_deriv >= 2), compute_d3=(req_deriv >= 3)
+            )
+        )
+        tab = el_c.tabulate(ref_arr, max_deriv=req_deriv)
+        basis = el_c.pushforward(tab, geom, mesh, c_arr, is_affine=grp.is_affine, geometry_map=space.geometry_map)
+        u_loc = u_h[grp.cell_dofs[loc]]
+
+        vals_c = basis.values[0] @ u_loc
+        np.add.at(vals, p_ids, wts * vals_c)
+        if grads is not None and basis.grads is not None:
+            grads_c = np.einsum("i,qia->qa", u_loc, basis.grads[0])
+            np.add.at(grads, p_ids, wts[:, None] * grads_c)
+        if hess is not None and basis.hess is not None:
+            hess_c = np.einsum("i,qiab->qab", u_loc, basis.hess[0])
+            np.add.at(hess, p_ids, wts[:, None, None] * hess_c)
+        if d3 is not None and basis.d3 is not None:
+            d3_c = np.einsum("i,qiabd->qabd", u_loc, basis.d3[0])
+            np.add.at(d3, p_ids, wts[:, None, None, None] * d3_c)
 
     out: dict[str, np.ndarray] = {"values": vals}
     if grads is not None:
@@ -272,12 +272,20 @@ def compute_errors(
     l2_err = float(np.sqrt(l2_sq))
 
     # Nodal Linf error on scalar 'u' DOFs
-    u_mask = np.array(
-        [
-            dt == "u" or str(dt).startswith("u_") or (len(str(dt)) >= 2 and str(dt)[0] == "u" and str(dt)[1:].isdigit())
-            for dt in space.dof_types
-        ]
-    )
+    if (
+        getattr(space.element, "name", "") == "RannacherTurek"
+        and getattr(space.element, "variant", "midpoint") == "mean"
+    ):
+        u_mask = np.zeros(space.n_dofs, dtype=bool)
+    else:
+        u_mask = np.array(
+            [
+                dt == "u"
+                or str(dt).startswith("u_")
+                or (len(str(dt)) >= 2 and str(dt)[0] == "u" and str(dt)[1:].isdigit())
+                for dt in space.dof_types
+            ]
+        )
     if np.any(u_mask):
         pts_u = space.dof_coords[u_mask]
         u_ex_nodal = np.asarray(u_exact(*[pts_u[:, d] for d in range(mesh.dim)]), dtype=np.float64)

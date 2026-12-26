@@ -6,6 +6,7 @@ from typing import Sequence
 
 import numpy as np
 from scipy.sparse import csc_matrix, diags
+from scipy.sparse.csgraph import connected_components
 
 from fem.assembly import assemble_matrix, assemble_vector
 from fem.bc.conditions import CompositeBC
@@ -13,21 +14,53 @@ from fem.forms.bilinear import BilinearForm, MassForm
 from fem.forms.linear import LinearForm, ScalarOrFn, SourceLinearForm, eval_scalar_field
 from fem.solvers.linear import solve_linear
 
+_VALID_LUMPING_ELEMENTS = frozenset({"P1", "Q1", "P1_3D", "CR", "DG_P0", "DG_Q0"})
 
-def lump_mass_matrix(M: csc_matrix) -> csc_matrix:
-    """Compute row-sum lumped diagonal mass matrix, validating strict positivity."""
+
+def lump_mass_matrix(M: csc_matrix, space=None) -> csc_matrix:
+    """Compute row-sum lumped diagonal mass matrix, validating element compatibility and strict positivity."""
+    if space is not None:
+        el = space.element
+        if el.name not in _VALID_LUMPING_ELEMENTS:
+            raise ValueError(
+                f"Row-sum mass lumping is not valid for element '{el.name}' (degree={el.degree}); "
+                "supported elements are 'P1', 'Q1', 'P1_3D', 'CR', 'DG_P0', 'DG_Q0'."
+            )
+
     M_csc = M.tocsc().astype(np.float64, copy=False)
     diag = np.asarray(M_csc.sum(axis=1)).ravel()
     if len(diag) == 0 or not np.all(np.isfinite(diag)):
         raise ValueError("lump_mass_matrix received an empty or non-finite mass matrix.")
     min_d = float(np.min(diag))
     max_d = float(np.max(diag))
-    if min_d <= 1e-14 * max(abs(max_d), 1.0):
+    scale = max(abs(max_d), 1.0)
+    if min_d <= 1e-14 * scale:
         raise ValueError(
             f"Row-sum mass lumping produced non-positive diagonal entries (min={min_d:.3e}); "
             "row-sum lumping is only valid for linear nodal Lagrange or piecewise-constant DG spaces "
-            "(e.g. 'P1', 'Q1', 'P1_3D', 'DG_P0', 'DG_Q0')."
+            "(e.g. 'P1', 'Q1', 'P1_3D', 'CR', 'DG_P0', 'DG_Q0')."
         )
+    if space is None:
+        coo = M_csc.tocoo()
+        off = coo.data[coo.row != coo.col]
+        if len(off) > 0:
+            min_off = float(np.min(off))
+            if min_off < -1e-12 * scale:
+                raise ValueError(
+                    f"Row-sum mass lumping rejected mass matrix with negative off-diagonal entries "
+                    f"(min_off={min_off:.3e}); row-sum lumping is only valid for linear nodal Lagrange or "
+                    "piecewise-constant DG spaces (e.g. 'P1', 'Q1', 'P1_3D', 'CR', 'DG_P0', 'DG_Q0')."
+                )
+            row_nnz = np.diff(M_csc.indptr)
+            n_comp, _ = connected_components(M_csc, directed=False)
+            min_nnz = int(row_nnz.min())
+            max_nnz = int(row_nnz.max())
+            if n_comp >= 2 and min_nnz >= 2 and min_nnz == max_nnz and n_comp * min_nnz == M_csc.shape[0]:
+                raise ValueError(
+                    "Row-sum mass lumping is invalid on higher-degree discontinuous spaces (e.g. 'DG_P1', 'DG_Q1') "
+                    "because lumping uncoupled element mass blocks distorts linear-mode inertia; "
+                    "use consistent mass or 'DG_P0'/'DG_Q0'."
+                )
     return diags(diag, format="csc")
 
 
@@ -97,7 +130,7 @@ def project_l2(
     m_form = MassForm() if mass_form is None else mass_form
     M = assemble_matrix(space, m_form, quad_order=quad_order)
     if mass_lumping:
-        M = lump_mass_matrix(M)
+        M = lump_mass_matrix(M, space=space)
 
     coeff = getattr(m_form, "coeff", 1.0)
     if isinstance(fn, LinearForm) or isinstance(fn, (list, tuple)):

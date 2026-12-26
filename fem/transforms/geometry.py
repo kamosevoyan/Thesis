@@ -329,8 +329,8 @@ class FVSDiagonalMap(GeometryMap):
 
 
 def _eval_cubic_hermite_10_ref(
-    ref_pts: np.ndarray, compute_hess: bool = False
-) -> tuple[np.ndarray, np.ndarray, np.ndarray | None]:
+    ref_pts: np.ndarray, compute_hess: bool = False, compute_d3: bool = False
+) -> tuple[np.ndarray, np.ndarray, np.ndarray | None, np.ndarray | None]:
     """Evaluate 10-DOF cubic Hermite mapping basis on reference triangle.
 
     DOFs: [v0, v1, v2, dv0_e2(v0->v1), dv0_e1(v0->v2),
@@ -346,7 +346,7 @@ def _eval_cubic_hermite_10_ref(
     N = mon_val @ C.T
     dN = np.stack([mon_dx @ C.T, mon_dy @ C.T], axis=-1)
     ddN = None
-    if compute_hess:
+    if compute_hess or compute_d3:
         mon_dxx = np.stack(
             [p * (p - 1) * (x ** max(p - 2, 0)) * (y**q) if p > 1 else np.zeros_like(x) for p, q in exps], axis=1
         )
@@ -368,7 +368,44 @@ def _eval_cubic_hermite_10_ref(
         ddN[:, :, 0, 1] = hxy
         ddN[:, :, 1, 0] = hxy
         ddN[:, :, 1, 1] = hyy
-    return N, dN, ddN
+    d3N = None
+    if compute_d3:
+        mon_dxxx = np.stack(
+            [p * (p - 1) * (p - 2) * (x ** max(p - 3, 0)) * (y**q) if p >= 3 else np.zeros_like(x) for p, q in exps],
+            axis=1,
+        )
+        mon_dxxy = np.stack(
+            [
+                p * (p - 1) * q * (x ** max(p - 2, 0)) * (y ** max(q - 1, 0))
+                if (p >= 2 and q >= 1)
+                else np.zeros_like(x)
+                for p, q in exps
+            ],
+            axis=1,
+        )
+        mon_dxyy = np.stack(
+            [
+                p * q * (q - 1) * (x ** max(p - 1, 0)) * (y ** max(q - 2, 0))
+                if (p >= 1 and q >= 2)
+                else np.zeros_like(x)
+                for p, q in exps
+            ],
+            axis=1,
+        )
+        mon_dyyy = np.stack(
+            [q * (q - 1) * (q - 2) * (x**p) * (y ** max(q - 3, 0)) if q >= 3 else np.zeros_like(x) for p, q in exps],
+            axis=1,
+        )
+        d_xxx = mon_dxxx @ C.T
+        d_xxy = mon_dxxy @ C.T
+        d_xyy = mon_dxyy @ C.T
+        d_yyy = mon_dyyy @ C.T
+        d3N = np.empty((len(x), 10, 2, 2, 2), dtype=np.float64)
+        d3N[:, :, 0, 0, 0] = d_xxx
+        d3N[:, :, 0, 0, 1] = d3N[:, :, 0, 1, 0] = d3N[:, :, 1, 0, 0] = d_xxy
+        d3N[:, :, 0, 1, 1] = d3N[:, :, 1, 0, 1] = d3N[:, :, 1, 1, 0] = d_xyy
+        d3N[:, :, 1, 1, 1] = d_yyy
+    return N, dN, ddN, d3N
 
 
 _HERMITE10_CACHE: tuple[np.ndarray, list[tuple[int, int]]] | None = None
@@ -500,7 +537,9 @@ class CubicHermiteBoundaryMap(GeometryMap):
         self.validate_mesh(mesh)
         ref_pts = np.asarray(ref_pts, dtype=np.float64)
         c_idx = np.arange(mesh.n_cells) if cell_indices is None else np.asarray(cell_indices)
-        N, dN, ddN = _eval_cubic_hermite_10_ref(ref_pts, compute_hess=(compute_hess or compute_d3))
+        N, dN, ddN, d3N = _eval_cubic_hermite_10_ref(
+            ref_pts, compute_hess=(compute_hess or compute_d3), compute_d3=compute_d3
+        )
         ctrl = self._cell_control_points(mesh, c_idx)
         phys_pts = np.einsum("qi,cid->cqd", N, ctrl)
         J = np.einsum("cia,qib->cqab", ctrl, dN)
@@ -508,7 +547,8 @@ class CubicHermiteBoundaryMap(GeometryMap):
         det_J = np.linalg.det(J)
         abs_det_J = np.abs(det_J)
         H_F = np.einsum("cia,qipr->cqapr", ctrl, ddN) if ((compute_hess or compute_d3) and ddN is not None) else None
-        return GeometryData(phys_pts=phys_pts, J=J, J_inv=J_inv, det_J=det_J, abs_det_J=abs_det_J, H_F=H_F)
+        D3_F = np.einsum("cia,qiprs->cqaprs", ctrl, d3N, optimize=True) if (compute_d3 and d3N is not None) else None
+        return GeometryData(phys_pts=phys_pts, J=J, J_inv=J_inv, det_J=det_J, abs_det_J=abs_det_J, H_F=H_F, D3_F=D3_F)
 
 
 # Fixed orientation-preserving affine pullbacks R_{e*}: (xi, eta) -> (u, v) = (lambda_a, lambda_b)

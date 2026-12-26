@@ -47,6 +47,7 @@ from fem.reference.quadrature import validate_quad_order
 from fem.solvers.linear import FactorizedLinearSolver
 from fem.time.parabolic import (
     _alpha_key,
+    _bc_essential_time_flag,
     _bc_time_flags,
     _bind_bc_instance,
     _build_time_grid,
@@ -322,7 +323,10 @@ class _HyperbolicOperatorEngine:
         # BC time-dependence flags
         self._bc_is_factory = callable(bc_spec)
         self._bc_has_time_vals, self._bc_has_time_mat = _bc_hyperbolic_time_flags(bc_spec, self.dim)
+        self._bc_has_time_essential = _bc_essential_time_flag(bc_spec, self.dim)
         self._static_bc_state: _HyperbolicBCState | None = None
+        self._static_bc_vals: np.ndarray = np.zeros(0, dtype=np.float64)
+        self._static_d_rhs: np.ndarray | None = None
 
         # Cached transformed matrices & factorized solvers
         self.P: csc_matrix | None = None
@@ -456,21 +460,37 @@ class _HyperbolicOperatorEngine:
         else:
             C_w = None
 
-        P, _, _ = comp.build_prolongation()
-        Q, bc_dofs, bc_vals = comp.build_constraint_transform()
+        if (
+            self._initialized
+            and not self._bc_has_time_essential
+            and not self._bc_has_time_mat
+            and not self._bc_is_factory
+        ):
+            P = self.P
+            Q = self.Q
+            bc_dofs = self.bc_dofs
+            bc_vals = self._static_bc_vals
+            B_full = self.B_full
+            d_rhs = self._static_d_rhs
+        else:
+            P, _, _ = comp.build_prolongation()
+            Q, bc_dofs, bc_vals = comp.build_constraint_transform()
 
-        B_full: csc_matrix | None = None
-        d_rhs: np.ndarray | None = None
-        if comp.saddle_bcs:
-            B_list, d_list = [], []
-            for sbc in comp.saddle_bcs:
-                Bi, di = sbc.build_constraint_system()
-                if Bi.shape[0] > 0:
-                    B_list.append(Bi)
-                    d_list.append(di)
-            if B_list:
-                B_full = vstack(B_list, format="csc")
-                d_rhs = np.concatenate(d_list)
+            B_full = None
+            d_rhs = None
+            if comp.saddle_bcs:
+                B_list, d_list = [], []
+                for sbc in comp.saddle_bcs:
+                    Bi, di = sbc.build_constraint_system()
+                    if Bi.shape[0] > 0:
+                        B_list.append(Bi)
+                        d_list.append(di)
+                if B_list:
+                    B_full = vstack(B_list, format="csc")
+                    d_rhs = np.concatenate(d_list)
+            if not self._bc_has_time_essential and not self._bc_has_time_mat and not self._bc_is_factory:
+                self._static_bc_vals = bc_vals
+                self._static_d_rhs = d_rhs
 
         st = _HyperbolicBCState(
             t=float(t),
@@ -494,7 +514,7 @@ class _HyperbolicOperatorEngine:
         """Compute `(v_bc, a_bc, d_dot, d_ddot)` for time-varying essential/saddle BCs at time `t`."""
         n_bc = len(st_t.bc_vals)
         d_zero = None if st_t.d_rhs is None else np.zeros_like(st_t.d_rhs)
-        if not self._bc_has_time_vals or (n_bc == 0 and st_t.d_rhs is None):
+        if not self._bc_has_time_essential or (n_bc == 0 and st_t.d_rhs is None):
             return np.zeros(n_bc, dtype=np.float64), np.zeros(n_bc, dtype=np.float64), d_zero, d_zero
 
         def _valid_st(cand: _HyperbolicBCState) -> bool:
@@ -1176,7 +1196,7 @@ class HyperbolicProblem:
     ) -> tuple[csc_matrix, csc_matrix | None, csc_matrix, np.ndarray]:
         M_base = assemble_matrix(self.space, self.mass_form, quad_order=quad_order)
         if mass_lumping:
-            M_base = lump_mass_matrix(M_base)
+            M_base = lump_mass_matrix(M_base, space=self.space)
 
         if isinstance(self.stiffness_form, (DGPoissonSIPGForm, DGPoissonRDGP0Form)):
             A_base, b_dg = self.stiffness_form.assemble(self.space, quad_order=quad_order)
@@ -1189,7 +1209,7 @@ class HyperbolicProblem:
             C_d = assemble_matrix(self.space, self.damping_form, quad_order=quad_order)
             if mass_lumping and isinstance(self.damping_form, MassForm):
                 try:
-                    C_d = lump_mass_matrix(C_d)
+                    C_d = lump_mass_matrix(C_d, space=self.space)
                 except ValueError:
                     pass
             C_base = C_d
@@ -1219,6 +1239,7 @@ class HyperbolicProblem:
         save_times: Sequence[float] | np.ndarray | None = None,
         initial_projection: str = "l2_bc",
         mass_lumping: bool = False,
+        track_energy: bool = True,
         backend: str = "auto",
         preconditioner: str | None = "auto",
         refine_steps: int | str = "auto",
@@ -1441,7 +1462,7 @@ class HyperbolicProblem:
             saved_v: list[np.ndarray] = []
             saved_a: list[np.ndarray] = []
             saved_e: list[float] = []
-            track_energy = not uw_mode
+            eff_track_energy = bool(track_energy) and not uw_mode
             st_ptr = 0
 
             def _record_interval(
@@ -1464,7 +1485,7 @@ class HyperbolicProblem:
                         saved_u.append(ub)
                         saved_v.append(vb)
                         saved_a.append(ab)
-                        if track_energy and eb is not None:
+                        if eff_track_energy and eb is not None:
                             saved_e.append(eb)
                     return
                 tol_t = 1e-12 * max(1.0, t_end - t0)
@@ -1484,17 +1505,17 @@ class HyperbolicProblem:
                     saved_u.append(ui)
                     saved_v.append(vi)
                     saved_a.append(ai)
-                    if track_energy and ei is not None:
+                    if eff_track_energy and ei is not None:
                         saved_e.append(ei)
                     st_ptr += 1
 
-            e0 = engine.compute_energy(y_u, y_v)
+            e0 = engine.compute_energy(y_u, y_v) if eff_track_energy else None
             if target_save_times is None:
                 saved_times.append(t0)
                 saved_u.append(u0_full.copy())
                 saved_v.append(v0_full.copy())
                 saved_a.append(a0_full.copy())
-                if track_energy and e0 is not None:
+                if eff_track_energy and e0 is not None:
                     saved_e.append(e0)
             else:
                 tol_t = 1e-12 * max(1.0, t_end - t0)
@@ -1503,7 +1524,7 @@ class HyperbolicProblem:
                     saved_u.append(u0_full.copy())
                     saved_v.append(v0_full.copy())
                     saved_a.append(a0_full.copy())
-                    if track_energy and e0 is not None:
+                    if eff_track_energy and e0 is not None:
                         saved_e.append(e0)
                     st_ptr += 1
 
@@ -1560,7 +1581,7 @@ class HyperbolicProblem:
                 v_bc_vec = _bc_scatter(v_bcs, n_y)
                 a_bc_vec = _bc_scatter(a_bcs, n_y)
                 b_eff = b_s - engine.apply_A(u_bc_vec)
-                if engine._bc_has_time_vals:
+                if getattr(engine, "_bc_has_time_essential", engine._bc_has_time_vals):
                     b_eff = b_eff - engine.apply_M(a_bc_vec)
                     if engine.has_damping:
                         b_eff = b_eff - engine.apply_C(v_bc_vec)
@@ -1751,7 +1772,7 @@ class HyperbolicProblem:
                     u_curr_full = engine.to_full(y_u)
                     v_curr_full = engine.to_full(y_v)
                     a_curr_full = engine.to_full(y_a)
-                    e_curr = engine.compute_energy(y_u, y_v)
+                    e_curr = engine.compute_energy(y_u, y_v) if eff_track_energy else None
                     _record_interval(
                         t_n,
                         u_prev_full,
@@ -1784,7 +1805,7 @@ class HyperbolicProblem:
                 dt=dt_out,
                 velocities=np.stack(saved_v, axis=0),
                 accelerations=np.stack(saved_a, axis=0),
-                energies=np.asarray(saved_e, dtype=np.float64) if track_energy else None,
+                energies=np.asarray(saved_e, dtype=np.float64) if eff_track_energy else None,
             )
         finally:
             engine.close()
@@ -1873,10 +1894,10 @@ class WaveEquation(HyperbolicProblem):
             return
 
         el = space.element
-        if el.dof_layout.discontinuous:
+        if el.dof_layout.discontinuous or el.name == "Morley":
             if has_react:
                 raise ValueError(
-                    "WaveEquation with discontinuous elements currently supports reaction=0.0; "
+                    f"WaveEquation with element '{el.name}' currently supports reaction=0.0; "
                     "pass a custom stiffness_form to HyperbolicProblem for reaction terms."
                 )
             if el.degree == 0:
@@ -2010,6 +2031,7 @@ def solve_hyperbolic(
     save_times: Sequence[float] | np.ndarray | None = None,
     initial_projection: str = "l2_bc",
     mass_lumping: bool = False,
+    track_energy: bool = True,
     backend: str = "auto",
     preconditioner: str | None = "auto",
     refine_steps: int | str = "auto",
@@ -2042,6 +2064,7 @@ def solve_hyperbolic(
         save_times=save_times,
         initial_projection=initial_projection,
         mass_lumping=mass_lumping,
+        track_energy=track_energy,
         backend=backend,
         preconditioner=preconditioner,
         refine_steps=refine_steps,

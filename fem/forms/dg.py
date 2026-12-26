@@ -46,6 +46,19 @@ def _facet_geometry_2d(
     return n_q, w_ds, arc_lengths
 
 
+def _resolve_dg_cell_dofs(space, el, context: str) -> np.ndarray:
+    """Resolve uniform `(n_cells, n_loc)` cell DOF map even on multi-group `FunctionSpace`s."""
+    if space.cell_dofs is not None:
+        return space.cell_dofs
+    groups = space.cell_groups()
+    if all(g.element.n_dofs == el.n_dofs and type(g.element) is type(el) for g in groups):
+        cdofs = np.empty((space.mesh.n_cells, el.n_dofs), dtype=np.int64)
+        for g in groups:
+            cdofs[g.cell_ids] = g.cell_dofs
+        return cdofs
+    raise ValueError(f"{context} requires a uniform discontinuous/nonconforming element across all cells.")
+
+
 class DGPoissonSIPGForm:
     """BC-agnostic Symmetric Interior Penalty Galerkin (SIPG) Poisson form for 2D triangles and quads.
 
@@ -87,6 +100,8 @@ class DGPoissonSIPGForm:
                 "use 'DGPoissonRDGP0Form' for piecewise-constant DG elements."
             )
 
+        from fem.transforms.geometry import AffineMap
+
         is_affine = space.geometry_map.is_affine
         q_order = (
             validate_quad_order(quad_order, min_order=1, context="DGPoissonSIPGForm.assemble")
@@ -96,25 +111,30 @@ class DGPoissonSIPGForm:
             )
         )
         q_vol = get_quadrature(mesh.cell_type, q_order, macro=False)
-        cell_idx = np.arange(mesh.n_cells, dtype=np.int64)
-
-        geom = space.geometry_map.evaluate(mesh, q_vol.points, cell_idx)
-        tab = el.tabulate(q_vol.points, max_deriv=1)
-        basis = el.pushforward(tab, geom, mesh, cell_idx, is_affine=is_affine, geometry_map=space.geometry_map)
-        w_det = geom.abs_det_J * q_vol.weights[None, :]
-
-        # 1. Volume stiffness + volume source
-        K_vol = self._poisson.element_matrices(basis, w_det, phys_pts=geom.phys_pts)
-        b_vol = SourceLinearForm(self.f).element_vectors(basis, geom.phys_pts, w_det)
-
+        cdofs = _resolve_dg_cell_dofs(space, el, "DGPoissonSIPGForm")
         n_loc = el.n_dofs
-        cdofs = space.cell_dofs
-        rows_list = [np.repeat(cdofs, n_loc, axis=1).ravel()]
-        cols_list = [np.tile(cdofs, (1, n_loc)).ravel()]
-        vals_list = [K_vol.ravel()]
 
+        rows_list: list[np.ndarray] = []
+        cols_list: list[np.ndarray] = []
+        vals_list: list[np.ndarray] = []
         b = np.zeros(space.n_dofs, dtype=np.float64)
-        np.add.at(b, cdofs.ravel(), b_vol.ravel())
+
+        aff_map = AffineMap()
+        tab_vol = el.tabulate(q_vol.points, max_deriv=1)
+        src_form = SourceLinearForm(self.f)
+        for grp in space.cell_groups():
+            gmap_grp = aff_map if grp.is_affine else space.geometry_map
+            geom = gmap_grp.evaluate(mesh, q_vol.points, grp.cell_ids)
+            basis = el.pushforward(
+                tab_vol, geom, mesh, grp.cell_ids, is_affine=grp.is_affine, geometry_map=space.geometry_map
+            )
+            w_det = geom.abs_det_J * q_vol.weights[None, :]
+            K_vol = self._poisson.element_matrices(basis, w_det, phys_pts=geom.phys_pts)
+            b_vol = src_form.element_vectors(basis, geom.phys_pts, w_det)
+            rows_list.append(np.repeat(grp.cell_dofs, n_loc, axis=1).ravel())
+            cols_list.append(np.tile(grp.cell_dofs, (1, n_loc)).ravel())
+            vals_list.append(K_vol.ravel())
+            np.add.at(b, grp.cell_dofs.ravel(), b_vol.ravel())
 
         # Characteristic length per cell for penalty scaling
         if self.length_measure == "inradius":
@@ -192,24 +212,24 @@ class DGPoissonSIPGForm:
             pen_w = (self.penalty / h_e)[:, None] * kn_q * w_ds
 
             K_pp = (
-                -0.5 * np.einsum("eqi,eqj,eq->eij", dnp, vp, w_ds)
-                - 0.5 * np.einsum("eqi,eqj,eq->eij", vp, dnp, w_ds)
-                + np.einsum("eqi,eqj,eq->eij", vp, vp, pen_w)
+                -0.5 * np.einsum("eqi,eqj,eq->eij", dnp, vp, w_ds, optimize=True)
+                - 0.5 * np.einsum("eqi,eqj,eq->eij", vp, dnp, w_ds, optimize=True)
+                + np.einsum("eqi,eqj,eq->eij", vp, vp, pen_w, optimize=True)
             )
             K_pn = (
-                +0.5 * np.einsum("eqi,eqj,eq->eij", dnp, vn, w_ds)
-                - 0.5 * np.einsum("eqi,eqj,eq->eij", vp, dnn, w_ds)
-                - np.einsum("eqi,eqj,eq->eij", vp, vn, pen_w)
+                +0.5 * np.einsum("eqi,eqj,eq->eij", dnp, vn, w_ds, optimize=True)
+                - 0.5 * np.einsum("eqi,eqj,eq->eij", vp, dnn, w_ds, optimize=True)
+                - np.einsum("eqi,eqj,eq->eij", vp, vn, pen_w, optimize=True)
             )
             K_np = (
-                -0.5 * np.einsum("eqi,eqj,eq->eij", dnn, vp, w_ds)
-                + 0.5 * np.einsum("eqi,eqj,eq->eij", vn, dnp, w_ds)
-                - np.einsum("eqi,eqj,eq->eij", vn, vp, pen_w)
+                -0.5 * np.einsum("eqi,eqj,eq->eij", dnn, vp, w_ds, optimize=True)
+                + 0.5 * np.einsum("eqi,eqj,eq->eij", vn, dnp, w_ds, optimize=True)
+                - np.einsum("eqi,eqj,eq->eij", vn, vp, pen_w, optimize=True)
             )
             K_nn = (
-                +0.5 * np.einsum("eqi,eqj,eq->eij", dnn, vn, w_ds)
-                + 0.5 * np.einsum("eqi,eqj,eq->eij", vn, dnn, w_ds)
-                + np.einsum("eqi,eqj,eq->eij", vn, vn, pen_w)
+                +0.5 * np.einsum("eqi,eqj,eq->eij", dnn, vn, w_ds, optimize=True)
+                + 0.5 * np.einsum("eqi,eqj,eq->eij", vn, dnn, w_ds, optimize=True)
+                + np.einsum("eqi,eqj,eq->eij", vn, vn, pen_w, optimize=True)
             )
 
             dp = cdofs[cp]
@@ -701,7 +721,7 @@ class DGInterfaceJumpLinearForm(LinearForm):
         ref_cell = mesh.ref_cell
         n_le = ref_cell.n_edges
         n_loc = el.n_dofs
-        cdofs = space.cell_dofs
+        cdofs = _resolve_dg_cell_dofs(space, el, "DGInterfaceJumpLinearForm")
 
         cp = mesh.edge_to_cells[tagged_edges, 0]
         cn = mesh.edge_to_cells[tagged_edges, 1]
@@ -773,11 +793,11 @@ class DGInterfaceJumpLinearForm(LinearForm):
         # b_e(v) = int_e [ -g_F * 0.5*(v_p + v_n)
         #                  + 0.5 * s_e * g_J * (dnp + dnn)
         #                  - pen * s_e * g_J * (v_p - v_n) ] ds
-        bp_loc = np.einsum("eq,eqi,eq->ei", -0.5 * g_f - pen[:, None] * sg_j, vp, w_ds) + np.einsum(
-            "eq,eqi,eq->ei", 0.5 * sg_j, dnp, w_ds
+        bp_loc = np.einsum("eq,eqi,eq->ei", -0.5 * g_f - pen[:, None] * sg_j, vp, w_ds, optimize=True) + np.einsum(
+            "eq,eqi,eq->ei", 0.5 * sg_j, dnp, w_ds, optimize=True
         )
-        bn_loc = np.einsum("eq,eqi,eq->ei", -0.5 * g_f + pen[:, None] * sg_j, vn, w_ds) + np.einsum(
-            "eq,eqi,eq->ei", 0.5 * sg_j, dnn, w_ds
+        bn_loc = np.einsum("eq,eqi,eq->ei", -0.5 * g_f + pen[:, None] * sg_j, vn, w_ds, optimize=True) + np.einsum(
+            "eq,eqi,eq->ei", 0.5 * sg_j, dnn, w_ds, optimize=True
         )
 
         np.add.at(b, cdofs[cp].ravel(), bp_loc.ravel())

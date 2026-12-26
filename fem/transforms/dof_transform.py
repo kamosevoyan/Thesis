@@ -1565,9 +1565,9 @@ def pushforward_scalar(
     if tab_hess is not None:
         if is_affine:
             if pre_transformed:
-                hess = np.einsum("cqpa,cqrb,cqkpr->cqkab", geom.J_inv, geom.J_inv, tab_hess)
+                hess = np.einsum("cqpa,cqrb,cqkpr->cqkab", geom.J_inv, geom.J_inv, tab_hess, optimize=True)
             else:
-                hess_ref = np.einsum("cqpa,cqrb,qipr->cqiab", geom.J_inv, geom.J_inv, tab_hess)
+                hess_ref = np.einsum("cqpa,cqrb,qipr->cqiab", geom.J_inv, geom.J_inv, tab_hess, optimize=True)
                 hess = np.einsum("ckj,cqjab->cqkab", M, hess_ref) if M is not None else hess_ref
         else:
             if geom.H_F is None or grad is None:
@@ -1581,7 +1581,7 @@ def pushforward_scalar(
                 H_ref = np.broadcast_to(tab_hess[None, :, :, :, :], (n_c, *tab_hess.shape))
             # Subtract non-affine curvature term: sum_a (dphi_k / dx_a) * (d^2 F_a / dxi_p dxi_r)
             H_corr = H_ref - np.einsum("cqka,cqapr->cqkpr", grad, geom.H_F)
-            hess = np.einsum("cqpa,cqrb,cqkpr->cqkab", geom.J_inv, geom.J_inv, H_corr)
+            hess = np.einsum("cqpa,cqrb,cqkpr->cqkab", geom.J_inv, geom.J_inv, H_corr, optimize=True)
 
     return val, grad, hess
 
@@ -1599,8 +1599,8 @@ def pushforward_d3(
     n_c = geom.phys_pts.shape[0]
     if is_affine:
         if pre_transformed:
-            return np.einsum("cqpa,cqrb,cqsd,cqkprs->cqkabd", geom.J_inv, geom.J_inv, geom.J_inv, tab_d3)
-        d3_ref = np.einsum("cqpa,cqrb,cqsd,qiprs->cqiabd", geom.J_inv, geom.J_inv, geom.J_inv, tab_d3)
+            return np.einsum("cqpa,cqrb,cqsd,cqkprs->cqkabd", geom.J_inv, geom.J_inv, geom.J_inv, tab_d3, optimize=True)
+        d3_ref = np.einsum("cqpa,cqrb,cqsd,qiprs->cqiabd", geom.J_inv, geom.J_inv, geom.J_inv, tab_d3, optimize=True)
         return np.einsum("ckj,cqjabd->cqkabd", M, d3_ref) if M is not None else d3_ref
 
     if geom.H_F is None or grad_phys is None or hess_phys is None:
@@ -1614,13 +1614,13 @@ def pushforward_d3(
         D3_ref = np.broadcast_to(tab_d3[None, :, :, :, :, :], (n_c, *tab_d3.shape))
 
     # Chain rule: d3/dxi_{p,r,s} = J^3 d3/dx + sum hess*(F_{a,pr} F_{b,s} + perms) + sum grad * D3_F
-    HJ = np.einsum("cqkab,cqapr,cqbs->cqkprs", hess_phys, geom.H_F, geom.J)
+    HJ = np.einsum("cqkab,cqapr,cqbs->cqkprs", hess_phys, geom.H_F, geom.J, optimize=True)
     term_hess = HJ + np.swapaxes(HJ, -1, -2) + np.swapaxes(HJ, -3, -1)
     D3_corr = D3_ref - term_hess
     D3_F = getattr(geom, "D3_F", None)
     if D3_F is not None:
         D3_corr = D3_corr - np.einsum("cqka,cqaprs->cqkprs", grad_phys, D3_F)
-    return np.einsum("cqpa,cqrb,cqsd,cqkprs->cqkabd", geom.J_inv, geom.J_inv, geom.J_inv, D3_corr)
+    return np.einsum("cqpa,cqrb,cqsd,cqkprs->cqkabd", geom.J_inv, geom.J_inv, geom.J_inv, D3_corr, optimize=True)
 
 
 def covariant_piola(ref_vals: np.ndarray, geom) -> np.ndarray:

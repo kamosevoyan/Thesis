@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 from typing import Callable
 
 import numpy as np
@@ -10,6 +11,18 @@ from scipy.sparse import csc_matrix, diags
 from scipy.sparse.linalg import eigsh, splu, spsolve
 
 _VALID_PRECONDITIONERS = (None, "jacobi", "ruiz", "block_cholesky", "block_jacobi", "auto")
+
+
+def _create_pardiso_solver(mtype: int = 11):
+    """Instantiate `PyPardisoSolver` and cache resolved `PYPARDISO_MKL_RT` path to avoid repeated glob scans."""
+    import pypardiso
+
+    solver = pypardiso.PyPardisoSolver(mtype=mtype)
+    if "PYPARDISO_MKL_RT" not in os.environ:
+        mkl_name = getattr(getattr(solver, "libmkl", None), "_name", None)
+        if isinstance(mkl_name, str) and mkl_name:
+            os.environ["PYPARDISO_MKL_RT"] = mkl_name
+    return solver
 
 
 def _detect_supernode_blocks(A_csc: csc_matrix, max_block: int = 128) -> list[np.ndarray]:
@@ -601,10 +614,8 @@ def _factor_and_solve(A_work: csc_matrix, b_work: np.ndarray, backend: str, max_
     r_pardiso: float = np.inf
     if backend == "auto":
         try:
-            import pypardiso
-
             A_csr = A_work.tocsr()
-            solver = pypardiso.PyPardisoSolver()
+            solver = _create_pardiso_solver()
             try:
                 y = solver.solve(A_csr, b_work)
                 y = _refine(y, lambda rhs: solver.solve(A_csr, rhs))
@@ -639,10 +650,8 @@ def _factor_and_solve(A_work: csc_matrix, b_work: np.ndarray, backend: str, max_
         return y_lu
 
     if backend == "pardiso":
-        import pypardiso
-
         A_csr = A_work.tocsr()
-        solver = pypardiso.PyPardisoSolver()
+        solver = _create_pardiso_solver()
         try:
             y = solver.solve(A_csr, b_work)
             y = _refine(y, lambda rhs: solver.solve(A_csr, rhs))
@@ -779,6 +788,7 @@ class FactorizedLinearSolver:
 
         self._pardiso_solver = None
         self._A_csr = None
+        self._pardiso_verified = False
         self._splu = None
         self._dense_lu = None
         self._active_backend: str = ""
@@ -789,12 +799,13 @@ class FactorizedLinearSolver:
     def _init_factorization(self, backend: str) -> None:
         if backend in ("auto", "pardiso"):
             try:
-                import pypardiso
-
                 self._A_csr = self._A_work.tocsr()
-                solver = pypardiso.PyPardisoSolver()
+                self._A_csr.sort_indices()
+                solver = _create_pardiso_solver()
                 if hasattr(solver, "factorize"):
                     solver.factorize(self._A_csr)
+                    if hasattr(solver, "set_phase"):
+                        solver.set_phase(33)
                 self._pardiso_solver = solver
                 self._active_backend = "pardiso"
                 return
@@ -815,10 +826,20 @@ class FactorizedLinearSolver:
 
         raise ValueError(f"Unknown solver backend '{backend}'.")
 
-    def _refine(self, b_work: np.ndarray, y0: np.ndarray, solve_fn: Callable[[np.ndarray], np.ndarray]) -> np.ndarray:
-        b_norm = float(np.linalg.norm(b_work))
+    def _pardiso_backsolve(self, rhs: np.ndarray) -> np.ndarray:
+        """Fast phase-33 PARDISO backsolve reusing the pre-checked factorized CSR matrix."""
+        assert self._pardiso_solver is not None and self._A_csr is not None
+        solver = self._pardiso_solver
+        if hasattr(solver, "_call_pardiso") and hasattr(solver, "_check_b"):
+            b_checked = solver._check_b(self._A_csr, np.ascontiguousarray(rhs, dtype=np.float64))
+            return np.asarray(solver._call_pardiso(self._A_csr, b_checked), dtype=np.float64).ravel()
+        return solver.solve(self._A_csr, rhs)
+
+    def _refine(
+        self, b_work: np.ndarray, b_norm: float, y0: np.ndarray, solve_fn: Callable[[np.ndarray], np.ndarray]
+    ) -> tuple[np.ndarray, float | None]:
         if self._max_refine <= 0 or b_norm == 0.0:
-            return y0
+            return y0, None
         y = y0
         r = b_work - self._A_work @ y
         r_norm = float(np.linalg.norm(r))
@@ -838,7 +859,7 @@ class FactorizedLinearSolver:
                 r_norm = r_new_norm
             else:
                 break
-        return y
+        return y, r_norm / b_norm
 
     def solve(self, b: np.ndarray) -> np.ndarray:
         """Solve `A x = b` reusing the cached preconditioner and factorization."""
@@ -857,26 +878,29 @@ class FactorizedLinearSolver:
 
         if self._active_backend == "pardiso":
             assert self._pardiso_solver is not None and self._A_csr is not None
-            solve_p = lambda rhs: self._pardiso_solver.solve(self._A_csr, rhs)
-            y = self._refine(b_work, solve_p(b_work), solve_p)
-            if self.backend_requested == "auto":
-                rel_r = float(np.linalg.norm(b_work - self._A_work @ y)) / b_norm
+            y, rel_r = self._refine(b_work, b_norm, self._pardiso_backsolve(b_work), self._pardiso_backsolve)
+            if self.backend_requested == "auto" and not self._pardiso_verified:
+                if rel_r is None:
+                    rel_r = float(np.linalg.norm(b_work - self._A_work @ y)) / b_norm
                 if not np.isfinite(rel_r) or rel_r > 1e-10:
                     # Permanently switch to SuperLU for remaining solves if PARDISO loses accuracy
                     y_p, r_p = y, rel_r
                     self._release_pardiso()
                     self._splu = splu(self._A_work)
                     self._active_backend = "scipy"
-                    y_lu = self._refine(b_work, self._splu.solve(b_work), self._splu.solve)
-                    rel_lu = float(np.linalg.norm(b_work - self._A_work @ y_lu)) / b_norm
+                    y_lu, rel_lu = self._refine(b_work, b_norm, self._splu.solve(b_work), self._splu.solve)
+                    if rel_lu is None:
+                        rel_lu = float(np.linalg.norm(b_work - self._A_work @ y_lu)) / b_norm
                     y = y_lu if (np.isfinite(rel_lu) and rel_lu <= r_p) else y_p
+                else:
+                    self._pardiso_verified = True
         elif self._active_backend == "scipy":
             assert self._splu is not None
-            y = self._refine(b_work, self._splu.solve(b_work), self._splu.solve)
+            y, _ = self._refine(b_work, b_norm, self._splu.solve(b_work), self._splu.solve)
         else:
             assert self._dense_lu is not None
             solve_d = lambda rhs: lu_solve(self._dense_lu, rhs)
-            y = self._refine(b_work, solve_d(b_work), solve_d)
+            y, _ = self._refine(b_work, b_norm, solve_d(b_work), solve_d)
 
         sol = self._recover(y)
         if not np.all(np.isfinite(sol)):
@@ -978,6 +1002,67 @@ def solve_eigenproblem(
     M_ff = M_work[free, :][:, free]
     n_free = len(free)
 
+    # Extract optional homogeneous saddle constraints B u = 0 (e.g. LagrangeMultiplierDirichletBC)
+    B_full: csc_matrix | None = None
+    if bc is not None:
+        saddle_bcs = getattr(bc, "saddle_bcs", None)
+        if saddle_bcs:
+            from scipy.sparse import vstack
+
+            B_list = []
+            for sbc in saddle_bcs:
+                Bi, _ = sbc.build_constraint_system()
+                if Bi.shape[0] > 0:
+                    B_list.append(Bi)
+            if B_list:
+                B_full = vstack(B_list, format="csc")
+        elif hasattr(bc, "build_constraint_system"):
+            Bi, _ = bc.build_constraint_system()
+            if Bi.shape[0] > 0:
+                B_full = Bi.tocsc()
+
+    P_ker: csc_matrix | None = None
+    if B_full is not None and B_full.shape[0] > 0:
+        B_cur = B_full
+        if P is not None:
+            B_cur = (B_cur @ P).tocsc()
+        if Q is not None:
+            B_cur = (B_cur @ Q.T).tocsc()
+        B_ff = B_cur.tocsc()[:, free]
+        col_nnz = np.diff(B_ff.indptr)
+        act_cols = np.flatnonzero(col_nnz > 0)
+        inact_cols = np.flatnonzero(col_nnz == 0)
+        if len(act_cols) > 0:
+            _, s_vals, Vt = np.linalg.svd(B_ff[:, act_cols].toarray(), full_matrices=True)
+            rank = int(np.sum(s_vals > 1e-10 * s_vals[0])) if (len(s_vals) > 0 and s_vals[0] > 0.0) else 0
+            Z_act = Vt[rank:].T  # (len(act_cols), n_null_act)
+            n_inact = len(inact_cols)
+            n_null_act = Z_act.shape[1]
+            n_ker = n_inact + n_null_act
+            if n_ker == 0:
+                raise ValueError("No free DOFs remain after enforcing saddle-point constraints.")
+            if k > n_ker:
+                raise ValueError(f"Requested k={k} eigenvalues, but only {n_ker} DOFs remain in ker(B).")
+            rows_p = [inact_cols]
+            cols_p = [np.arange(n_inact, dtype=np.int64)]
+            vals_p = [np.ones(n_inact, dtype=np.float64)]
+            if n_null_act > 0:
+                rr_z = np.repeat(act_cols, n_null_act)
+                cc_z = n_inact + np.tile(np.arange(n_null_act, dtype=np.int64), len(act_cols))
+                vv_z = Z_act.ravel()
+                nz = vv_z != 0.0
+                rows_p.append(rr_z[nz])
+                cols_p.append(cc_z[nz])
+                vals_p.append(vv_z[nz])
+            P_ker = csc_matrix(
+                (np.concatenate(vals_p), (np.concatenate(rows_p), np.concatenate(cols_p))),
+                shape=(n_free, n_ker),
+                dtype=np.float64,
+            )
+            A_ff = (P_ker.T @ A_ff @ P_ker).tocsc()
+            M_ff = (P_ker.T @ M_ff @ P_ker).tocsc()
+            n_free = n_ker
+
     if k >= n_free - 1:
         evals, evecs_f = eigh(A_ff.toarray(), M_ff.toarray())
         order = np.argsort(evals)[:k]
@@ -988,6 +1073,9 @@ def solve_eigenproblem(
         order = np.argsort(evals)
         evals = evals[order]
         evecs_f = evecs_f[:, order].T
+
+    if P_ker is not None:
+        evecs_f = (P_ker @ evecs_f.T).T
 
     evecs = np.zeros((len(evals), n_cur), dtype=np.float64)
     evecs[:, free] = evecs_f

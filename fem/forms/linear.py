@@ -282,13 +282,22 @@ class NeumannLinearForm(LinearForm):
             g, points, weights, tol, deriv_order, multi_index, direction, normalize_direction
         )
         self.tag = tag
+        self._rhs_cache: dict[tuple[int, int | None], list[tuple[np.ndarray, np.ndarray, np.ndarray]]] = {}
 
     def assemble(self, space, b: np.ndarray, quad_order: int | None = None) -> None:
-        if self.g is not None:
-            for batch in iter_boundary_facets(space, tag=self.tag, max_deriv=0, quad_order=quad_order):
-                g_vals = eval_scalar_field(self.g, batch.geom.phys_pts)
-                local_vecs = np.einsum("cq,cqi,cq->ci", g_vals, batch.basis.values, batch.weights_dS)
-                np.add.at(b, batch.cell_dofs.ravel(), local_vecs.ravel())
+        if self.g is not None and (callable(self.g) or float(self.g) != 0.0):
+            cache_key = (id(space), quad_order)
+            cached = self._rhs_cache.get(cache_key)
+            if cached is None:
+                cached = [
+                    (batch.geom.phys_pts, batch.basis.values * batch.weights_dS[..., None], batch.cell_dofs)
+                    for batch in iter_boundary_facets(space, tag=self.tag, max_deriv=0, quad_order=quad_order)
+                ]
+                self._rhs_cache[cache_key] = cached
+            for phys_pts, vw, cell_dofs in cached:
+                g_vals = eval_scalar_field(self.g, phys_pts)
+                local_vecs = np.einsum("cq,cqi->ci", g_vals, vw)
+                np.add.at(b, cell_dofs.ravel(), local_vecs.ravel())
 
         if self.points is not None and self.weights is not None:
             assemble_boundary_delta(

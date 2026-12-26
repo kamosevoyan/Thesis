@@ -180,39 +180,68 @@ def iter_boundary_facets(
         if len(bnd_facets) == 0:
             return
 
-        grp = groups[0]
-        el = grp.element
-        q_order = quad_order if quad_order is not None else max(2 * el.degree + 2, 4)
-        q2d = triangle_quadrature(q_order)
         cp = mesh.face_to_cells[bnd_facets, 0]
         lfp = mesh.face_local_idx[bnd_facets, 0]
+        grp_idx = space._cell_to_group[cp, 0]
         grp_loc = space._cell_to_group[cp, 1]
         face_areas = mesh.face_areas[bnd_facets]
         face_normals = mesh.facet_outward_normals[bnd_facets]
         h_all = 3.0 * mesh.cell_measures[cp] / face_areas
 
-        for lf in range(mesh.ref_cell.n_faces):
-            mask = lfp == lf
-            if not np.any(mask):
+        for gi, grp in enumerate(groups):
+            g_mask = grp_idx == gi
+            if not np.any(g_mask):
                 continue
-            f_sub = bnd_facets[mask]
-            c_sub = cp[mask]
-            loc_sub = grp_loc[mask]
-            ref_pts = mesh.ref_cell.face_map(lf, q2d.points)
-            geom = space.geometry_map.evaluate(mesh, ref_pts, c_sub, compute_hess=need_hess, compute_d3=need_d3)
-            tab = el.tabulate(ref_pts, max_deriv=max_deriv)
-            basis = el.pushforward(tab, geom, mesh, c_sub, is_affine=grp.is_affine, geometry_map=space.geometry_map)
-            w_da = (2.0 * face_areas[mask][:, None]) * q2d.weights[None, :]
-            n_sub = np.broadcast_to(face_normals[mask][:, None, :], (len(c_sub), len(q2d.weights), 3)).copy()
-            yield BoundaryFacetBatch(
-                facet_ids=f_sub,
-                cell_ids=c_sub,
-                local_facet=lf,
-                basis=basis,
-                geom=geom,
-                weights_dS=w_da,
-                normals=n_sub,
-                tangents=None,
-                h_facet=h_all[mask],
-                cell_dofs=grp.cell_dofs[loc_sub],
+            el = grp.element
+            gmap_grp = aff_map if grp.is_affine else space.geometry_map
+            q_order = (
+                quad_order
+                if quad_order is not None
+                else recommended_quad_order(
+                    el, required_deriv=max_deriv, geometry_map=gmap_grp, base_order=max(2 * el.degree + 2, 4)
+                )
             )
+            q2d = triangle_quadrature(q_order)
+
+            for lf in range(mesh.ref_cell.n_faces):
+                mask = g_mask & (lfp == lf)
+                if not np.any(mask):
+                    continue
+                f_sub = bnd_facets[mask]
+                c_sub = cp[mask]
+                loc_sub = grp_loc[mask]
+                ref_pts = mesh.ref_cell.face_map(lf, q2d.points)
+                geom = (
+                    aff_map.evaluate(mesh, ref_pts, c_sub)
+                    if grp.is_affine
+                    else space.geometry_map.evaluate(mesh, ref_pts, c_sub, compute_hess=need_hess, compute_d3=need_d3)
+                )
+                tab = el.tabulate(ref_pts, max_deriv=max_deriv)
+                basis = el.pushforward(tab, geom, mesh, c_sub, is_affine=grp.is_affine, geometry_map=space.geometry_map)
+                if grp.is_affine:
+                    w_da = (2.0 * face_areas[mask][:, None]) * q2d.weights[None, :]
+                    n_sub = np.broadcast_to(face_normals[mask][:, None, :], (len(c_sub), len(q2d.weights), 3)).copy()
+                else:
+                    a_v, b_v, c_v = mesh.ref_cell.local_faces[lf]
+                    dxi_dr = mesh.ref_cell.vertices[b_v] - mesh.ref_cell.vertices[a_v]
+                    dxi_ds = mesh.ref_cell.vertices[c_v] - mesh.ref_cell.vertices[a_v]
+                    dx_dr = np.einsum("cqab,b->cqa", geom.J, dxi_dr)
+                    dx_ds = np.einsum("cqab,b->cqa", geom.J, dxi_ds)
+                    cross = np.cross(dx_dr, dx_ds)
+                    da_det = np.linalg.norm(cross, axis=-1)
+                    n_cand = cross / da_det[..., None]
+                    dot = np.sum(n_cand * face_normals[mask][:, None, :], axis=-1, keepdims=True)
+                    n_sub = np.where(dot >= 0.0, n_cand, -n_cand)
+                    w_da = da_det * q2d.weights[None, :]
+                yield BoundaryFacetBatch(
+                    facet_ids=f_sub,
+                    cell_ids=c_sub,
+                    local_facet=lf,
+                    basis=basis,
+                    geom=geom,
+                    weights_dS=w_da,
+                    normals=n_sub,
+                    tangents=None,
+                    h_facet=h_all[mask],
+                    cell_dofs=grp.cell_dofs[loc_sub],
+                )

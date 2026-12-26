@@ -72,6 +72,13 @@ def validate_form_element_compatibility(space, bilinear_form) -> None:
                     f"{type(bilinear_form).__name__} is a continuous H1 form and omits interior jump/penalty terms for "
                     f"discontinuous element '{el.name}'; use 'DGPoissonSIPGForm' instead."
                 )
+            if el.name == "Morley":
+                raise ValueError(
+                    f"{type(bilinear_form).__name__} cannot be used with element 'Morley' because Morley lacks "
+                    "edge-mean H1 continuity and does not converge without interior edge-jump stabilization; "
+                    "use 'DGPoissonSIPGForm' for 2nd-order problems on Morley "
+                    "(or 'BiharmonicForm' for 4th-order plates)."
+                )
         if bilinear_form.required_deriv > el.max_supported_deriv:
             raise ValueError(
                 f"{type(bilinear_form).__name__} requires derivatives of order {bilinear_form.required_deriv}, "

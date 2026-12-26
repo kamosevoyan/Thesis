@@ -230,11 +230,12 @@ class TimeDependentResult:
         hess = np.zeros((n_t, n_pts, mesh.dim, mesh.dim), dtype=np.float64) if has_hess else None
         d3 = np.zeros((n_t, n_pts, mesh.dim, mesh.dim, mesh.dim), dtype=np.float64) if has_d3 else None
 
-        for p_i, pt in enumerate(pts):
-            matches = space.locate_point(pt, tol=tol)
+        matches_all = space.locate_points(pts, tol=tol)
+        cell_hits: dict[int, list[tuple[int, float, np.ndarray]]] = {}
+        for p_i, matches in enumerate(matches_all):
             if not matches:
                 if fill_value is None:
-                    raise ValueError(f"Point {pt.tolist()} lies outside the mesh.")
+                    raise ValueError(f"Point {pts[p_i].tolist()} lies outside the mesh.")
                 vals[:, p_i] = fill_value
                 if grads is not None:
                     grads[:, p_i] = fill_value
@@ -243,32 +244,44 @@ class TimeDependentResult:
                 if d3 is not None:
                     d3[:, p_i] = fill_value
                 continue
-
             inv_m = 1.0 / len(matches)
             for cid, ref_pt in matches:
-                grp, loc = space.cell_group_for(cid)
-                el_c = grp.element
-                c_arr = np.array([cid], dtype=np.int64)
-                geom = (
-                    aff_map.evaluate(mesh, ref_pt[None, :], c_arr)
-                    if grp.is_affine
-                    else space.geometry_map.evaluate(
-                        mesh, ref_pt[None, :], c_arr, compute_hess=(req_deriv >= 2), compute_d3=(req_deriv >= 3)
-                    )
+                cell_hits.setdefault(cid, []).append((p_i, inv_m, ref_pt))
+
+        for cid, entries in cell_hits.items():
+            grp, loc = space.cell_group_for(cid)
+            el_c = grp.element
+            c_arr = np.array([cid], dtype=np.int64)
+            p_ids = np.array([e[0] for e in entries], dtype=np.int64)
+            wts = np.array([e[1] for e in entries], dtype=np.float64)
+            ref_arr = np.vstack([e[2] for e in entries])
+
+            geom = (
+                aff_map.evaluate(mesh, ref_arr, c_arr)
+                if grp.is_affine
+                else space.geometry_map.evaluate(
+                    mesh, ref_arr, c_arr, compute_hess=(req_deriv >= 2), compute_d3=(req_deriv >= 3)
                 )
-                tab = el_c.tabulate(ref_pt[None, :], max_deriv=req_deriv)
-                basis = el_c.pushforward(
-                    tab, geom, mesh, c_arr, is_affine=grp.is_affine, geometry_map=space.geometry_map
-                )
-                dofs_c = grp.cell_dofs[loc]
-                U_loc = U_mat[:, dofs_c]  # (n_t, n_loc)
-                vals[:, p_i] += inv_m * (U_loc @ basis.values[0, 0])
-                if grads is not None and basis.grads is not None:
-                    grads[:, p_i] += inv_m * np.einsum("ti,ia->ta", U_loc, basis.grads[0, 0])
-                if hess is not None and basis.hess is not None:
-                    hess[:, p_i] += inv_m * np.einsum("ti,iab->tab", U_loc, basis.hess[0, 0])
-                if d3 is not None and basis.d3 is not None:
-                    d3[:, p_i] += inv_m * np.einsum("ti,iabd->tabd", U_loc, basis.d3[0, 0])
+            )
+            tab = el_c.tabulate(ref_arr, max_deriv=req_deriv)
+            basis = el_c.pushforward(tab, geom, mesh, c_arr, is_affine=grp.is_affine, geometry_map=space.geometry_map)
+            U_loc = U_mat[:, grp.cell_dofs[loc]]  # (n_t, n_loc)
+
+            vals_c = U_loc @ basis.values[0].T  # (n_t, n_q)
+            for q_k, (pi_k, w_k) in enumerate(zip(p_ids, wts)):
+                vals[:, pi_k] += w_k * vals_c[:, q_k]
+            if grads is not None and basis.grads is not None:
+                grads_c = np.einsum("ti,qia->tqa", U_loc, basis.grads[0])
+                for q_k, (pi_k, w_k) in enumerate(zip(p_ids, wts)):
+                    grads[:, pi_k] += w_k * grads_c[:, q_k]
+            if hess is not None and basis.hess is not None:
+                hess_c = np.einsum("ti,qiab->tqab", U_loc, basis.hess[0])
+                for q_k, (pi_k, w_k) in enumerate(zip(p_ids, wts)):
+                    hess[:, pi_k] += w_k * hess_c[:, q_k]
+            if d3 is not None and basis.d3 is not None:
+                d3_c = np.einsum("ti,qiabd->tqabd", U_loc, basis.d3[0])
+                for q_k, (pi_k, w_k) in enumerate(zip(p_ids, wts)):
+                    d3[:, pi_k] += w_k * d3_c[:, q_k]
 
         out: dict[str, np.ndarray] = {"times": t_arr, "values": vals}
         if grads is not None:
@@ -333,14 +346,20 @@ class TimeDependentResult:
             coords = [geom.phys_pts[..., d] for d in range(dim)]
             grp_cache.append((grp.cell_dofs, basis, w_det, coords))
 
-        u_mask = np.array(
-            [
-                dt == "u"
-                or str(dt).startswith("u_")
-                or (len(str(dt)) >= 2 and str(dt)[0] == "u" and str(dt)[1:].isdigit())
-                for dt in space.dof_types
-            ]
-        )
+        if (
+            getattr(space.element, "name", "") == "RannacherTurek"
+            and getattr(space.element, "variant", "midpoint") == "mean"
+        ):
+            u_mask = np.zeros(space.n_dofs, dtype=bool)
+        else:
+            u_mask = np.array(
+                [
+                    dt == "u"
+                    or str(dt).startswith("u_")
+                    or (len(str(dt)) >= 2 and str(dt)[0] == "u" and str(dt)[1:].isdigit())
+                    for dt in space.dof_types
+                ]
+            )
         pts_u = space.dof_coords[u_mask] if np.any(u_mask) else None
 
         l2_steps = np.zeros(n_t, dtype=np.float64)

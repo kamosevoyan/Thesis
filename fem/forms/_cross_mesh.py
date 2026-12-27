@@ -9,29 +9,32 @@ and curved-boundary domains mapped by `BernadouCurvedMap`, `IsoparametricMap`, o
 from __future__ import annotations
 
 from dataclasses import dataclass
+from typing import TYPE_CHECKING
 
 import numpy as np
 from scipy.optimize import brentq
 from scipy.sparse import csc_matrix
 
-from fem.reference.quadrature import (
-    QuadratureRule,
-    gauss_legendre_1d,
-    recommended_quad_order,
-    triangle_quadrature,
-    validate_quad_order,
-)
+from fem.reference.quadrature import gauss_legendre_1d, recommended_quad_order, triangle_quadrature, validate_quad_order
 from fem.transforms.geometry import AffineMap, FVSDiagonalMap, IsoparametricMap, quad_diagonal_intersections
+
+if TYPE_CHECKING:
+    from fem.elements.base import FiniteElement
+    from fem.mesh.mesh import Mesh
+    from fem.reference.quadrature import QuadratureRule
+    from fem.space.function_space import FunctionSpace
+    from fem.transforms.geometry import GeometryMap
+    from fem.typing import BoolArray, FloatArray, IntArray, ScalarOrFn
 
 
 @dataclass
 class _PolyEdge:
     """Directed CCW boundary edge (straight or curved parametric sub-arc on its parent cell)."""
 
-    p0: np.ndarray
-    p1: np.ndarray
-    ref0: np.ndarray | None = None
-    ref1: np.ndarray | None = None
+    p0: FloatArray
+    p1: FloatArray
+    ref0: FloatArray | None = None
+    ref1: FloatArray | None = None
     s0: float = 0.0
     s1: float = 1.0
     is_curved: bool = False
@@ -40,7 +43,7 @@ class _PolyEdge:
 
 def _ref_subcell_polygons(
     cell_type: str, is_macro: bool, macro_mode: str | None
-) -> list[tuple[int | None, np.ndarray]]:
+) -> list[tuple[int | None, FloatArray]]:
     """Return `(subcell_id, ref_vertices)` for each smooth polynomial subcell of a 2D reference cell."""
     if not is_macro:
         if cell_type == "triangle":
@@ -86,7 +89,7 @@ def _ref_subcell_polygons(
     raise ValueError(f"Unsupported macro cell layout ({cell_type!r}, {macro_mode!r}).")
 
 
-def _cell_map_is_straight_edged(grp_is_affine: bool, gmap) -> bool:
+def _cell_map_is_straight_edged(grp_is_affine: bool, gmap: GeometryMap) -> bool:
     """Return True if every cell & macro subcell edge under `gmap` is guaranteed straight."""
     if grp_is_affine or isinstance(gmap, FVSDiagonalMap):
         return True
@@ -95,7 +98,7 @@ def _cell_map_is_straight_edged(grp_is_affine: bool, gmap) -> bool:
     return False
 
 
-def _ensure_ccw_poly(verts: np.ndarray) -> np.ndarray:
+def _ensure_ccw_poly(verts: FloatArray) -> FloatArray:
     """Return vertices ordered counter-clockwise (positive signed area)."""
     x = verts[:, 0]
     y = verts[:, 1]
@@ -103,7 +106,7 @@ def _ensure_ccw_poly(verts: np.ndarray) -> np.ndarray:
     return verts[::-1].copy() if area2 < 0.0 else verts
 
 
-def _clip_convex_poly_straight(subject: np.ndarray, clip: np.ndarray, tol: float = 1e-13) -> np.ndarray:
+def _clip_convex_poly_straight(subject: FloatArray, clip: FloatArray, tol: float = 1e-13) -> FloatArray:
     """Exact Sutherland-Hodgman intersection of two CCW convex 2D polygons."""
     out = subject
     n_clip = len(clip)
@@ -151,8 +154,8 @@ def _clip_convex_poly_straight(subject: np.ndarray, clip: np.ndarray, tol: float
 
 
 def _eval_edge_curve(
-    mesh, gmap, cid: int, ref0: np.ndarray, ref1: np.ndarray, s_arr: np.ndarray
-) -> tuple[np.ndarray, np.ndarray]:
+    mesh: Mesh, gmap: GeometryMap, cid: int, ref0: FloatArray, ref1: FloatArray, s_arr: FloatArray
+) -> tuple[FloatArray, FloatArray]:
     """Evaluate physical points and d(phys)/ds along reference segment `ref0 -> ref1` at `s_arr`."""
     s_1d = np.asarray(s_arr, dtype=np.float64)
     ref_s = (1.0 - s_1d[:, None]) * ref0[None, :] + s_1d[:, None] * ref1[None, :]
@@ -163,7 +166,9 @@ def _eval_edge_curve(
     return geom.phys_pts[0], dphys_ds
 
 
-def _ref_edge_lies_on_mesh_boundary(mesh, cid: int, ref0: np.ndarray, ref1: np.ndarray, tol: float = 1e-11) -> bool:
+def _ref_edge_lies_on_mesh_boundary(
+    mesh: Mesh, cid: int, ref0: FloatArray, ref1: FloatArray, tol: float = 1e-11
+) -> bool:
     """Return True if reference segment `ref0 -> ref1` lies along a boundary edge of cell `cid`."""
     c2e = mesh.cell_to_edges[cid]
     ref_verts = mesh.ref_cell.vertices
@@ -185,7 +190,7 @@ def _ref_edge_lies_on_mesh_boundary(mesh, cid: int, ref0: np.ndarray, ref1: np.n
 
 
 def _build_subcell_edges(
-    mesh, gmap, cid: int, ref_verts: np.ndarray, straight_only: bool
+    mesh: Mesh, gmap: GeometryMap, cid: int, ref_verts: FloatArray, straight_only: bool
 ) -> tuple[list[_PolyEdge], bool]:
     """Map a reference subcell polygon to CCW physical `_PolyEdge`s, detecting curved edges automatically."""
     m = len(ref_verts)
@@ -247,7 +252,13 @@ def _build_subcell_edges(
 
 
 def _clip_curved_edges_by_halfplane(
-    edges: list[_PolyEdge], mesh, gmap, cid: int, a_pt: np.ndarray, b_pt: np.ndarray, tol: float = 1e-12
+    edges: list[_PolyEdge],
+    mesh: Mesh,
+    gmap: GeometryMap,
+    cid: int,
+    a_pt: FloatArray,
+    b_pt: FloatArray,
+    tol: float = 1e-12,
 ) -> list[_PolyEdge]:
     """Clip a CCW sequence of straight/curved `_PolyEdge`s against the left half-plane of `a_pt -> b_pt`."""
     if not edges:
@@ -364,8 +375,8 @@ def _clip_curved_edges_by_halfplane(
 
 
 def _quadrature_on_straight_poly(
-    verts: np.ndarray, q_tri: QuadratureRule, area_tol: float = 1e-15
-) -> tuple[np.ndarray, np.ndarray]:
+    verts: FloatArray, q_tri: QuadratureRule, area_tol: float = 1e-15
+) -> tuple[FloatArray, FloatArray]:
     """Generate exact physical quadrature `(phys_pts, weights)` on a convex polygon via fan triangulation."""
     m = len(verts)
     if m < 3:
@@ -390,8 +401,14 @@ def _quadrature_on_straight_poly(
 
 
 def _quadrature_on_curved_edges(
-    edges: list[_PolyEdge], mesh, gmap, cid: int, q_tri: QuadratureRule, q1d: QuadratureRule, area_tol: float = 1e-15
-) -> tuple[np.ndarray, np.ndarray]:
+    edges: list[_PolyEdge],
+    mesh: Mesh,
+    gmap: GeometryMap,
+    cid: int,
+    q_tri: QuadratureRule,
+    q1d: QuadratureRule,
+    area_tol: float = 1e-15,
+) -> tuple[FloatArray, FloatArray]:
     """Generate exact high-order physical quadrature on a CCW straight+curved boundary region."""
     if not edges:
         return np.empty((0, 2), dtype=np.float64), np.empty(0, dtype=np.float64)
@@ -448,7 +465,7 @@ def _quadrature_on_curved_edges(
     return np.concatenate(pts_list, axis=0), np.concatenate(wts_list, axis=0)
 
 
-def _clamp_ref_batch(cell_type: str, ref: np.ndarray) -> np.ndarray:
+def _clamp_ref_batch(cell_type: str, ref: FloatArray) -> FloatArray:
     """Clamp `(N_q, 2)` reference coordinates slightly inside the reference cell to eliminate roundoff drift."""
     if cell_type == "quad":
         return np.clip(ref, 0.0, 1.0)
@@ -461,14 +478,14 @@ def _clamp_ref_batch(cell_type: str, ref: np.ndarray) -> np.ndarray:
 
 
 def _inverse_map_cell_batch(
-    mesh,
-    gmap,
+    mesh: Mesh,
+    gmap: GeometryMap,
     is_affine: bool,
     cid: int,
-    phys_pts: np.ndarray,
+    phys_pts: FloatArray,
     subcell_id: int | None = None,
-    fvs_centers: np.ndarray | None = None,
-) -> np.ndarray:
+    fvs_centers: FloatArray | None = None,
+) -> FloatArray:
     """Vectorized physical -> reference inverse map for `(N_q, 2)` points inside cell `cid`."""
     n_q = phys_pts.shape[0]
     if n_q == 0:
@@ -556,7 +573,7 @@ def _inverse_map_cell_batch(
     return _clamp_ref_batch(mesh.cell_type, ref)
 
 
-def _cell_bboxes(space) -> tuple[np.ndarray, np.ndarray]:
+def _cell_bboxes(space: FunctionSpace) -> tuple[FloatArray, FloatArray]:
     """Compute tight 2D bounding boxes `(bb_min, bb_max)` of shape `(n_cells, 2)` including curved arcs."""
     mesh = space.mesh
     n_c = mesh.n_cells
@@ -622,8 +639,8 @@ def _cell_bboxes(space) -> tuple[np.ndarray, np.ndarray]:
 
 
 def _overlapping_bbox_pairs(
-    bb_v_min: np.ndarray, bb_v_max: np.ndarray, bb_u_min: np.ndarray, bb_u_max: np.ndarray, pad: float = 1e-11
-) -> list[np.ndarray]:
+    bb_v_min: FloatArray, bb_v_max: FloatArray, bb_u_min: FloatArray, bb_u_max: FloatArray, pad: float = 1e-11
+) -> list[IntArray]:
     """Return for each index `iv` in `0..len(bb_v_min)-1` the array of overlapping `iu` indices."""
     n_v = bb_v_min.shape[0]
     n_u = bb_u_min.shape[0]
@@ -667,20 +684,20 @@ def _overlapping_bbox_pairs(
 
 
 def _clip_pair_and_quadrature(
-    mesh_v,
-    gmap_v,
+    mesh_v: Mesh,
+    gmap_v: GeometryMap,
     cid_v: int,
     edges_v: list[_PolyEdge],
     curved_v: bool,
-    mesh_u,
-    gmap_u,
+    mesh_u: Mesh,
+    gmap_u: GeometryMap,
     cid_u: int,
     edges_u: list[_PolyEdge],
     curved_u: bool,
     q_tri: QuadratureRule,
     q1d: QuadratureRule,
     area_tol: float,
-) -> tuple[np.ndarray, np.ndarray]:
+) -> tuple[FloatArray, FloatArray]:
     """Compute exact intersection quadrature `(phys_pts, weights)` for subcell pair `(edges_v, edges_u)`."""
     if not curved_v and not curved_u:
         pv = np.array([e.p0 for e in edges_v], dtype=np.float64)
@@ -736,12 +753,12 @@ def _clip_pair_and_quadrature(
 
 
 def assemble_cross_mesh_laplacian_and_mass(
-    test_space,
-    trial_space,
+    test_space: FunctionSpace,
+    trial_space: FunctionSpace,
     *,
     quad_order: int | None = None,
     need_mass: bool = False,
-    mass_coeff: float | int | object = 1.0,
+    mass_coeff: ScalarOrFn = 1.0,
 ) -> tuple[csc_matrix, csc_matrix | None]:
     """Assemble cross-mesh `B[i, j] = int (-Delta psi_i) phi_j dx` and optional `M[i, j] = int psi_i phi_j dx`."""
     mesh_v = test_space.mesh
@@ -817,8 +834,12 @@ def assemble_cross_mesh_laplacian_and_mass(
     total_overlap_area = 0.0
     from fem.forms.linear import eval_scalar_field
 
-    m_is_callable = callable(mass_coeff)
-    m_const = 1.0 if m_is_callable else float(mass_coeff)
+    if callable(mass_coeff):
+        m_is_callable = True
+        m_const = 1.0
+    else:
+        m_is_callable = False
+        m_const = float(mass_coeff)
 
     for cv in range(mesh_v.n_cells):
         cands_u = candidates[cv]
@@ -954,6 +975,7 @@ def assemble_cross_mesh_laplacian_and_mass(
         bas_v = el_v.pushforward(
             tab_v, geom_v, mesh_v, c_arr, is_affine=grp_v.is_affine, geometry_map=test_space.geometry_map
         )
+        assert bas_v.hess is not None
         lap_v_all[cv] = -(bas_v.hess[0, :, :, 0, 0] + bas_v.hess[0, :, :, 1, 1])
         if need_mass:
             val_v_all[cv] = bas_v.values[0]
@@ -1044,7 +1066,7 @@ def _edge_macro_intervals(macro_mode: str | None) -> list[tuple[float, float, in
 
 
 def _project_point_onto_facet_param(
-    mesh, gmap, is_straight: bool, cid: int, le: int, pt: np.ndarray
+    mesh: Mesh, gmap: GeometryMap, is_straight: bool, cid: int, le: int, pt: FloatArray
 ) -> tuple[float, float]:
     """Return `(s_clamped, phys_dist)` projecting physical `pt` onto local edge `le` of cell `cid` (`s in [0, 1]`)."""
     va, vb = mesh.ref_cell.local_edges[le]
@@ -1084,7 +1106,7 @@ def _project_point_onto_facet_param(
 
 
 def assemble_cross_mesh_neumann_coupling_and_gram(
-    test_space, trial_space, neu_mask: np.ndarray, *, quad_order: int | None = None
+    test_space: FunctionSpace, trial_space: FunctionSpace, neu_mask: BoolArray, *, quad_order: int | None = None
 ) -> tuple[csc_matrix, csc_matrix]:
     """Assemble cross-mesh Neumann `B_neu[i, j] = int_{Gamma_N} (dpsi_i/dn) phi_j ds` and test-space `G_neu`."""
     mesh_v = test_space.mesh
@@ -1115,7 +1137,7 @@ def assemble_cross_mesh_neumann_coupling_and_gram(
     cols_g: list[np.ndarray] = []
     vals_g: list[np.ndarray] = []
 
-    def _subcell_id_for_edge(mesh, el, le: int, slot: int, n_q: int) -> np.ndarray | None:
+    def _subcell_id_for_edge(mesh: Mesh, el: FiniteElement, le: int, slot: int, n_q: int) -> IntArray | None:
         if el.macro_mode == "tri_ps12":
             return np.full(n_q, ps12_edge_subs[le][slot], dtype=np.int64)
         if mesh.cell_type == "triangle" and el.is_macro:
@@ -1125,7 +1147,7 @@ def assemble_cross_mesh_neumann_coupling_and_gram(
         return None
 
     # Compute boundary edge bounding boxes for broad-phase 1D matching
-    def _facet_bboxes(space, facet_ids: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    def _facet_bboxes(space: FunctionSpace, facet_ids: IntArray) -> tuple[FloatArray, FloatArray]:
         m = space.mesh
         nf = len(facet_ids)
         bmin = np.empty((nf, 2), dtype=np.float64)
@@ -1224,6 +1246,7 @@ def assemble_cross_mesh_neumann_coupling_and_gram(
             bas_v = el_v.pushforward(
                 tab_v, geom_v, mesh_v, c_arr_v, is_affine=grp_v.is_affine, geometry_map=test_space.geometry_map
             )
+            assert bas_v.grads is not None
             dnb = np.einsum("qia,qa->qi", bas_v.grads[0], n_sub)
             w_ds = ds_det * w_q
             G_loc = np.einsum("qi,qj,q->ij", dnb, dnb, w_ds) / float(h_all_v[kv])
@@ -1315,6 +1338,7 @@ def assemble_cross_mesh_neumann_coupling_and_gram(
                     bas_v = el_v.pushforward(
                         tab_v, geom_v, mesh_v, c_arr_v, is_affine=grp_v.is_affine, geometry_map=test_space.geometry_map
                     )
+                    assert bas_v.grads is not None
                     dnb = np.einsum("qia,qa->qi", bas_v.grads[0], n_sub)
 
                     # Pull physical boundary quadrature points back to trial cell cu

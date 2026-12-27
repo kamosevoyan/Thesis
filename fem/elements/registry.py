@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import numbers
 import re
-from typing import Any, Sequence
+from typing import TYPE_CHECKING, Any, Literal, cast
 
 from fem.elements.base import FiniteElement
 from fem.elements.c1_curved import CurvedArgyrisP3, CurvedArgyrisP5, CurvedBellP3, CurvedBellP5, FullHepticP7
@@ -59,6 +59,11 @@ from fem.elements.lagrange import (
     LagrangeTriangle,
 )
 from fem.elements.nonconforming import CrouzeixRaviartP1, MorleyP2, RannacherTurekQuad, ZienkiewiczTriangle
+
+if TYPE_CHECKING:
+    from collections.abc import Callable, Sequence
+
+    from fem.typing import ElementInfo
 
 _LAGRANGE_NAME_RE = re.compile(r"^(DG_)?([PQ])(\d+)(_3D)?$")
 _LAGRANGE_FAMILY_RE = re.compile(r"^(DG_)?([PQ])(_3D)?$")
@@ -144,7 +149,7 @@ _ELEMENT_ALIASES: dict[str, str] = {
 }
 
 
-def create_element(name: str, **kwargs) -> FiniteElement:
+def create_element(name: str, **kwargs: Any) -> FiniteElement:
     """Instantiate a finite element by canonical registry name or unified `(DG_)?(P|Q){n}(_3D)?` spec.
 
     Also supports family-with-degree form:
@@ -263,10 +268,10 @@ _CONTINUITY_ALIASES: dict[str | int, str] = {
     "h3": "C2",
 }
 
-_ELEMENT_CATALOG_CACHE: dict[str, dict[str, Any]] | None = None
+_ELEMENT_CATALOG_CACHE: dict[str, ElementInfo] | None = None
 
 
-def _build_element_record(name: str, el: FiniteElement) -> dict[str, Any]:
+def _build_element_record(name: str, el: FiniteElement) -> ElementInfo:
     """Extract normalized property metadata dictionary for a `FiniteElement` instance."""
     layout = el.dof_layout
     discontinuous = bool(layout.discontinuous)
@@ -287,6 +292,9 @@ def _build_element_record(name: str, el: FiniteElement) -> dict[str, Any]:
             straight_comp_name = getattr(el.straight_companion, "name", el.straight_companion.__name__)
 
     ultra_weak_test = bool(conforming and c_ord >= 1 and int(el.max_supported_deriv) >= 2)
+    conforming_kind: Literal["conforming", "nonconforming", "discontinuous"] = (
+        "discontinuous" if discontinuous else ("nonconforming" if nonconforming else "conforming")
+    )
     return {
         "name": name,
         "cell_type": el.reference_cell.name,
@@ -301,7 +309,7 @@ def _build_element_record(name: str, el: FiniteElement) -> dict[str, Any]:
         "discontinuous": discontinuous,
         "conforming": conforming,
         "nonconforming": nonconforming,
-        "conforming_kind": "discontinuous" if discontinuous else ("nonconforming" if nonconforming else "conforming"),
+        "conforming_kind": conforming_kind,
         "macro": bool(el.is_macro),
         "macro_mode": el.macro_mode,
         "curved": supports_curved,
@@ -321,14 +329,14 @@ def _build_element_record(name: str, el: FiniteElement) -> dict[str, Any]:
     }
 
 
-def _get_element_catalog() -> dict[str, dict[str, Any]]:
+def _get_element_catalog() -> dict[str, ElementInfo]:
     global _ELEMENT_CATALOG_CACHE
     if _ELEMENT_CATALOG_CACHE is None:
         _ELEMENT_CATALOG_CACHE = {name: _build_element_record(name, cls()) for name, cls in ELEMENTS.items()}
     return _ELEMENT_CATALOG_CACHE
 
 
-def element_info(element: str | FiniteElement) -> dict[str, Any]:
+def element_info(element: str | FiniteElement) -> ElementInfo:
     """Return a property metadata dictionary for any registered/dynamic element name or `FiniteElement` instance."""
     if isinstance(element, FiniteElement):
         return _build_element_record(element.name, element)
@@ -337,7 +345,7 @@ def element_info(element: str | FiniteElement) -> dict[str, Any]:
     canonical = _ELEMENT_ALIASES.get(element, element)
     catalog = _get_element_catalog()
     if canonical in catalog:
-        return dict(catalog[canonical])
+        return cast("ElementInfo", dict(catalog[canonical]))
     el = create_element(element)
     return _build_element_record(element, el)
 
@@ -356,7 +364,15 @@ def _normalize_cell_type_filter(val: str | Sequence[str]) -> set[str]:
 
 
 def _normalize_continuity_filter(val: str | int | Sequence[str | int]) -> set[str]:
-    items = [val] if isinstance(val, (str, numbers.Integral)) and not isinstance(val, bool) else list(val)
+    if isinstance(val, bool):
+        raise TypeError("continuity filter cannot be a bool; use 'DG'/'C0'/'C1'/'C2' or -1/0/1/2.")
+    items: list[str | int]
+    if isinstance(val, str):
+        items = [val]
+    elif isinstance(val, (int, numbers.Integral)):
+        items = [int(val)]
+    else:
+        items = list(val)
     out: set[str] = set()
     for it in items:
         if isinstance(it, bool):
@@ -368,7 +384,7 @@ def _normalize_continuity_filter(val: str | int | Sequence[str | int]) -> set[st
     return out
 
 
-_GROUP_BY_EXTRACTORS: dict[str, Any] = {
+_GROUP_BY_EXTRACTORS: dict[str, Callable[[ElementInfo], Any]] = {
     "cell_type": lambda r: r["cell_type"],
     "dim": lambda r: r["dim"],
     "continuity": lambda r: r["continuity"],
@@ -392,10 +408,10 @@ _GROUP_BY_EXTRACTORS: dict[str, Any] = {
 }
 
 
-def _group_records(records: list[dict[str, Any]], keys: list[str], details: bool) -> dict[Any, Any]:
+def _group_records(records: list[ElementInfo], keys: list[str], details: bool) -> dict[Any, Any]:
     key = keys[0]
     fn = _GROUP_BY_EXTRACTORS[key]
-    buckets: dict[Any, list[dict[str, Any]]] = {}
+    buckets: dict[Any, list[ElementInfo]] = {}
     for rec in records:
         buckets.setdefault(fn(rec), []).append(rec)
     if len(keys) == 1:
@@ -506,9 +522,12 @@ def elements_by_category(
         records = [r for r in records if r["cell_type"] in ct_set]
 
     if dim is not None:
-        dim_set = (
-            {int(dim)} if isinstance(dim, numbers.Integral) and not isinstance(dim, bool) else {int(d) for d in dim}
-        )
+        if isinstance(dim, bool):
+            raise TypeError("dim filter cannot be a bool.")
+        if isinstance(dim, (int, numbers.Integral)):
+            dim_set = {int(dim)}
+        else:
+            dim_set = {int(d) for d in dim}
         records = [r for r in records if r["dim"] in dim_set]
 
     if continuity is not None:
@@ -556,11 +575,12 @@ def elements_by_category(
         records = [r for r in records if r["axis_aligned_only"] is bool(eff_axis_aligned)]
 
     if degree is not None:
-        deg_set = (
-            {int(degree)}
-            if isinstance(degree, numbers.Integral) and not isinstance(degree, bool)
-            else {int(d) for d in degree}
-        )
+        if isinstance(degree, bool):
+            raise TypeError("degree filter cannot be a bool.")
+        if isinstance(degree, (int, numbers.Integral)):
+            deg_set = {int(degree)}
+        else:
+            deg_set = {int(d) for d in degree}
         records = [r for r in records if r["degree"] in deg_set]
 
     if min_degree is not None:
@@ -570,11 +590,12 @@ def elements_by_category(
         records = [r for r in records if r["degree"] <= int(max_degree)]
 
     if max_supported_deriv is not None:
-        d_set = (
-            {int(max_supported_deriv)}
-            if isinstance(max_supported_deriv, numbers.Integral) and not isinstance(max_supported_deriv, bool)
-            else {int(d) for d in max_supported_deriv}
-        )
+        if isinstance(max_supported_deriv, bool):
+            raise TypeError("max_supported_deriv filter cannot be a bool.")
+        if isinstance(max_supported_deriv, (int, numbers.Integral)):
+            d_set = {int(max_supported_deriv)}
+        else:
+            d_set = {int(d) for d in max_supported_deriv}
         records = [r for r in records if r["max_supported_deriv"] in d_set]
 
     if min_supported_deriv is not None:

@@ -3,11 +3,16 @@
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
 
 from fem.mesh.mesh import Mesh
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
+
+    from fem.typing import EmbedCurveSpec, FloatArray, IntArray, ObstacleSpec, ToQuadsMode, TransfiniteArrangement
 
 GMSH_MAX_ORDER: int = 10
 
@@ -22,7 +27,7 @@ def _validate_gmsh_order(order: int) -> int:
     return ord_i
 
 
-def _generate_gmsh_2d_mesh(gmsh, recombine: bool) -> None:
+def _generate_gmsh_2d_mesh(gmsh: Any, recombine: bool) -> None:
     """Generate a 2D Gmsh mesh, falling back to all-quad subdivision if Blossom full-quad cannot bisect a 1D curve."""
     if not recombine:
         gmsh.model.mesh.generate(2)
@@ -38,7 +43,7 @@ def _generate_gmsh_2d_mesh(gmsh, recombine: bool) -> None:
         gmsh.model.mesh.generate(2)
 
 
-def _apply_gmsh_high_order(gmsh, order: int, cell_type: str) -> None:
+def _apply_gmsh_high_order(gmsh: Any, order: int, cell_type: str) -> None:
     """Elevate an active Gmsh mesh to geometric `order > 1` with fast high-order curving optimization."""
     if order <= 1:
         return
@@ -52,7 +57,7 @@ def _apply_gmsh_high_order(gmsh, order: int, cell_type: str) -> None:
     gmsh.model.mesh.optimize("HighOrder" if use_full_opt else "HighOrderFastCurving")
 
 
-def _gmsh_to_canonical_perm(gmsh, cell_type: str, order: int) -> tuple[int, int, np.ndarray]:
+def _gmsh_to_canonical_perm(gmsh: Any, cell_type: str, order: int) -> tuple[int, int, IntArray]:
     """Return `(gmsh_etype, n_nodes, perm)` mapping Gmsh node ordering to canonical Lagrange ordering."""
     from fem.elements.lagrange import lagrange_reference_nodes
 
@@ -96,7 +101,7 @@ def structured_rectangle_tri(
     points = np.stack([X.ravel(), Y.ravel()], axis=1)
 
     stride = nx + 1
-    jj, ii = np.meshgrid(np.arange(ny), np.arange(nx), indexing="ij")
+    jj, ii = np.meshgrid(np.arange(ny, dtype=np.int64), np.arange(nx, dtype=np.int64), indexing="ij")
     v00 = (jj * stride + ii).ravel()
     v10 = v00 + 1
     v01 = v00 + stride
@@ -122,7 +127,7 @@ def structured_rectangle_quad(
     points = np.stack([X.ravel(), Y.ravel()], axis=1)
 
     stride = nx + 1
-    jj, ii = np.meshgrid(np.arange(ny), np.arange(nx), indexing="ij")
+    jj, ii = np.meshgrid(np.arange(ny, dtype=np.int64), np.arange(nx, dtype=np.int64), indexing="ij")
     v00 = (jj * stride + ii).ravel()
     v10 = v00 + 1
     v11 = v00 + stride + 1
@@ -133,9 +138,9 @@ def structured_rectangle_quad(
     return Mesh(points=points, cells=cells, cell_type="quad", boundary_facets=bnd)
 
 
-def _rect_boundary_edges(nx: int, ny: int, stride: int) -> dict[str, np.ndarray]:
-    ix = np.arange(nx)
-    iy = np.arange(ny)
+def _rect_boundary_edges(nx: int, ny: int, stride: int) -> dict[str, IntArray]:
+    ix = np.arange(nx, dtype=np.int64)
+    iy = np.arange(ny, dtype=np.int64)
     bottom = np.stack([ix, ix + 1], axis=1)
     top = np.stack([ny * stride + ix, ny * stride + ix + 1], axis=1)
     left = np.stack([iy * stride, (iy + 1) * stride], axis=1)
@@ -161,20 +166,22 @@ def structured_box_tet(
     sy = nz + 1
     sx = (ny + 1) * (nz + 1)
 
-    def idx(i, j, k):
-        return i * sx + j * sy + k
+    def idx(i: int | IntArray, j: int | IntArray, k: int | IntArray) -> IntArray:
+        return np.asarray(i * sx + j * sy + k, dtype=np.int64)
 
-    I, J, K = np.meshgrid(np.arange(nx), np.arange(ny), np.arange(nz), indexing="ij")
-    I, J, K = I.ravel(), J.ravel(), K.ravel()
+    ii_grid, jj_grid, kk_grid = np.meshgrid(
+        np.arange(nx, dtype=np.int64), np.arange(ny, dtype=np.int64), np.arange(nz, dtype=np.int64), indexing="ij"
+    )
+    ii, jj, kk = ii_grid.ravel(), jj_grid.ravel(), kk_grid.ravel()
 
-    v000 = idx(I, J, K)
-    v100 = idx(I + 1, J, K)
-    v010 = idx(I, J + 1, K)
-    v110 = idx(I + 1, J + 1, K)
-    v001 = idx(I, J, K + 1)
-    v101 = idx(I + 1, J, K + 1)
-    v011 = idx(I, J + 1, K + 1)
-    v111 = idx(I + 1, J + 1, K + 1)
+    v000 = idx(ii, jj, kk)
+    v100 = idx(ii + 1, jj, kk)
+    v010 = idx(ii, jj + 1, kk)
+    v110 = idx(ii + 1, jj + 1, kk)
+    v001 = idx(ii, jj, kk + 1)
+    v101 = idx(ii + 1, jj, kk + 1)
+    v011 = idx(ii, jj + 1, kk + 1)
+    v111 = idx(ii + 1, jj + 1, kk + 1)
 
     # 6 Kuhn tetrahedra sharing main diagonal (v000, v111)
     tets = [
@@ -187,22 +194,22 @@ def structured_box_tet(
     ]
     cells = np.concatenate(tets, axis=0)
 
-    def quad_face_tris(a, b, c, d):
+    def quad_face_tris(a: IntArray, b: IntArray, c: IntArray, d: IntArray) -> IntArray:
         return np.concatenate([np.stack([a, b, c], axis=1), np.stack([a, c, d], axis=1)], axis=0)
 
     # Face boundary tags
-    jy, kz = np.meshgrid(np.arange(ny), np.arange(nz), indexing="ij")
-    jy, kz = jy.ravel(), kz.ravel()
+    jy_grid, kz_grid = np.meshgrid(np.arange(ny, dtype=np.int64), np.arange(nz, dtype=np.int64), indexing="ij")
+    jy, kz = jy_grid.ravel(), kz_grid.ravel()
     f_x0 = quad_face_tris(idx(0, jy, kz), idx(0, jy + 1, kz), idx(0, jy + 1, kz + 1), idx(0, jy, kz + 1))
     f_x1 = quad_face_tris(idx(nx, jy, kz), idx(nx, jy + 1, kz), idx(nx, jy + 1, kz + 1), idx(nx, jy, kz + 1))
 
-    ix, kz2 = np.meshgrid(np.arange(nx), np.arange(nz), indexing="ij")
-    ix, kz2 = ix.ravel(), kz2.ravel()
+    ix_grid, kz2_grid = np.meshgrid(np.arange(nx, dtype=np.int64), np.arange(nz, dtype=np.int64), indexing="ij")
+    ix, kz2 = ix_grid.ravel(), kz2_grid.ravel()
     f_y0 = quad_face_tris(idx(ix, 0, kz2), idx(ix + 1, 0, kz2), idx(ix + 1, 0, kz2 + 1), idx(ix, 0, kz2 + 1))
     f_y1 = quad_face_tris(idx(ix, ny, kz2), idx(ix + 1, ny, kz2), idx(ix + 1, ny, kz2 + 1), idx(ix, ny, kz2 + 1))
 
-    ix2, jy2 = np.meshgrid(np.arange(nx), np.arange(ny), indexing="ij")
-    ix2, jy2 = ix2.ravel(), jy2.ravel()
+    ix2_grid, jy2_grid = np.meshgrid(np.arange(nx, dtype=np.int64), np.arange(ny, dtype=np.int64), indexing="ij")
+    ix2, jy2 = ix2_grid.ravel(), jy2_grid.ravel()
     f_z0 = quad_face_tris(idx(ix2, jy2, 0), idx(ix2 + 1, jy2, 0), idx(ix2 + 1, jy2 + 1, 0), idx(ix2, jy2 + 1, 0))
     f_z1 = quad_face_tris(idx(ix2, jy2, nz), idx(ix2 + 1, jy2, nz), idx(ix2 + 1, jy2 + 1, nz), idx(ix2, jy2 + 1, nz))
 
@@ -249,7 +256,7 @@ def _extract_gmsh_2d_mesh(
         geo_cells = old_to_new[geo_cells]
 
     # Extract 1D boundary line facets per physical group using primary vertex endpoints (works for all orders 1..10)
-    boundary_facets: dict[str, np.ndarray] = {}
+    boundary_facets: dict[str, IntArray] = {}
     for name, pg_tag in physical_curve_groups.items():
         entities = gmsh.model.getEntitiesForPhysicalGroup(dim=1, tag=pg_tag)
         segs = []
@@ -299,7 +306,7 @@ def _extract_gmsh_3d_mesh(bnd_face_entities: dict[str, list[int]], order: int = 
     if geo_cells is not None:
         geo_cells = old_to_new[geo_cells]
 
-    boundary_facets: dict[str, np.ndarray] = {}
+    boundary_facets: dict[str, IntArray] = {}
     for name, surf_tags in bnd_face_entities.items():
         faces = []
         for s_tag in surf_tags:
@@ -323,7 +330,7 @@ def _extract_gmsh_3d_mesh(bnd_face_entities: dict[str, list[int]], order: int = 
 
 
 def _dedup_embed_points(
-    embed_points: list[tuple[float, float, float]] | None, tol: float = 1e-11
+    embed_points: Sequence[tuple[float, float, float]] | None, tol: float = 1e-11
 ) -> list[tuple[float, float, float]]:
     """Deduplicate (x, y, h_loc) entries keeping the tightest local mesh size."""
     if not embed_points:
@@ -343,13 +350,13 @@ def _dedup_embed_points(
 
 
 def _build_conic_gmsh_surface(
-    gmsh,
+    gmsh: Any,
     xc: float,
     yc: float,
     rx: float,
     ry: float,
     mesh_size: float,
-    embed_points: list[tuple[float, float, float]] | None,
+    embed_points: Sequence[tuple[float, float, float]] | None,
 ) -> tuple[int, list[list[int]], list[int], dict[int, float]]:
     """Build conic (circle/ellipse) Gmsh plane surface handling interior, vertex, and boundary embeds."""
     scale = max(float(rx), float(ry), 1.0)
@@ -429,7 +436,7 @@ def _build_conic_gmsh_surface(
     return plane, arc_chains, interior_tags, size_overrides
 
 
-def _finalize_gmsh_embeds(gmsh, plane: int, interior_tags: list[int], size_overrides: dict[int, float]) -> None:
+def _finalize_gmsh_embeds(gmsh: Any, plane: int, interior_tags: list[int], size_overrides: dict[int, float]) -> None:
     """Apply post-synchronize point sizes and surface-embed strictly interior points."""
     for pt_tag, h_loc in size_overrides.items():
         gmsh.model.mesh.setSize([(0, pt_tag)], h_loc)
@@ -547,7 +554,9 @@ def _parse_obstacle_geom(geom: Any) -> tuple[str, Any]:
     return "polygon", arr
 
 
-def _normalize_obstacles(obstacles: Any, reserved_tags: set[str]) -> list[tuple[str, str, Any, float | None]]:
+def _normalize_obstacles(
+    obstacles: ObstacleSpec | None, reserved_tags: set[str]
+) -> list[tuple[str, str, Any, float | None]]:
     """Normalize `obstacles` into a list of `(tag, kind, payload, h_loc)` cut-out entries.
 
     Accepted forms:
@@ -580,6 +589,7 @@ def _normalize_obstacles(obstacles: Any, reserved_tags: set[str]) -> list[tuple[
                 if len(geom_or_list) == 0:
                     raise ValueError(f"Obstacle list for tag '{tag}' must be non-empty.")
                 for sub in geom_or_list:
+                    sub_geom: Any
                     if isinstance(sub, tuple) and len(sub) == 2 and (sub[1] is None or _is_real_scalar(sub[1])):
                         sub_geom, sub_h = sub[0], _validate_obstacle_h(sub[1])
                     else:
@@ -657,7 +667,7 @@ def _obstacle_bbox(kind: str, payload: Any) -> tuple[float, float, float, float]
     return float(np.min(xs)), float(np.max(xs)), float(np.min(ys)), float(np.max(ys))
 
 
-def _points_on_obstacle_boundary(pts: np.ndarray, kind: str, payload: Any, tol: float) -> bool:
+def _points_on_obstacle_boundary(pts: FloatArray, kind: str, payload: Any, tol: float) -> bool:
     """Return True if every 2D sample point in `pts` lies on the boundary of the obstacle within `tol`."""
     x = pts[:, 0]
     y = pts[:, 1]
@@ -714,7 +724,7 @@ def _point_strictly_inside_obstacle(px: float, py: float, kind: str, payload: An
     return inside
 
 
-def _add_occ_obstacle_surface(gmsh, kind: str, payload: Any) -> int:
+def _add_occ_obstacle_surface(gmsh: Any, kind: str, payload: Any) -> int:
     """Create a 2D OCC surface for a single obstacle and return its tag."""
     if kind == "rect":
         ox0, ox1, oy0, oy1 = payload
@@ -782,7 +792,9 @@ def _parse_embed_curve_geom(geom: Any) -> tuple[str, Any]:
     return "polyline", arr
 
 
-def _normalize_embed_curves(embed_curves: Any, reserved_tags: set[str]) -> list[tuple[str, str, Any, float | None]]:
+def _normalize_embed_curves(
+    embed_curves: EmbedCurveSpec | None, reserved_tags: set[str]
+) -> list[tuple[str, str, Any, float | None]]:
     """Normalize `embed_curves` into a list of `(tag, kind, payload, h_loc)` entries.
 
     Accepted forms:
@@ -914,16 +926,16 @@ def _validate_embed_curves_in_rect(
 
 
 def _fragment_occ_surface_with_embeds(
-    gmsh,
+    gmsh: Any,
     outer_surf: int,
     norm_curves: list[tuple[str, str, Any, float | None]],
-    embed_points: list[tuple[float, float, float]] | None,
+    embed_points: Sequence[tuple[float, float, float]] | None,
     mesh_size: float,
     domain_scale: float,
     recombine: bool = False,
     recombination_algorithm: int = 3,
     norm_obstacles: list[tuple[str, str, Any, float | None]] | None = None,
-    is_outer_curve_fn: Any = None,
+    is_outer_curve_fn: Callable[[FloatArray], bool] | None = None,
 ) -> tuple[list[int], list[int], dict[str, list[int]], dict[str, list[int]]]:
     """Cut `norm_obstacles` from an OCC 2D surface, fragment with embedded curves/points, apply sizing/recombination."""
     obs_list = norm_obstacles or []
@@ -1011,12 +1023,12 @@ def _fragment_occ_surface_with_embeds(
             )
             valid_curves = {abs(t) for d, t in surf_bnd_all if d == 1}
 
-        for idx, (kind, tag, h_loc) in enumerate(tool_meta):
+        for idx, (tool_kind, tool_tag, h_loc) in enumerate(tool_meta):
             children = out_map[n_base + idx]
-            if kind == "curve":
+            if tool_kind == "curve":
                 c_ids = [t for d, t in children if d == 1 and (valid_curves is None or abs(t) in valid_curves)]
-                assert tag is not None
-                embed_curve_tags.setdefault(tag, []).extend(c_ids)
+                assert tool_tag is not None
+                embed_curve_tags.setdefault(tool_tag, []).extend(c_ids)
                 if h_loc is not None and c_ids:
                     sized_curves.append((c_ids, h_loc))
             else:
@@ -1144,13 +1156,13 @@ def _validate_obstacles_overlap_bbox(
 
 
 def _build_conic_occ_surfaces(
-    gmsh,
+    gmsh: Any,
     xc: float,
     yc: float,
     rx: float,
     ry: float,
     mesh_size: float,
-    embed_points: list[tuple[float, float, float]] | None,
+    embed_points: Sequence[tuple[float, float, float]] | None,
     norm_curves: list[tuple[str, str, Any, float | None]],
     recombine: bool = False,
     recombination_algorithm: int = 3,
@@ -1187,7 +1199,7 @@ def _build_conic_occ_surfaces(
 
     tol_outer = 1e-6 * scale
 
-    def _is_on_outer_conic(pts: np.ndarray) -> bool:
+    def _is_on_outer_conic(pts: FloatArray) -> bool:
         rn = np.hypot((pts[:, 0] - xc) / rx, (pts[:, 1] - yc) / ry)
         return bool(np.all(np.abs(rn - 1.0) * min(rx, ry) <= tol_outer))
 
@@ -1217,13 +1229,13 @@ def _build_conic_occ_surfaces(
 
 
 def _build_rect_occ_surfaces(
-    gmsh,
+    gmsh: Any,
     x0: float,
     x1: float,
     y0: float,
     y1: float,
     mesh_size: float,
-    embed_points: list[tuple[float, float, float]] | None,
+    embed_points: Sequence[tuple[float, float, float]] | None,
     norm_curves: list[tuple[str, str, Any, float | None]],
     recombine: bool = False,
     norm_obstacles: list[tuple[str, str, Any, float | None]] | None = None,
@@ -1244,7 +1256,7 @@ def _build_rect_occ_surfaces(
     edges = [gmsh.model.occ.addLine(p_base[i], p_base[(i + 1) % 4]) for i in range(4)]
     outer_surf = gmsh.model.occ.addPlaneSurface([gmsh.model.occ.addCurveLoop(edges)])
 
-    def _is_on_outer_rect(pts: np.ndarray) -> bool:
+    def _is_on_outer_rect(pts: FloatArray) -> bool:
         xs, ys = pts[:, 0], pts[:, 1]
         return bool(
             np.all(np.abs(ys - y0) <= tol_outer)
@@ -1284,7 +1296,7 @@ def _build_rect_occ_surfaces(
 
 
 def _build_conic_ogrid_gmsh_surfaces(
-    gmsh,
+    gmsh: Any,
     xc: float,
     yc: float,
     rx: float,
@@ -1293,7 +1305,7 @@ def _build_conic_ogrid_gmsh_surfaces(
     transfinite_n: int,
     transfinite_radial_n: int | None = None,
     inner_ratio: float = 0.55,
-    arrangement: str = "Alternate",
+    arrangement: TransfiniteArrangement | str = "Alternate",
     recombine: bool = False,
 ) -> tuple[list[int], list[int]]:
     """Build a 5-patch O-grid transfinite conic (circle/ellipse) surface without 180-degree corner singularities."""
@@ -1369,12 +1381,12 @@ def gmsh_disk(
     order: int = 1,
     transfinite_n: int | None = None,
     boundary_split: dict[str, list[int]] | None = None,
-    embed_points: list[tuple[float, float, float]] | None = None,
-    embed_curves: Any = None,
-    obstacles: Any = None,
-    to_quads: bool | str = False,
+    embed_points: Sequence[tuple[float, float, float]] | None = None,
+    embed_curves: EmbedCurveSpec | None = None,
+    obstacles: ObstacleSpec | None = None,
+    to_quads: ToQuadsMode = False,
     transfinite_radial_n: int | None = None,
-    transfinite_arrangement: str = "Alternate",
+    transfinite_arrangement: TransfiniteArrangement | str = "Alternate",
 ) -> Mesh:
     """Generate a triangular (or recombined/split quad) disk mesh centered at origin using Gmsh.
 
@@ -1520,9 +1532,9 @@ def gmsh_disk_quad(
     center: tuple[float, float] = (0.0, 0.0),
     transfinite_n: int | None = None,
     boundary_split: dict[str, list[int]] | None = None,
-    embed_points: list[tuple[float, float, float]] | None = None,
-    embed_curves: Any = None,
-    obstacles: Any = None,
+    embed_points: Sequence[tuple[float, float, float]] | None = None,
+    embed_curves: EmbedCurveSpec | None = None,
+    obstacles: ObstacleSpec | None = None,
     structured: bool = False,
     recombination_algorithm: int = 1,
     transfinite_radial_n: int | None = None,
@@ -1675,10 +1687,10 @@ def gmsh_rectangle(
     y_bounds: tuple[float, float] = (0.0, 1.0),
     mesh_size: float = 0.2,
     recombine: bool = False,
-    embed_points: list[tuple[float, float, float]] | None = None,
-    embed_curves: Any = None,
-    obstacles: Any = None,
-    to_quads: bool | str = False,
+    embed_points: Sequence[tuple[float, float, float]] | None = None,
+    embed_curves: EmbedCurveSpec | None = None,
+    obstacles: ObstacleSpec | None = None,
+    to_quads: ToQuadsMode = False,
     order: int = 1,
 ) -> Mesh:
     """Generate a 2D unstructured/recombined/split mesh on a rectangle using Gmsh (orders 1..10).
@@ -1705,7 +1717,8 @@ def gmsh_rectangle(
     use_split = to_quads == "split"
     if use_split and order > 1:
         raise ValueError(
-            f"gmsh_rectangle(..., order={order}, to_quads='split') is unsupported; use to_quads=True ('recombine') instead."
+            f"gmsh_rectangle(..., order={order}, to_quads='split') is unsupported; "
+            "use to_quads=True ('recombine') instead."
         )
 
     if norm_curves or norm_obstacles:
@@ -1826,7 +1839,9 @@ def gmsh_rectangle(
         gmsh.finalize()
 
 
-def gmsh_lshape(mesh_size: float = 0.15, recombine: bool = False, to_quads: bool | str = False, order: int = 1) -> Mesh:
+def gmsh_lshape(
+    mesh_size: float = 0.15, recombine: bool = False, to_quads: ToQuadsMode = False, order: int = 1
+) -> Mesh:
     r"""Generate an L-shaped domain [0,2]^2 \ (1,2]^2 using Gmsh (optionally as quads, orders 1..10)."""
     import gmsh
 
@@ -1835,7 +1850,8 @@ def gmsh_lshape(mesh_size: float = 0.15, recombine: bool = False, to_quads: bool
     use_split = to_quads == "split"
     if use_split and order > 1:
         raise ValueError(
-            f"gmsh_lshape(..., order={order}, to_quads='split') is unsupported; use to_quads=True ('recombine') instead."
+            f"gmsh_lshape(..., order={order}, to_quads='split') is unsupported; "
+            "use to_quads=True ('recombine') instead."
         )
 
     gmsh.initialize()
@@ -1868,7 +1884,7 @@ def gmsh_lshape(mesh_size: float = 0.15, recombine: bool = False, to_quads: bool
 def gmsh_sphere(
     radius: float = 1.0,
     mesh_size: float = 0.35,
-    embed_points: list[tuple[float, float, float, float]] | None = None,
+    embed_points: Sequence[tuple[float, float, float, float]] | None = None,
     order: int = 1,
 ) -> Mesh:
     """Generate a 3D tetrahedral mesh of a ball of given radius using Gmsh (orders 1..10)."""
@@ -1927,12 +1943,12 @@ def gmsh_ellipse(
     mesh_size: float = 0.25,
     order: int = 1,
     transfinite_n: int | None = None,
-    embed_points: list[tuple[float, float, float]] | None = None,
-    embed_curves: Any = None,
-    obstacles: Any = None,
-    to_quads: bool | str = False,
+    embed_points: Sequence[tuple[float, float, float]] | None = None,
+    embed_curves: EmbedCurveSpec | None = None,
+    obstacles: ObstacleSpec | None = None,
+    to_quads: ToQuadsMode = False,
     transfinite_radial_n: int | None = None,
-    transfinite_arrangement: str = "Alternate",
+    transfinite_arrangement: TransfiniteArrangement | str = "Alternate",
 ) -> Mesh:
     """Generate a triangular (or quad) ellipse mesh `(x/rx)^2 + (y/ry)^2 <= 1` using Gmsh (orders 1..10)."""
     import gmsh
@@ -1947,7 +1963,8 @@ def gmsh_ellipse(
     use_split = to_quads == "split"
     if use_split and order > 1:
         raise ValueError(
-            f"gmsh_ellipse(..., order={order}, to_quads='split') is unsupported; use to_quads=True ('recombine') instead."
+            f"gmsh_ellipse(..., order={order}, to_quads='split') is unsupported; "
+            "use to_quads=True ('recombine') instead."
         )
 
     gmsh.initialize()
@@ -2155,7 +2172,7 @@ def triangles_to_quads(mesh: Mesh) -> Mesh:
     return mesh.to_quads()
 
 
-def from_triangle(cndt: dict, to_quads: bool = False) -> Mesh:
+def from_triangle(cndt: Mapping[str, Any], to_quads: bool = False) -> Mesh:
     """Adapt an output dictionary from `triangle.triangulate` into a unified `Mesh` (optionally as quads)."""
     points = np.asarray(cndt["vertices"], dtype=np.float64)
     tris = np.asarray(cndt["triangles"], dtype=np.int64)[:, :3]

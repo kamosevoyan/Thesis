@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import math
 from functools import lru_cache
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
 import sympy as sp
@@ -23,6 +24,11 @@ from fem.elements.c1_elements import _classify_subtriangles
 from fem.reference.cells import REFERENCE_TRIANGLE
 from fem.reference.quadrature import ps12_ref_subtriangles
 from fem.transforms.dof_transform import kirby_c2hct_M, kirby_c2ps12_M, kirby_zenisek_M
+
+if TYPE_CHECKING:
+    from fem.mesh.mesh import Mesh
+    from fem.transforms.geometry import GeometryMap
+    from fem.typing import ArrayLike, FloatArray, IntArray
 
 _C3_VERTEX_DOFS: tuple[str, ...] = ("u", "ux", "uy", "uxx", "uxy", "uyy", "uxxx", "uxxy", "uxyy", "uyyy")
 
@@ -72,7 +78,9 @@ _REF_EDGE_PARAMS: tuple[tuple[R, R, R, R, tuple[int, int]], ...] = (
 )
 
 
-def _eval_directional_qq(mons: list, rx, ry, xval, yval, dirs: list[tuple[int, int]]) -> list:
+def _eval_directional_qq(
+    mons: list[Any], rx: Any, ry: Any, xval: Any, yval: Any, dirs: list[tuple[Any, Any]]
+) -> list[Any]:
     """Evaluate directional derivative along `dirs` on monomial list at `(xval, yval)` in `QQ`."""
     sub = {rx: xval, ry: yval}
     out = []
@@ -84,7 +92,9 @@ def _eval_directional_qq(mons: list, rx, ry, xval, yval, dirs: list[tuple[int, i
     return out
 
 
-def _affine_monomial_change_qq(exps: list[tuple[int, int]], x_coeffs: tuple, y_coeffs: tuple) -> sp.Matrix:
+def _affine_monomial_change_qq(
+    exps: list[tuple[int, int]], x_coeffs: tuple[Any, Any, Any], y_coeffs: tuple[Any, Any, Any]
+) -> Any:
     """Build exact rational `(n_mon, n_mon)` matrix mapping `(x, y)` monomials to `(u, v)` ones.
 
     Here `x(u, v) = x_coeffs[0] + x_coeffs[1]*u + x_coeffs[2]*v` and likewise for `y`.
@@ -93,7 +103,7 @@ def _affine_monomial_change_qq(exps: list[tuple[int, int]], x_coeffs: tuple, y_c
     n_mon = len(exps)
     idx_map = {e: k for k, e in enumerate(exps)}
 
-    def _mul_lin(poly_arr: list, lin: tuple) -> list:
+    def _mul_lin(poly_arr: list[Any], lin: tuple[Any, Any, Any]) -> list[Any]:
         a0, a1, a2 = [QQ.from_sympy(v) for v in lin]
         nxt = [QQ(0)] * n_mon
         for k, val in enumerate(poly_arr):
@@ -108,7 +118,7 @@ def _affine_monomial_change_qq(exps: list[tuple[int, int]], x_coeffs: tuple, y_c
                 nxt[idx_map[(p, q + 1)]] += val * a2
         return nxt
 
-    def _mul_poly(pa: list, pb: list) -> list:
+    def _mul_poly(pa: list[Any], pb: list[Any]) -> list[Any]:
         out = [QQ(0)] * n_mon
         for i, va in enumerate(pa):
             if va == 0:
@@ -136,7 +146,7 @@ def _affine_monomial_change_qq(exps: list[tuple[int, int]], x_coeffs: tuple, y_c
 
 
 @lru_cache(maxsize=1)
-def _zenisek_data() -> tuple[list[tuple[int, int]], np.ndarray]:
+def _zenisek_data() -> tuple[list[tuple[int, int]], FloatArray]:
     """Build exact `(exps, C)` for the 55-DOF C2 Zenisek P9 triangle."""
     rx, ry = sp.symbols("x y")
     exps = monomial_exponents_2d(9)
@@ -178,7 +188,7 @@ def _solve_c2_macro_local_coeffs(
     edge_specs: tuple[tuple[int, int, R, int], ...],
     interior_nodes: tuple[tuple[R, R, int], ...],
     extra_c3_pairs: tuple[tuple[tuple[R, R], tuple[int, int]], ...] = (),
-) -> tuple[list[tuple[int, int]], np.ndarray, np.ndarray, np.ndarray]:
+) -> tuple[list[tuple[int, int]], FloatArray, FloatArray, FloatArray]:
     """Solve exact C2 macro-triangle spline basis and convert each subtriangle to local `(u, v)` coords."""
     rx, ry = sp.symbols("x y")
     exps = monomial_exponents_2d(degree)
@@ -187,11 +197,11 @@ def _solve_c2_macro_local_coeffs(
     n_sub = len(subtris)
     n_cols = n_sub * n_mon
 
-    def _edge_key(va, vb):
+    def _edge_key(va: tuple[R, R], vb: tuple[R, R]) -> tuple[tuple[R, R], tuple[R, R]]:
         return (va, vb) if va <= vb else (vb, va)
 
     # 1. C2 continuity equations across all shared interior subtriangle edges
-    edge_owners: dict = {}
+    edge_owners: dict[tuple[tuple[R, R], tuple[R, R]], list[tuple[int, tuple[R, R], tuple[R, R]]]] = {}
     for sid, tri in enumerate(subtris):
         for i in range(3):
             va, vb = tri[i], tri[(i + 1) % 3]
@@ -298,7 +308,7 @@ def _solve_c2_macro_local_coeffs(
 
 
 @lru_cache(maxsize=1)
-def _c2_hct_data() -> tuple[list[tuple[int, int]], np.ndarray, np.ndarray, np.ndarray]:
+def _c2_hct_data() -> tuple[list[tuple[int, int]], FloatArray, FloatArray, FloatArray]:
     bary = (R(1, 3), R(1, 3))
     subtris = (
         (_REF_VERTS_QQ[0], _REF_VERTS_QQ[1], bary),
@@ -325,7 +335,7 @@ def _c2_hct_data() -> tuple[list[tuple[int, int]], np.ndarray, np.ndarray, np.nd
     )
 
 
-def _classify_ps12_subtriangles(ref_pts: np.ndarray) -> np.ndarray:
+def _classify_ps12_subtriangles(ref_pts: FloatArray) -> IntArray:
     """Vectorized classification of reference points into Powell-Sabin 12 subtriangles (0..11)."""
     x = ref_pts[:, 0]
     y = ref_pts[:, 1]
@@ -359,7 +369,7 @@ def _classify_ps12_subtriangles(ref_pts: np.ndarray) -> np.ndarray:
 
 
 @lru_cache(maxsize=1)
-def _c2_ps12_data() -> tuple[list[tuple[int, int]], np.ndarray, np.ndarray, np.ndarray]:
+def _c2_ps12_data() -> tuple[list[tuple[int, int]], FloatArray, FloatArray, FloatArray]:
     subtris_f, _ = ps12_ref_subtriangles()
     v0, v1, v2 = _REF_VERTS_QQ
     m0, m1, m2 = (R(1, 2), R(1, 2)), (R(0), R(1, 2)), (R(1, 2), R(0))
@@ -415,10 +425,12 @@ class ZenisekP9(SympyPolynomialElement):
         cell_dof_ref_coords=((1.0 / 3.0, 1.0 / 3.0),),
     )
 
-    def _build_monomial_coeffs(self):
+    def _build_monomial_coeffs(self) -> tuple[list[tuple[int, int]], FloatArray]:
         return _zenisek_data()
 
-    def transform_matrix(self, mesh, cell_indices: np.ndarray) -> np.ndarray:
+    def transform_matrix(
+        self, mesh: Mesh, cell_indices: IntArray, geometry_map: GeometryMap | None = None
+    ) -> FloatArray:
         return kirby_zenisek_M(mesh, cell_indices)
 
 
@@ -432,19 +444,19 @@ class _BaseC2Macro(FiniteElement):
     supported_curved_degrees = ()
     _n_sub: int
 
-    def _ensure_local_data(self) -> tuple[list[tuple[int, int]], np.ndarray, np.ndarray, np.ndarray]:
+    def _ensure_local_data(self) -> tuple[list[tuple[int, int]], FloatArray, FloatArray, FloatArray]:
         raise NotImplementedError
 
-    def _classify_subcells(self, ref_pts: np.ndarray) -> np.ndarray:
+    def _classify_subcells(self, ref_pts: FloatArray) -> IntArray:
         raise NotImplementedError
 
-    def tabulate(self, ref_pts: np.ndarray, max_deriv: int = 1, subcell_ids: np.ndarray | None = None) -> Tabulation:
-        ref_pts = np.asarray(ref_pts, dtype=np.float64)
+    def tabulate(self, ref_pts: ArrayLike, max_deriv: int = 1, subcell_ids: IntArray | None = None) -> Tabulation:
+        pts = np.asarray(ref_pts, dtype=np.float64)
         exps, C_loc, v0_sub, J_inv_sub = self._ensure_local_data()
         if subcell_ids is None:
-            subcell_ids = self._classify_subcells(ref_pts)
+            subcell_ids = self._classify_subcells(pts)
 
-        n_q = ref_pts.shape[0]
+        n_q = pts.shape[0]
         n_ref = self.n_dofs
         values = np.zeros((n_q, n_ref), dtype=np.float64)
         grads = np.zeros((n_q, n_ref, 2), dtype=np.float64) if max_deriv >= 1 else None
@@ -456,7 +468,7 @@ class _BaseC2Macro(FiniteElement):
             if not np.any(mask):
                 continue
             J_inv = J_inv_sub[sid]
-            uv_pts = (ref_pts[mask] - v0_sub[sid][None, :]) @ J_inv.T
+            uv_pts = (pts[mask] - v0_sub[sid][None, :]) @ J_inv.T
             tab_s = _eval_monomial_basis_2d(uv_pts, exps, C_loc[:, sid, :], max_deriv)
             values[mask] = tab_s.values
             if grads is not None and tab_s.grads is not None:
@@ -485,13 +497,15 @@ class C2HCTMacroSeptic(_BaseC2Macro):
         cell_dof_ref_coords=tuple((float(px), float(py)) for px, py in _CT3_INTERIOR_COORDS),
     )
 
-    def _ensure_local_data(self):
+    def _ensure_local_data(self) -> tuple[list[tuple[int, int]], FloatArray, FloatArray, FloatArray]:
         return _c2_hct_data()
 
-    def _classify_subcells(self, ref_pts: np.ndarray) -> np.ndarray:
+    def _classify_subcells(self, ref_pts: FloatArray) -> IntArray:
         return _classify_subtriangles(ref_pts)
 
-    def transform_matrix(self, mesh, cell_indices: np.ndarray) -> np.ndarray:
+    def transform_matrix(
+        self, mesh: Mesh, cell_indices: IntArray, geometry_map: GeometryMap | None = None
+    ) -> FloatArray:
         return kirby_c2hct_M(mesh, cell_indices)
 
 
@@ -512,11 +526,13 @@ class C2PS12Quintic(_BaseC2Macro):
         cell_dof_ref_coords=tuple((float(px), float(py)) for px, py, _ in _PS12_INTERIOR_NODES),
     )
 
-    def _ensure_local_data(self):
+    def _ensure_local_data(self) -> tuple[list[tuple[int, int]], FloatArray, FloatArray, FloatArray]:
         return _c2_ps12_data()
 
-    def _classify_subcells(self, ref_pts: np.ndarray) -> np.ndarray:
+    def _classify_subcells(self, ref_pts: FloatArray) -> IntArray:
         return _classify_ps12_subtriangles(ref_pts)
 
-    def transform_matrix(self, mesh, cell_indices: np.ndarray) -> np.ndarray:
+    def transform_matrix(
+        self, mesh: Mesh, cell_indices: IntArray, geometry_map: GeometryMap | None = None
+    ) -> FloatArray:
         return kirby_c2ps12_M(mesh, cell_indices)

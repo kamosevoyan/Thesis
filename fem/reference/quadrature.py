@@ -5,17 +5,23 @@ from __future__ import annotations
 import math
 from dataclasses import dataclass
 from functools import lru_cache
+from typing import TYPE_CHECKING
 
 import numpy as np
+
+if TYPE_CHECKING:
+    from fem.elements.base import FiniteElement
+    from fem.transforms.geometry import GeometryMap
+    from fem.typing import CellType, FloatArray, IntArray, MacroMode
 
 
 @dataclass(frozen=True)
 class QuadratureRule:
     """Quadrature points and weights on a reference cell."""
 
-    points: np.ndarray
-    weights: np.ndarray
-    subcell_ids: np.ndarray | None = None
+    points: FloatArray
+    weights: FloatArray
+    subcell_ids: IntArray | None = None
 
 
 _VALID_MACRO_MODES: dict[str, tuple[str | None, ...]] = {
@@ -37,21 +43,24 @@ def validate_quad_order(order: int, *, min_order: int = 0, context: str = "") ->
     return val
 
 
-def geometry_map_degree(geometry_map) -> int:
+def geometry_map_degree(geometry_map: GeometryMap | None) -> int:
     """Return the polynomial degree of a geometry map (1 for affine / piecewise-affine / bilinear Q1)."""
     if geometry_map is None or getattr(geometry_map, "is_affine", False):
         return 1
-    if hasattr(geometry_map, "degree"):
-        return int(geometry_map.degree)
-    if hasattr(geometry_map, "geo_element") and hasattr(geometry_map.geo_element, "degree"):
-        return int(geometry_map.geo_element.degree)
-    if hasattr(geometry_map, "element") and hasattr(geometry_map.element, "degree"):
-        return int(geometry_map.element.degree)
+    deg = getattr(geometry_map, "degree", None)
+    if deg is not None:
+        return int(deg)
+    geo_el = getattr(geometry_map, "geo_element", None)
+    if geo_el is not None and hasattr(geo_el, "degree"):
+        return int(geo_el.degree)
+    el = getattr(geometry_map, "element", None)
+    if el is not None and hasattr(el, "degree"):
+        return int(el.degree)
     # CubicHermiteBoundaryMap or custom smooth curved map
     return 3
 
 
-def minimum_quad_order(element, required_deriv: int = 0, geometry_map=None) -> int:
+def minimum_quad_order(element: FiniteElement, required_deriv: int = 0, geometry_map: GeometryMap | None = None) -> int:
     """Return the minimum quadrature order needed to avoid under-integrating `(element, required_deriv)`."""
     eff_deg = max(int(element.degree) - int(required_deriv), 0)
     min_ord = max(1, 2 * eff_deg)
@@ -63,7 +72,11 @@ def minimum_quad_order(element, required_deriv: int = 0, geometry_map=None) -> i
 
 
 def recommended_quad_order(
-    element, required_deriv: int = 0, geometry_map=None, base_order: int | None = None, extra: int = 0
+    element: FiniteElement,
+    required_deriv: int = 0,
+    geometry_map: GeometryMap | None = None,
+    base_order: int | None = None,
+    extra: int = 0,
 ) -> int:
     """Compute a safe default quadrature order accounting for both element and curved geometry degree."""
     order = int(element.default_quad_order) if base_order is None else int(base_order)
@@ -110,7 +123,7 @@ def triangle_quadrature(order: int) -> QuadratureRule:
 
 
 @lru_cache(maxsize=8)
-def ps12_ref_subtriangles() -> tuple[np.ndarray, np.ndarray]:
+def ps12_ref_subtriangles() -> tuple[FloatArray, FloatArray]:
     """Return `(subtris, area_ratios)` for the 12-subtriangle Powell-Sabin reference split.
 
     `subtris` has shape `(12, 3, 2)` and `area_ratios` gives each subtriangle's area
@@ -161,9 +174,9 @@ def macro_ps12_quadrature(order: int) -> QuadratureRule:
     u = base.points[:, 0:1]
     v = base.points[:, 1:2]
     l0 = 1.0 - u - v
-    all_pts = []
-    all_wts = []
-    all_ids = []
+    all_pts: list[FloatArray] = []
+    all_wts: list[FloatArray] = []
+    all_ids: list[IntArray] = []
     for sid in range(12):
         p0, p1, p2 = subtris[sid]
         all_pts.append(l0 * p0[None, :] + u * p1[None, :] + v * p2[None, :])
@@ -191,9 +204,9 @@ def macro_triangle_quadrature(order: int) -> QuadratureRule:
     # Subtriangle 1: (v1, v2, bary) - touches edge 0
     # Subtriangle 2: (v2, v0, bary) - touches edge 1
     subtris = [(verts[0], verts[1], bary), (verts[1], verts[2], bary), (verts[2], verts[0], bary)]
-    all_pts = []
-    all_wts = []
-    all_ids = []
+    all_pts: list[FloatArray] = []
+    all_wts: list[FloatArray] = []
+    all_ids: list[IntArray] = []
     u = base.points[:, 0:1]
     v = base.points[:, 1:2]
     l0 = 1.0 - u - v
@@ -234,9 +247,9 @@ def macro_quad_grid_quadrature(order: int, n_split: int = 2) -> QuadratureRule:
         raise ValueError(f"macro_quad_grid_quadrature n_split must be an integer >= 1, got {n_split!r}.")
     k = int(n_split)
     base = quad_quadrature(order)
-    all_pts = []
-    all_wts = []
-    all_ids = []
+    all_pts: list[FloatArray] = []
+    all_wts: list[FloatArray] = []
+    all_ids: list[IntArray] = []
     scale = 1.0 / k
     w_scale = scale * scale
     for i in range(k):
@@ -267,9 +280,9 @@ def macro_quad_diag_quadrature(order: int) -> QuadratureRule:
         (verts[2], verts[3], center),
         (verts[3], verts[0], center),
     ]
-    all_pts = []
-    all_wts = []
-    all_ids = []
+    all_pts: list[FloatArray] = []
+    all_wts: list[FloatArray] = []
+    all_ids: list[IntArray] = []
     u = base.points[:, 0:1]
     v = base.points[:, 1:2]
     l0 = 1.0 - u - v
@@ -305,7 +318,9 @@ def tet_quadrature(order: int) -> QuadratureRule:
     return QuadratureRule(points=pts.astype(np.float64), weights=wt.astype(np.float64))
 
 
-def get_quadrature(cell_name: str, order: int, macro: bool = False, macro_mode: str | None = None) -> QuadratureRule:
+def get_quadrature(
+    cell_name: CellType | str, order: int, macro: bool = False, macro_mode: MacroMode | str | None = None
+) -> QuadratureRule:
     """Dispatch quadrature rule by reference cell name and optional macro mode."""
     order = validate_quad_order(order, min_order=0, context="get_quadrature")
     if cell_name not in _VALID_MACRO_MODES:

@@ -11,7 +11,7 @@ import itertools
 import math
 from dataclasses import dataclass
 from functools import lru_cache
-from typing import Sequence
+from typing import TYPE_CHECKING
 
 import numpy as np
 
@@ -27,6 +27,15 @@ from fem.transforms.geometry import (
     classify_quad_diag_subtriangles,
 )
 
+if TYPE_CHECKING:
+    from collections.abc import Sequence
+
+    from fem.elements.base import FiniteElement
+    from fem.mesh.mesh import Mesh
+    from fem.space.function_space import FunctionSpace
+    from fem.transforms.geometry import GeometryMap
+    from fem.typing import FloatArray, IntArray
+
 
 @dataclass(frozen=True)
 class _PolySpec:
@@ -35,15 +44,15 @@ class _PolySpec:
     dim: int
     order: int
     n_terms: int
-    exps: np.ndarray
+    exps: IntArray
     exp_to_idx: dict[tuple[int, ...], int]
-    fact: np.ndarray
-    mul_i: np.ndarray
-    mul_j: np.ndarray
-    mul_k: np.ndarray
-    deriv_src: tuple[np.ndarray, ...]
-    deriv_dst: tuple[np.ndarray, ...]
-    deriv_mult: tuple[np.ndarray, ...]
+    fact: FloatArray
+    mul_i: IntArray
+    mul_j: IntArray
+    mul_k: IntArray
+    deriv_src: tuple[IntArray, ...]
+    deriv_dst: tuple[IntArray, ...]
+    deriv_mult: tuple[FloatArray, ...]
 
 
 @lru_cache(maxsize=64)
@@ -86,9 +95,9 @@ def _poly_spec(dim: int, order: int) -> _PolySpec:
             mul_j_list.append(j)
             mul_k_list.append(exp_to_idx[ec])
 
-    deriv_src: list[np.ndarray] = []
-    deriv_dst: list[np.ndarray] = []
-    deriv_mult: list[np.ndarray] = []
+    deriv_src: list[IntArray] = []
+    deriv_dst: list[IntArray] = []
+    deriv_mult: list[FloatArray] = []
     for d in range(dim):
         srcs: list[int] = []
         dsts: list[int] = []
@@ -120,12 +129,12 @@ def _poly_spec(dim: int, order: int) -> _PolySpec:
     )
 
 
-def _poly_mul(a: np.ndarray, b: np.ndarray, spec: _PolySpec) -> np.ndarray:
+def _poly_mul(a: FloatArray, b: FloatArray, spec: _PolySpec) -> FloatArray:
     """Multiply two truncated multivariate polynomials of shape `(spec.n_terms,)`."""
     return np.bincount(spec.mul_k, weights=a[spec.mul_i] * b[spec.mul_j], minlength=spec.n_terms)
 
 
-def _poly_diff(c: np.ndarray, axis: int, spec_in: _PolySpec, spec_out: _PolySpec) -> np.ndarray:
+def _poly_diff(c: FloatArray, axis: int, spec_in: _PolySpec, spec_out: _PolySpec) -> FloatArray:
     """Differentiate batch of polynomials `c` (`(..., spec_in.n_terms)`) wrt `axis` to `spec_out`."""
     out = np.zeros((*c.shape[:-1], spec_out.n_terms), dtype=np.float64)
     src = spec_in.deriv_src[axis]
@@ -145,25 +154,25 @@ def _poly_diff(c: np.ndarray, axis: int, spec_in: _PolySpec, spec_out: _PolySpec
 # ---------------------------------------------------------------------------
 
 
-def _s1_mul(a: np.ndarray, b: np.ndarray) -> np.ndarray:
+def _s1_mul(a: FloatArray, b: FloatArray) -> FloatArray:
     n = len(a)
     return np.convolve(a, b)[:n].astype(np.float64, copy=False)
 
 
-def _s1_deriv(a: np.ndarray) -> np.ndarray:
+def _s1_deriv(a: FloatArray) -> FloatArray:
     out = np.zeros_like(a)
     if len(a) > 1:
         out[:-1] = np.arange(1, len(a), dtype=np.float64) * a[1:]
     return out
 
 
-def _s1_integrate(a: np.ndarray) -> np.ndarray:
+def _s1_integrate(a: FloatArray) -> FloatArray:
     out = np.zeros(len(a) + 1, dtype=np.float64)
     out[1:] = a / np.arange(1, len(a) + 1, dtype=np.float64)
     return out
 
 
-def _s1_sqrt(a: np.ndarray) -> np.ndarray:
+def _s1_sqrt(a: FloatArray) -> FloatArray:
     n = len(a)
     s = np.zeros(n, dtype=np.float64)
     s0 = math.sqrt(float(a[0]))
@@ -174,7 +183,7 @@ def _s1_sqrt(a: np.ndarray) -> np.ndarray:
     return s
 
 
-def _s1_compose(p: np.ndarray, q: np.ndarray) -> np.ndarray:
+def _s1_compose(p: FloatArray, q: FloatArray) -> FloatArray:
     """Evaluate `p(q(t))` modulo `t^len(q)` assuming `q[0] == 0`."""
     n = len(q)
     res = np.zeros(n, dtype=np.float64)
@@ -185,7 +194,7 @@ def _s1_compose(p: np.ndarray, q: np.ndarray) -> np.ndarray:
     return res
 
 
-def _s1_invert(sigma: np.ndarray) -> np.ndarray:
+def _s1_invert(sigma: FloatArray) -> FloatArray:
     """Invert 1D series `sigma(u)` with `sigma[0] == 0, sigma[1] != 0` to `u(sigma)`."""
     n = len(sigma)
     u = np.zeros(n, dtype=np.float64)
@@ -206,7 +215,7 @@ def _s1_invert(sigma: np.ndarray) -> np.ndarray:
 # ---------------------------------------------------------------------------
 
 
-def _shift_1d_monomials(max_deg: int, x0: float, order: int) -> np.ndarray:
+def _shift_1d_monomials(max_deg: int, x0: float, order: int) -> FloatArray:
     """Return `(max_deg + 1, order + 1)` matrix mapping `x^p` -> coeffs of `dx^a` at `x0`."""
     mat = np.zeros((max_deg + 1, order + 1), dtype=np.float64)
     pows = np.empty(max_deg + 1, dtype=np.float64)
@@ -220,7 +229,7 @@ def _shift_1d_monomials(max_deg: int, x0: float, order: int) -> np.ndarray:
     return mat
 
 
-def _shift_1d_bernstein(deg: int, u0: float, scale: float, order: int) -> np.ndarray:
+def _shift_1d_bernstein(deg: int, u0: float, scale: float, order: int) -> FloatArray:
     """Return `(deg + 1, order + 1)` matrix expanding `B_m^deg(u0 + scale*dxi)` in `dxi`."""
     lin_u = np.zeros(order + 1, dtype=np.float64)
     lin_u[0] = u0
@@ -245,7 +254,7 @@ def _shift_1d_bernstein(deg: int, u0: float, scale: float, order: int) -> np.nda
     return out
 
 
-def _tensor_1d_jets_to_2d(j1: np.ndarray, j2: np.ndarray, spec: _PolySpec) -> np.ndarray:
+def _tensor_1d_jets_to_2d(j1: FloatArray, j2: FloatArray, spec: _PolySpec) -> FloatArray:
     """Combine `(n1, order+1)` and `(n2, order+1)` 1D jets into `(n1 * n2, spec.n_terms)`."""
     n1, n2 = j1.shape[0], j2.shape[0]
     out = np.zeros((n1 * n2, spec.n_terms), dtype=np.float64)
@@ -254,7 +263,7 @@ def _tensor_1d_jets_to_2d(j1: np.ndarray, j2: np.ndarray, spec: _PolySpec) -> np
     return out
 
 
-def _shift_monomials(exps_src: Sequence[tuple[int, ...]] | np.ndarray, xi0: np.ndarray, spec: _PolySpec) -> np.ndarray:
+def _shift_monomials(exps_src: Sequence[tuple[int, ...]] | IntArray, xi0: FloatArray, spec: _PolySpec) -> FloatArray:
     """Return `(n_src, spec.n_terms)` shift matrix mapping `xi^beta` -> `(xi0 + dxi)^beta`."""
     exps_arr = np.asarray(exps_src, dtype=np.int64)
     n_src, dim = exps_arr.shape
@@ -273,8 +282,14 @@ def _shift_monomials(exps_src: Sequence[tuple[int, ...]] | np.ndarray, xi0: np.n
 
 
 def _geometry_taylor_jet(
-    geom_map, mesh, cid: int, ref_pt: np.ndarray, order: int, is_affine: bool = False, subcell_id: int | None = None
-) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    geom_map: GeometryMap,
+    mesh: Mesh,
+    cid: int,
+    ref_pt: FloatArray,
+    order: int,
+    is_affine: bool = False,
+    subcell_id: int | None = None,
+) -> tuple[FloatArray, FloatArray, FloatArray]:
     """Return `(x0, J, F_rel_polys)` at `ref_pt` up to degree `order` with `F_rel[:, 0] == 0`."""
     dim = mesh.dim
     spec = _poly_spec(dim, order)
@@ -291,9 +306,16 @@ def _geometry_taylor_jet(
         return _linear_geom_jet(geom.phys_pts[0, 0], geom.J[0, 0], spec)
 
     if isinstance(geom_map, IsoparametricMap):
+        from fem.elements.base import SympyPolynomialElement
+        from fem.elements.lagrange import LagrangeQuad, LagrangeTetra, LagrangeTriangle
+
         cells = mesh.geo_cells if (geom_map.use_geo_cells and mesh.geo_cells is not None) else mesh.cells
         X = mesh.points[cells[cid]]  # (n_geo, dim)
         geo_el = geom_map.geo_element
+        if not isinstance(geo_el, (LagrangeTriangle, LagrangeQuad, LagrangeTetra, SympyPolynomialElement)):
+            raise NotImplementedError(
+                f"Exact Taylor geometry jet not implemented for geo_element {type(geo_el).__name__}."
+            )
         exps_g, C_g = geo_el._ensure_coeffs()
         ref_jet_g = C_g @ _shift_monomials(exps_g, ref_pt, spec)  # (n_geo, n_terms)
         phys_poly = X.T @ ref_jet_g  # (dim, n_terms)
@@ -394,7 +416,7 @@ def _geometry_taylor_jet(
     raise NotImplementedError(f"Exact Taylor geometry jet not implemented for {type(geom_map).__name__}.")
 
 
-def _linear_geom_jet(x0: np.ndarray, J: np.ndarray, spec: _PolySpec) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+def _linear_geom_jet(x0: FloatArray, J: FloatArray, spec: _PolySpec) -> tuple[FloatArray, FloatArray, FloatArray]:
     F_rel = np.zeros((spec.dim, spec.n_terms), dtype=np.float64)
     if spec.order >= 1:
         for d in range(spec.dim):
@@ -403,7 +425,7 @@ def _linear_geom_jet(x0: np.ndarray, J: np.ndarray, spec: _PolySpec) -> tuple[np
     return x0, J, F_rel
 
 
-def _split_geom_poly(phys_poly: np.ndarray, spec: _PolySpec) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+def _split_geom_poly(phys_poly: FloatArray, spec: _PolySpec) -> tuple[FloatArray, FloatArray, FloatArray]:
     x0 = phys_poly[:, 0].copy()
     J = np.empty((spec.dim, spec.dim), dtype=np.float64)
     if spec.order >= 1:
@@ -417,7 +439,7 @@ def _split_geom_poly(phys_poly: np.ndarray, spec: _PolySpec) -> tuple[np.ndarray
     return x0, J, F_rel
 
 
-def _invert_geom_jet(F_rel_polys: np.ndarray, J: np.ndarray, spec: _PolySpec) -> np.ndarray:
+def _invert_geom_jet(F_rel_polys: FloatArray, J: FloatArray, spec: _PolySpec) -> FloatArray:
     """Invert `dx(dxi) = F_rel(dxi)` to `dxi(dx)` up to total degree `spec.order`."""
     dim = spec.dim
     dxi_lin = np.zeros((dim, spec.n_terms), dtype=np.float64)
@@ -438,7 +460,6 @@ def _invert_geom_jet(F_rel_polys: np.ndarray, J: np.ndarray, spec: _PolySpec) ->
         return dxi_lin
 
     dxi = dxi_lin.copy()
-    nl_exps = spec.exps[nl_indices]
     for _ in range(spec.order - 1):
         # Evaluate monomials Phi_beta(dxi) only for 2 <= |beta| <= order
         pows = _monomial_powers_table(dxi, spec)
@@ -447,7 +468,7 @@ def _invert_geom_jet(F_rel_polys: np.ndarray, J: np.ndarray, spec: _PolySpec) ->
     return dxi
 
 
-def _monomial_powers_table(var_polys: np.ndarray, spec: _PolySpec) -> np.ndarray:
+def _monomial_powers_table(var_polys: FloatArray, spec: _PolySpec) -> FloatArray:
     """Return `(spec.n_terms, spec.n_terms)` table whose k-th row is `var_polys^exps[k]`."""
     dim = spec.dim
     T = np.zeros((spec.n_terms, spec.n_terms), dtype=np.float64)
@@ -470,15 +491,23 @@ def _monomial_powers_table(var_polys: np.ndarray, spec: _PolySpec) -> np.ndarray
 # ---------------------------------------------------------------------------
 
 
-def _element_transform_matrix(el, mesh, c_arr: np.ndarray, geometry_map):
+def _element_transform_matrix(
+    el: FiniteElement, mesh: Mesh, c_arr: IntArray, geometry_map: GeometryMap | None
+) -> FloatArray | None:
     if getattr(el, "uses_geometry_map_in_transform", False):
         return el.transform_matrix(mesh, c_arr, geometry_map=geometry_map)
     return el.transform_matrix(mesh, c_arr)
 
 
 def _reference_basis_phys_dof_jet(
-    el, mesh, cid: int, ref_pt: np.ndarray, order: int, geometry_map=None, subcell_id: int | None = None
-) -> tuple[np.ndarray, bool]:
+    el: FiniteElement,
+    mesh: Mesh,
+    cid: int,
+    ref_pt: FloatArray,
+    order: int,
+    geometry_map: GeometryMap | None = None,
+    subcell_id: int | None = None,
+) -> tuple[FloatArray, bool]:
     """Return `(C_ref_dofs, already_physical_flag)` at `ref_pt` up to degree `order`.
 
     `C_ref_dofs` has shape `(n_dof, spec.n_terms)` in reference increments `dxi`
@@ -535,21 +564,22 @@ def _reference_basis_phys_dof_jet(
         return phys_jet, True
 
     if isinstance(el, SympyPolynomialElement):
-        exps, C = el._ensure_coeffs()
-        ref_jet = C @ _shift_monomials(exps, ref_pt, spec)
+        exps_sym, C = el._ensure_coeffs()
+        ref_jet = C @ _shift_monomials(exps_sym, ref_pt, spec)
         M = _element_transform_matrix(el, mesh, c_arr, geometry_map)
         return (M[0] @ ref_jet if M is not None else ref_jet), False
 
     if isinstance(el, _BaseHCT):
         sid = int(subcell_id) if subcell_id is not None else int(_classify_subtriangles(ref_pt[None, :])[0])
-        exps, C_sub = el._ensure_coeffs()
-        ref_jet = C_sub[sid] @ _shift_monomials(exps, ref_pt, spec)
+        exps_hct, C_sub = el._ensure_coeffs()
+        ref_jet = C_sub[sid] @ _shift_monomials(exps_hct, ref_pt, spec)
         M = el.transform_matrix(mesh, c_arr)
+        assert M is not None
         return M[0] @ ref_jet, False
 
     if isinstance(el, _BaseC2Macro):
         sid = int(subcell_id) if subcell_id is not None else int(el._classify_subcells(ref_pt[None, :])[0])
-        exps, C_loc, v0_sub, J_inv_sub = el._ensure_local_data()
+        exps_c2, C_loc, v0_sub, J_inv_sub = el._ensure_local_data()
         uv0 = J_inv_sub[sid] @ (ref_pt - v0_sub[sid])
         # Shift monomials around uv0 in local subtriangle coords (u, v) and substitute d(uv) = J_inv * d(xi)
         duv_polys = np.zeros((2, spec.n_terms), dtype=np.float64)
@@ -559,8 +589,9 @@ def _reference_basis_phys_dof_jet(
                     e_a = (1, 0) if a_xi == 0 else (0, 1)
                     duv_polys[p_loc, spec.exp_to_idx[e_a]] = float(J_inv_sub[sid, p_loc, a_xi])
         T_sub = _monomial_powers_table(duv_polys, spec)
-        ref_jet = C_loc[:, sid, :] @ (_shift_monomials(exps, uv0, spec) @ T_sub)
+        ref_jet = C_loc[:, sid, :] @ (_shift_monomials(exps_c2, uv0, spec) @ T_sub)
         M = el.transform_matrix(mesh, c_arr)
+        assert M is not None
         return M[0] @ ref_jet, False
 
     if isinstance(el, (FullHepticP7, _BaseCurvedC1)):
@@ -576,8 +607,8 @@ def _reference_basis_phys_dof_jet(
         return ref_jet, False
 
     if isinstance(el, _BaseWuXingLiuQuad):
-        exps, _ = _tensor_monomial_basis(el.ref_deg)
-        ref_jet = _shift_monomials(exps, ref_pt, spec)
+        exps_wxl, _ = _tensor_monomial_basis(el.ref_deg)
+        ref_jet = _shift_monomials(exps_wxl, ref_pt, spec)
         M = el.transform_matrix(mesh, c_arr, geometry_map=geometry_map)
         return M[0] @ ref_jet, False
 
@@ -609,6 +640,7 @@ def _reference_basis_phys_dof_jet(
         b2_jet = _shift_1d_bernstein(el.ref_deg, float(ref_pt[1]), 1.0, order)
         block_jet = _tensor_1d_jets_to_2d(b1_jet, b2_jet, spec)
         M = el.transform_matrix(mesh, c_arr, geometry_map=geometry_map)
+        assert M is not None
         return M[0] @ block_jet, False
 
     if isinstance(el, (_BaseCurvedBrennerSungQuad, _BaseMacroBsplineC2Quad)):
@@ -628,6 +660,7 @@ def _reference_basis_phys_dof_jet(
         b2_jet = _shift_1d_bernstein(el.ref_deg, v0, float(n_segs), order)
         block_jet = _tensor_1d_jets_to_2d(b1_jet, b2_jet, spec)
         M = el.transform_matrix(mesh, c_arr, geometry_map=geometry_map)
+        assert M is not None
         n_block = (el.ref_deg + 1) ** 2
         return M[0, :, sid * n_block : (sid + 1) * n_block] @ block_jet, False
 
@@ -701,8 +734,15 @@ def _reference_basis_phys_dof_jet(
 
 
 def physical_basis_taylor_jet(
-    el, mesh, cid: int, ref_pt: np.ndarray, order: int, is_affine: bool, geometry_map, subcell_id: int | None = None
-) -> tuple[np.ndarray, _PolySpec]:
+    el: FiniteElement,
+    mesh: Mesh,
+    cid: int,
+    ref_pt: FloatArray,
+    order: int,
+    is_affine: bool,
+    geometry_map: GeometryMap,
+    subcell_id: int | None = None,
+) -> tuple[FloatArray, _PolySpec]:
     """Return physical Taylor polynomial coefficients `C_phys` (`(n_dof, spec.n_terms)`) at `ref_pt`."""
     dim = mesh.dim
     spec = _poly_spec(dim, order)
@@ -729,10 +769,10 @@ def resolve_derivative_spec(
     dim: int,
     deriv_order: int | None = None,
     multi_index: Sequence[int] | None = None,
-    direction: Sequence[float] | str | None = None,
+    direction: Sequence[float] | FloatArray | str | None = None,
     normalize_direction: bool = False,
     allow_intrinsic_boundary: bool = False,
-) -> tuple[str, int, tuple[int, ...] | None, np.ndarray | None]:
+) -> tuple[str, int, tuple[int, ...] | None, FloatArray | None]:
     """Validate and normalize derivative specification.
 
     Returns `(kind, order, multi_index_tuple, dir_vec)` where `kind` is one of:
@@ -797,13 +837,13 @@ def resolve_derivative_spec(
 
 
 def eval_differential_operator(
-    C_phys: np.ndarray,
+    C_phys: FloatArray,
     spec: _PolySpec,
     kind: str,
     order: int,
     multi_index: tuple[int, ...] | None = None,
-    d_vec: np.ndarray | None = None,
-) -> np.ndarray:
+    d_vec: FloatArray | None = None,
+) -> FloatArray:
     """Evaluate linear differential functional `D^alpha phi_i` or `(d . grad)^n phi_i` from `C_phys`."""
     if kind == "value" or order == 0:
         return C_phys[:, 0]
@@ -827,14 +867,14 @@ def eval_differential_operator(
 
 
 def eval_interior_delta_basis(
-    space,
+    space: FunctionSpace,
     cid: int,
-    ref_pt: np.ndarray,
+    ref_pt: FloatArray,
     kind: str,
     order: int,
     multi_index: tuple[int, ...] | None = None,
-    d_vec: np.ndarray | None = None,
-) -> tuple[np.ndarray, np.ndarray]:
+    d_vec: FloatArray | None = None,
+) -> tuple[FloatArray, IntArray]:
     """Evaluate `(-1)^order * L(phi_i)(x_k)` and matching global DOFs on cell `cid`."""
     grp, loc = space.cell_group_for(cid)
     C_phys, spec = physical_basis_taylor_jet(
@@ -851,8 +891,8 @@ def eval_interior_delta_basis(
 
 
 def locate_boundary_point(
-    space, point: Sequence[float] | np.ndarray, tag: str = "boundary", tol: float = 1e-9
-) -> list[tuple[int, int, int, np.ndarray, np.ndarray]]:
+    space: FunctionSpace, point: Sequence[float] | FloatArray, tag: str = "boundary", tol: float = 1e-9
+) -> list[tuple[int, int, int, FloatArray, FloatArray]]:
     """Locate boundary facets on `tag` containing `point`.
 
     Returns list of `(facet_id, cell_id, local_facet, ref_facet_coords, ref_cell_coords)`.
@@ -867,7 +907,7 @@ def locate_boundary_point(
 
     aff = AffineMap()
     phys_tol = max(1e-7, 10.0 * tol)
-    matches: list[tuple[int, int, int, np.ndarray, np.ndarray]] = []
+    matches: list[tuple[int, int, int, FloatArray, FloatArray]] = []
 
     if mesh.dim == 2:
         bnd_facets = np.where(mesh.facet_tags[tag] & mesh.is_boundary_edge)[0]
@@ -884,7 +924,7 @@ def locate_boundary_point(
         # Prefilter within generous curved-sag envelope
         mid = 0.5 * (X_a + X_b)
         dists = np.linalg.norm(x_pt[None, :] - mid, axis=1)
-        cand_idx = np.where(dists <= 0.75 * chord_len + max(0.05 * chord_len.max(), phys_tol))[0]
+        cand_idx = np.where(dists <= 0.75 * chord_len + max(0.05 * float(np.max(chord_len)), phys_tol))[0]
 
         for idx in cand_idx:
             f_id = int(bnd_facets[idx])
@@ -989,7 +1029,9 @@ def locate_boundary_point(
     return matches
 
 
-def _boundary_facet_h_and_subcell(mesh, el, facet_id: int, cid: int, lf: int) -> tuple[float, int | None]:
+def _boundary_facet_h_and_subcell(
+    mesh: Mesh, el: FiniteElement, facet_id: int, cid: int, lf: int
+) -> tuple[float, int | None]:
     """Return `(h_facet, subcell_id)` matching `iter_boundary_facets` conventions."""
     if mesh.dim == 2:
         if mesh.cell_type == "triangle":
@@ -997,10 +1039,11 @@ def _boundary_facet_h_and_subcell(mesh, el, facet_id: int, cid: int, lf: int) ->
         else:
             h_facet = float(mesh.cell_measures[cid] / mesh.edge_lengths[facet_id])
         sub_map = (1, 2, 0)
+        sub_id: int | None
         if el.macro_mode == "tri_ps12":
             sub_id = None
         elif mesh.cell_type == "triangle" and el.is_macro:
-            sub_id: int | None = sub_map[lf]
+            sub_id = sub_map[lf]
         elif el.macro_mode == "quad_diag":
             sub_id = lf
         else:
@@ -1011,7 +1054,7 @@ def _boundary_facet_h_and_subcell(mesh, el, facet_id: int, cid: int, lf: int) ->
     return h_facet, None
 
 
-def _legendre_1d_series(u_series: np.ndarray, order_max: int) -> np.ndarray:
+def _legendre_1d_series(u_series: FloatArray, order_max: int) -> FloatArray:
     """Evaluate `sqrt(2m+1) * P_m(u_series)` modulo `sigma^(len(u_series))` for `m=0..order_max`."""
     n = len(u_series)
     out = np.zeros((order_max + 1, n), dtype=np.float64)
@@ -1030,22 +1073,22 @@ def _legendre_1d_series(u_series: np.ndarray, order_max: int) -> np.ndarray:
 
 
 def eval_boundary_delta_match(
-    space,
+    space: FunctionSpace,
     facet_id: int,
     cid: int,
     lf: int,
-    ref_facet: np.ndarray,
-    ref_cell: np.ndarray,
+    ref_facet: FloatArray,
+    ref_cell: FloatArray,
     kind: str,
     order: int,
     multi_index: tuple[int, ...] | None = None,
-    d_vec: np.ndarray | None = None,
+    d_vec: FloatArray | None = None,
     mode: str = "neumann",
     sym_sign: float = -1.0,
     penalty: float = 20.0,
     penalty_scale_p2: bool = True,
     multiplier_order: int | None = None,
-) -> tuple[np.ndarray, np.ndarray]:
+) -> tuple[FloatArray, IntArray]:
     """Evaluate boundary distributional load vector on one matched boundary facet.
 
     Modes:

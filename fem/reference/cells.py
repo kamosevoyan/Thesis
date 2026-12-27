@@ -3,21 +3,25 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from typing import TYPE_CHECKING
 
 import numpy as np
+
+if TYPE_CHECKING:
+    from fem.typing import ArrayLike, CellType, FloatArray
 
 
 @dataclass(frozen=True)
 class ReferenceCell:
     """Base description of a reference polytope."""
 
-    name: str
+    name: CellType | str
     dim: int
-    vertices: np.ndarray
+    vertices: FloatArray
     local_edges: tuple[tuple[int, int], ...]
     local_faces: tuple[tuple[int, ...], ...]
-    edge_tangents: np.ndarray | None = None
-    edge_normals: np.ndarray | None = None
+    edge_tangents: FloatArray | None = None
+    edge_normals: FloatArray | None = None
 
     @property
     def n_vertices(self) -> int:
@@ -34,6 +38,18 @@ class ReferenceCell:
     @property
     def local_facets(self) -> tuple[tuple[int, ...], ...]:
         return self.local_edges if self.dim == 2 else self.local_faces
+
+    def edge_map(self, local_edge: int, s: ArrayLike) -> FloatArray:
+        """Map 1D parameter s in [0, 1] along local edge v_a -> v_b to (N_q, dim) ref coords."""
+        s_arr = np.asarray(s, dtype=np.float64)
+        a, b = self.local_edges[local_edge]
+        va = self.vertices[a]
+        vb = self.vertices[b]
+        return (1.0 - s_arr[:, None]) * va[None, :] + s_arr[:, None] * vb[None, :]
+
+    def face_map(self, local_face: int, xi_eta: ArrayLike) -> FloatArray:
+        """Map 2D ref triangle points (N_q, 2) onto local triangular face (N_q, dim)."""
+        raise NotImplementedError(f"face_map is only defined for 3D reference cells, not '{self.name}'.")
 
 
 class ReferenceTriangle(ReferenceCell):
@@ -62,13 +78,13 @@ class ReferenceTriangle(ReferenceCell):
             edge_normals=np.stack([n0, n1, n2]),
         )
 
-    def edge_map(self, local_edge: int, s: np.ndarray) -> np.ndarray:
+    def edge_map(self, local_edge: int, s: ArrayLike) -> FloatArray:
         """Map 1D parameter s in [0, 1] along local edge v_a -> v_b to (N_q, 2) ref coords."""
-        s = np.asarray(s, dtype=np.float64)
+        s_arr = np.asarray(s, dtype=np.float64)
         a, b = self.local_edges[local_edge]
         va = self.vertices[a]
         vb = self.vertices[b]
-        return (1.0 - s[:, None]) * va[None, :] + s[:, None] * vb[None, :]
+        return (1.0 - s_arr[:, None]) * va[None, :] + s_arr[:, None] * vb[None, :]
 
 
 class ReferenceQuad(ReferenceCell):
@@ -89,13 +105,13 @@ class ReferenceQuad(ReferenceCell):
             edge_normals=normals,
         )
 
-    def edge_map(self, local_edge: int, s: np.ndarray) -> np.ndarray:
+    def edge_map(self, local_edge: int, s: ArrayLike) -> FloatArray:
         """Map 1D parameter s in [0, 1] along local edge v_a -> v_b to (N_q, 2) ref coords."""
-        s = np.asarray(s, dtype=np.float64)
+        s_arr = np.asarray(s, dtype=np.float64)
         a, b = self.local_edges[local_edge]
         va = self.vertices[a]
         vb = self.vertices[b]
-        return (1.0 - s[:, None]) * va[None, :] + s[:, None] * vb[None, :]
+        return (1.0 - s_arr[:, None]) * va[None, :] + s_arr[:, None] * vb[None, :]
 
 
 class ReferenceTetrahedron(ReferenceCell):
@@ -115,21 +131,21 @@ class ReferenceTetrahedron(ReferenceCell):
             edge_normals=None,
         )
 
-    def edge_map(self, local_edge: int, s: np.ndarray) -> np.ndarray:
+    def edge_map(self, local_edge: int, s: ArrayLike) -> FloatArray:
         """Map 1D parameter s in [0, 1] along local edge v_a -> v_b to (N_q, 3) ref coords."""
-        s = np.asarray(s, dtype=np.float64)
+        s_arr = np.asarray(s, dtype=np.float64)
         a, b = self.local_edges[local_edge]
         va = self.vertices[a]
         vb = self.vertices[b]
-        return (1.0 - s[:, None]) * va[None, :] + s[:, None] * vb[None, :]
+        return (1.0 - s_arr[:, None]) * va[None, :] + s_arr[:, None] * vb[None, :]
 
-    def face_map(self, local_face: int, xi_eta: np.ndarray) -> np.ndarray:
+    def face_map(self, local_face: int, xi_eta: ArrayLike) -> FloatArray:
         """Map 2D ref triangle points (N_q, 2) onto local face (N_q, 3)."""
-        xi_eta = np.asarray(xi_eta, dtype=np.float64)
+        xi_eta_arr = np.asarray(xi_eta, dtype=np.float64)
         a, b, c = self.local_faces[local_face]
         va, vb, vc = self.vertices[a], self.vertices[b], self.vertices[c]
-        l1 = xi_eta[:, 0:1]
-        l2 = xi_eta[:, 1:2]
+        l1 = xi_eta_arr[:, 0:1]
+        l2 = xi_eta_arr[:, 1:2]
         l0 = 1.0 - l1 - l2
         return l0 * va[None, :] + l1 * vb[None, :] + l2 * vc[None, :]
 
@@ -139,9 +155,13 @@ REFERENCE_QUAD = ReferenceQuad()
 REFERENCE_TETRAHEDRON = ReferenceTetrahedron()
 
 
-def get_reference_cell(name: str) -> ReferenceCell:
+def get_reference_cell(name: CellType | str) -> ReferenceCell:
     """Return the singleton ReferenceCell for 'triangle', 'quad', or 'tetra'."""
-    mapping = {"triangle": REFERENCE_TRIANGLE, "quad": REFERENCE_QUAD, "tetra": REFERENCE_TETRAHEDRON}
+    mapping: dict[str, ReferenceCell] = {
+        "triangle": REFERENCE_TRIANGLE,
+        "quad": REFERENCE_QUAD,
+        "tetra": REFERENCE_TETRAHEDRON,
+    }
     if name not in mapping:
         raise ValueError(f"Unknown reference cell '{name}'. Expected one of {list(mapping)}.")
     return mapping[name]

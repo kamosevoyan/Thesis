@@ -2,31 +2,47 @@
 
 from __future__ import annotations
 
-from typing import Any
+from typing import TYPE_CHECKING
 
 import numpy as np
 from scipy.sparse import coo_matrix, csc_matrix
 
-from fem.forms.bilinear import CoeffOrTensor, PoissonForm, eval_normal_flux_and_kappa
-from fem.forms.linear import LinearForm, ScalarOrFn, SourceLinearForm, eval_scalar_field
+from fem.forms.bilinear import PoissonForm, eval_normal_flux_and_kappa
+from fem.forms.linear import LinearForm, SourceLinearForm, eval_scalar_field
 from fem.reference.quadrature import gauss_legendre_1d, get_quadrature, recommended_quad_order, validate_quad_order
 
+if TYPE_CHECKING:
+    from collections.abc import Callable, Sequence
+    from typing import Literal, TypeAlias
 
-def _cell_inradii_2d(mesh) -> np.ndarray:
+    from fem.elements.base import FiniteElement
+    from fem.mesh.mesh import Mesh
+    from fem.reference.cells import ReferenceCell
+    from fem.space.function_space import FunctionSpace
+    from fem.transforms.curves import BoundaryCurve
+    from fem.transforms.geometry import GeometryData
+    from fem.typing import CoeffOrTensor, FloatArray, IntArray, ScalarOrFn
+
+    InterfaceNormalSpec: TypeAlias = (
+        Sequence[float] | FloatArray | Callable[..., tuple[FloatArray, FloatArray] | FloatArray] | BoundaryCurve | None
+    )
+
+
+def _cell_inradii_2d(mesh: Mesh) -> FloatArray:
     """Characteristic 2D cell length 2 * Area / Perimeter (exact inradius on triangles)."""
     perim = mesh.edge_lengths[mesh.cell_to_edges].sum(axis=1)
     return 2.0 * mesh.cell_measures / perim
 
 
 def _facet_geometry_2d(
-    geom,
+    geom: GeometryData,
     local_edge: int,
-    ref_cell,
-    chord_normals: np.ndarray,
-    chord_lengths: np.ndarray,
-    w1d: np.ndarray,
+    ref_cell: ReferenceCell,
+    chord_normals: FloatArray,
+    chord_lengths: FloatArray,
+    w1d: FloatArray,
     is_affine: bool,
-) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+) -> tuple[FloatArray, FloatArray, FloatArray]:
     """Compute per-quadrature-point outward unit normals, arc-length weights, and arc lengths."""
     if is_affine:
         n_q = np.broadcast_to(chord_normals[:, None, :], (len(chord_lengths), len(w1d), 2))
@@ -46,7 +62,7 @@ def _facet_geometry_2d(
     return n_q, w_ds, arc_lengths
 
 
-def _resolve_dg_cell_dofs(space, el, context: str) -> np.ndarray:
+def _resolve_dg_cell_dofs(space: FunctionSpace, el: FiniteElement, context: str) -> IntArray:
     """Resolve uniform `(n_cells, n_loc)` cell DOF map even on multi-group `FunctionSpace`s."""
     if space.cell_dofs is not None:
         return space.cell_dofs
@@ -72,7 +88,11 @@ class DGPoissonSIPGForm:
     required_deriv: int = 1
 
     def __init__(
-        self, penalty: float = 10.0, f: ScalarOrFn = 0.0, length_measure: str = "inradius", kappa: CoeffOrTensor = 1.0
+        self,
+        penalty: float = 10.0,
+        f: ScalarOrFn = 0.0,
+        length_measure: Literal["inradius", "edge_length"] | str = "inradius",
+        kappa: CoeffOrTensor = 1.0,
     ) -> None:
         if float(penalty) <= 0.0:
             raise ValueError(f"DGPoissonSIPGForm penalty must be > 0, got {penalty}.")
@@ -84,7 +104,7 @@ class DGPoissonSIPGForm:
         self.f = f
         self.length_measure = length_measure
 
-    def assemble(self, space, quad_order: int | None = None) -> tuple[csc_matrix, np.ndarray]:
+    def assemble(self, space: FunctionSpace, quad_order: int | None = None) -> tuple[csc_matrix, FloatArray]:
         mesh = space.mesh
         el = space.element
         if mesh.dim != 2 or mesh.cell_type not in ("triangle", "quad"):
@@ -186,6 +206,7 @@ class DGPoissonSIPGForm:
                     g_p = space.geometry_map.evaluate(mesh, ref_s, c_sub)
                     t_p = el.tabulate(ref_s, max_deriv=1)
                     bp = el.pushforward(t_p, g_p, mesh, c_sub, is_affine=is_affine, geometry_map=space.geometry_map)
+                    assert bp.grads is not None
                     vp[mp] = bp.values
                     gp[mp] = bp.grads
                     pts_q[mp] = g_p.phys_pts
@@ -203,6 +224,7 @@ class DGPoissonSIPGForm:
                         g_n = space.geometry_map.evaluate(mesh, r_pts, c_sub)
                         t_n = el.tabulate(r_pts, max_deriv=1)
                         bn = el.pushforward(t_n, g_n, mesh, c_sub, is_affine=is_affine, geometry_map=space.geometry_map)
+                        assert bn.grads is not None
                         vn[mn] = bn.values
                         gn[mn] = bn.grads
 
@@ -269,7 +291,7 @@ class DGPoissonRDGP0Form:
         self.f = f
         self.kappa = float(kappa)
 
-    def assemble(self, space, quad_order: int | None = None) -> tuple[csc_matrix, np.ndarray]:
+    def assemble(self, space: FunctionSpace, quad_order: int | None = None) -> tuple[csc_matrix, FloatArray]:
         mesh = space.mesh
         el = space.element
         if mesh.dim != 2 or mesh.cell_type not in ("triangle", "quad"):
@@ -290,6 +312,7 @@ class DGPoissonRDGP0Form:
         n_c = mesh.n_cells
         n_d = space.n_dofs
         cell_idx = np.arange(n_c, dtype=np.int64)
+        assert space.cell_dofs is not None
         cdofs = space.cell_dofs[:, 0]
         ref_cell = mesh.ref_cell
         n_le = ref_cell.n_edges
@@ -350,7 +373,9 @@ class DGPoissonRDGP0Form:
         # Boundary / corner cells: augment with 2nd-ring neighbors so stencil has >= 3 cells
         bnd_cells = cell_idx[~is_full_int]
         if len(bnd_cells) > 0:
-            b_rows, b_cols, b_vals = [], [], []
+            b_rows: list[int] = []
+            b_cols: list[int] = []
+            b_vals: list[float] = []
             for c in bnd_cells:
                 c_int_id = int(c)
                 stencil = list(adj[c_int_id])
@@ -496,8 +521,8 @@ class DGPoissonRDGP0Form:
 
 
 def _orient_interface_normals(
-    mesh, tagged_edges: np.ndarray, chord_normals: np.ndarray, normal: Any, tag: str
-) -> np.ndarray:
+    mesh: Mesh, tagged_edges: IntArray, chord_normals: FloatArray, normal: InterfaceNormalSpec, tag: str
+) -> FloatArray:
     """Return per-edge sign `s_e in {+1.0, -1.0}` so `n_Gamma = s_e * chord_normals` points from `-` to `+`."""
     from fem.transforms.curves import BoundaryCurve
 
@@ -649,9 +674,9 @@ class DGInterfaceJumpLinearForm(LinearForm):
         jump: ScalarOrFn = 0.0,
         flux_jump: ScalarOrFn = 0.0,
         *,
-        normal: Any = None,
+        normal: InterfaceNormalSpec = None,
         penalty: float | None = None,
-        length_measure: str | None = None,
+        length_measure: Literal["inradius", "edge_length"] | str | None = None,
     ) -> None:
         if not isinstance(tag, str) or not tag.strip():
             raise ValueError(f"DGInterfaceJumpLinearForm tag must be a non-empty string, got {tag!r}.")
@@ -668,12 +693,12 @@ class DGInterfaceJumpLinearForm(LinearForm):
 
     def assemble(
         self,
-        space,
-        b: np.ndarray,
+        space: FunctionSpace,
+        b: FloatArray,
         quad_order: int | None = None,
         *,
         penalty: float | None = None,
-        length_measure: str | None = None,
+        length_measure: Literal["inradius", "edge_length"] | str | None = None,
     ) -> None:
         mesh = space.mesh
         el = space.element
@@ -756,6 +781,7 @@ class DGInterfaceJumpLinearForm(LinearForm):
                 g_p = space.geometry_map.evaluate(mesh, ref_s, c_sub)
                 t_p = el.tabulate(ref_s, max_deriv=1)
                 bp = el.pushforward(t_p, g_p, mesh, c_sub, is_affine=is_affine, geometry_map=space.geometry_map)
+                assert bp.grads is not None
                 vp[mp] = bp.values
                 gp[mp] = bp.grads
                 pts_q[mp] = g_p.phys_pts
@@ -773,6 +799,7 @@ class DGInterfaceJumpLinearForm(LinearForm):
                     g_n = space.geometry_map.evaluate(mesh, r_pts, c_sub)
                     t_n = el.tabulate(r_pts, max_deriv=1)
                     bn = el.pushforward(t_n, g_n, mesh, c_sub, is_affine=is_affine, geometry_map=space.geometry_map)
+                    assert bn.grads is not None
                     vn[mn] = bn.values
                     gn[mn] = bn.grads
 

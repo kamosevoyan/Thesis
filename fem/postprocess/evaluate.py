@@ -2,15 +2,29 @@
 
 from __future__ import annotations
 
-from typing import Callable
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
 
 from fem.reference.quadrature import geometry_map_degree, get_quadrature, recommended_quad_order, validate_quad_order
 from fem.transforms.geometry import AffineMap
 
+if TYPE_CHECKING:
+    from collections.abc import Callable, Mapping, Sequence
 
-def _validate_solution_vector(space, u_h: np.ndarray, context: str) -> np.ndarray:
+    from fem.space.function_space import FunctionSpace
+    from fem.typing import (
+        ArrayLike,
+        ConvergenceStudyResult,
+        FloatArray,
+        IntArray,
+        PointEvaluation,
+        SolutionEvaluation,
+        StationaryErrorMetrics,
+    )
+
+
+def _validate_solution_vector(space: FunctionSpace, u_h: ArrayLike, context: str) -> FloatArray:
     arr = np.asarray(u_h, dtype=np.float64)
     if arr.ndim != 1 or arr.shape[0] != space.n_dofs:
         raise ValueError(f"{context}: expected 1D DOF vector of length {space.n_dofs}, got shape {arr.shape}.")
@@ -18,19 +32,19 @@ def _validate_solution_vector(space, u_h: np.ndarray, context: str) -> np.ndarra
 
 
 def evaluate_solution(
-    space, u_h: np.ndarray, ref_pts: np.ndarray, max_deriv: int = 0, subcell_ids: np.ndarray | None = None
-) -> dict[str, np.ndarray]:
+    space: FunctionSpace, u_h: ArrayLike, ref_pts: ArrayLike, max_deriv: int = 0, subcell_ids: IntArray | None = None
+) -> SolutionEvaluation:
     """Evaluate finite element solution u_h (and optional gradients/Hessians) at ref_pts on all cells."""
-    u_h = _validate_solution_vector(space, u_h, "evaluate_solution")
+    u_arr = _validate_solution_vector(space, u_h, "evaluate_solution")
     if isinstance(max_deriv, bool) or not isinstance(max_deriv, (int, np.integer)) or not (0 <= int(max_deriv) <= 3):
         raise ValueError(f"evaluate_solution max_deriv must be an integer in 0..3, got {max_deriv!r}.")
     max_deriv = int(max_deriv)
     mesh = space.mesh
-    ref_pts = np.asarray(ref_pts, dtype=np.float64)
-    if ref_pts.ndim != 2 or ref_pts.shape[1] != mesh.dim:
-        raise ValueError(f"evaluate_solution expects ref_pts of shape (N_q, {mesh.dim}), got {ref_pts.shape}.")
+    ref_arr = np.asarray(ref_pts, dtype=np.float64)
+    if ref_arr.ndim != 2 or ref_arr.shape[1] != mesh.dim:
+        raise ValueError(f"evaluate_solution expects ref_pts of shape (N_q, {mesh.dim}), got {ref_arr.shape}.")
     n_c = mesh.n_cells
-    n_q = ref_pts.shape[0]
+    n_q = ref_arr.shape[0]
     dim = mesh.dim
     need_hess = max_deriv >= 2
     need_d3 = max_deriv >= 3
@@ -45,13 +59,13 @@ def evaluate_solution(
     for grp in space.cell_groups():
         el = grp.element
         geom = (
-            aff_map.evaluate(mesh, ref_pts, grp.cell_ids)
+            aff_map.evaluate(mesh, ref_arr, grp.cell_ids)
             if grp.is_affine
-            else space.geometry_map.evaluate(mesh, ref_pts, grp.cell_ids, compute_hess=need_hess, compute_d3=need_d3)
+            else space.geometry_map.evaluate(mesh, ref_arr, grp.cell_ids, compute_hess=need_hess, compute_d3=need_d3)
         )
-        tab = el.tabulate(ref_pts, max_deriv=max_deriv, subcell_ids=subcell_ids)
+        tab = el.tabulate(ref_arr, max_deriv=max_deriv, subcell_ids=subcell_ids)
         basis = el.pushforward(tab, geom, mesh, grp.cell_ids, is_affine=grp.is_affine, geometry_map=space.geometry_map)
-        u_loc = u_h[grp.cell_dofs]
+        u_loc = u_arr[grp.cell_dofs]
         phys_pts[grp.cell_ids] = geom.phys_pts
         values[grp.cell_ids] = np.einsum("ci,cqi->cq", u_loc, basis.values)
         if grads is not None and basis.grads is not None:
@@ -67,7 +81,7 @@ def evaluate_solution(
         elif max_deriv >= 3:
             d3 = None
 
-    out = {"phys_pts": phys_pts, "values": values}
+    out: SolutionEvaluation = {"phys_pts": phys_pts, "values": values}
     if grads is not None:
         out["grads"] = grads
     if hess is not None:
@@ -78,15 +92,15 @@ def evaluate_solution(
 
 
 def evaluate_at_points(
-    space,
-    u_h: np.ndarray,
-    phys_pts: np.ndarray | list | tuple,
+    space: FunctionSpace,
+    u_h: ArrayLike,
+    phys_pts: ArrayLike,
     max_deriv: int = 0,
     tol: float = 1e-9,
     fill_value: float | None = None,
-) -> dict[str, np.ndarray]:
+) -> PointEvaluation:
     """Evaluate finite element solution u_h at arbitrary physical coordinates `(N, dim)` or `(dim,)`."""
-    u_h = _validate_solution_vector(space, u_h, "evaluate_at_points")
+    u_arr = _validate_solution_vector(space, u_h, "evaluate_at_points")
     if isinstance(max_deriv, bool) or not isinstance(max_deriv, (int, np.integer)) or not (0 <= int(max_deriv) <= 3):
         raise ValueError(f"evaluate_at_points max_deriv must be an integer in 0..3, got {max_deriv!r}.")
     max_deriv = int(max_deriv)
@@ -110,7 +124,7 @@ def evaluate_at_points(
     req_deriv = 3 if has_d3 else (2 if has_hess else (1 if has_grads else 0))
 
     matches_all = space.locate_points(pts, tol=tol)
-    cell_hits: dict[int, list[tuple[int, float, np.ndarray]]] = {}
+    cell_hits: dict[int, list[tuple[int, float, FloatArray]]] = {}
     for i, matches in enumerate(matches_all):
         if not matches:
             if fill_value is None:
@@ -144,7 +158,7 @@ def evaluate_at_points(
         )
         tab = el_c.tabulate(ref_arr, max_deriv=req_deriv)
         basis = el_c.pushforward(tab, geom, mesh, c_arr, is_affine=grp.is_affine, geometry_map=space.geometry_map)
-        u_loc = u_h[grp.cell_dofs[loc]]
+        u_loc = u_arr[grp.cell_dofs[loc]]
 
         vals_c = basis.values[0] @ u_loc
         np.add.at(vals, p_ids, wts * vals_c)
@@ -158,7 +172,7 @@ def evaluate_at_points(
             d3_c = np.einsum("i,qiabd->qabd", u_loc, basis.d3[0])
             np.add.at(d3, p_ids, wts[:, None, None, None] * d3_c)
 
-    out: dict[str, np.ndarray] = {"values": vals}
+    out: PointEvaluation = {"values": vals}
     if grads is not None:
         out["grads"] = grads
     if hess is not None:
@@ -169,16 +183,16 @@ def evaluate_at_points(
 
 
 def compute_errors(
-    space,
-    u_h: np.ndarray,
-    u_exact: Callable[..., np.ndarray],
-    grad_exact: Callable[..., tuple | np.ndarray] | None = None,
-    hess_exact: Callable[..., np.ndarray] | None = None,
-    d3_exact: Callable[..., tuple | np.ndarray] | None = None,
+    space: FunctionSpace,
+    u_h: ArrayLike,
+    u_exact: Callable[..., Any],
+    grad_exact: Callable[..., Any] | None = None,
+    hess_exact: Callable[..., Any] | None = None,
+    d3_exact: Callable[..., Any] | None = None,
     quad_order: int | None = None,
-) -> dict[str, float]:
+) -> StationaryErrorMetrics:
     """Compute exact L2, nodal Linf, and optional H1 / H2 / H3_semi errors via high-order quadrature."""
-    u_h = _validate_solution_vector(space, u_h, "compute_errors")
+    u_arr = _validate_solution_vector(space, u_h, "compute_errors")
     if quad_order is not None:
         quad_order = validate_quad_order(quad_order, min_order=1, context="compute_errors")
     max_deriv = 3 if d3_exact is not None else (2 if hess_exact is not None else (1 if grad_exact is not None else 0))
@@ -218,7 +232,7 @@ def compute_errors(
         tab = el.tabulate(qrule.points, max_deriv=max_deriv, subcell_ids=qrule.subcell_ids)
         basis = el.pushforward(tab, geom, mesh, grp.cell_ids, is_affine=grp.is_affine, geometry_map=space.geometry_map)
         w_det = geom.abs_det_J * qrule.weights[None, :]
-        u_loc = u_h[grp.cell_dofs]
+        u_loc = u_arr[grp.cell_dofs]
 
         u_num = np.einsum("ci,cqi->cq", u_loc, basis.values)
         coords = [geom.phys_pts[..., d] for d in range(mesh.dim)]
@@ -226,7 +240,7 @@ def compute_errors(
         l2_sq += float(np.sum((u_num - u_ex) ** 2 * w_det))
         linf_quad = max(linf_quad, float(np.max(np.abs(u_num - u_ex))))
 
-        if has_grads and basis.grads is not None:
+        if has_grads and grad_exact is not None and basis.grads is not None:
             g_num = np.einsum("ci,cqia->cqa", u_loc, basis.grads)
             g_raw = grad_exact(*coords)
             if isinstance(g_raw, tuple):
@@ -239,7 +253,7 @@ def compute_errors(
         else:
             has_grads = False
 
-        if has_hess and basis.hess is not None:
+        if has_hess and hess_exact is not None and basis.hess is not None:
             h_num = np.einsum("ci,cqiab->cqab", u_loc, basis.hess)
             h_ex = np.asarray(hess_exact(*coords), dtype=np.float64)
             if h_ex.shape != h_num.shape:
@@ -248,7 +262,7 @@ def compute_errors(
         else:
             has_hess = False
 
-        if has_d3 and basis.d3 is not None:
+        if has_d3 and d3_exact is not None and basis.d3 is not None:
             d3_num = np.einsum("ci,cqiabd->cqabd", u_loc, basis.d3)
             d3_raw = d3_exact(*coords)
             if isinstance(d3_raw, tuple) and len(d3_raw) == 4 and mesh.dim == 2:
@@ -289,11 +303,11 @@ def compute_errors(
     if np.any(u_mask):
         pts_u = space.dof_coords[u_mask]
         u_ex_nodal = np.asarray(u_exact(*[pts_u[:, d] for d in range(mesh.dim)]), dtype=np.float64)
-        linf_nodal = float(np.max(np.abs(u_h[u_mask] - u_ex_nodal)))
+        linf_nodal = float(np.max(np.abs(u_arr[u_mask] - u_ex_nodal)))
     else:
         linf_nodal = linf_quad
 
-    errors: dict[str, float] = {"L2": l2_err, "Linf_nodal": linf_nodal, "Linf_quad": linf_quad}
+    errors: StationaryErrorMetrics = {"L2": l2_err, "Linf_nodal": linf_nodal, "Linf_quad": linf_quad}
 
     if has_grads:
         h1_semi = float(np.sqrt(h1_sq))
@@ -309,7 +323,7 @@ def compute_errors(
     return errors
 
 
-def compute_domain_measure(space, quad_order: int | None = None) -> float:
+def compute_domain_measure(space: FunctionSpace, quad_order: int | None = None) -> float:
     """Integrate 1 over the mapped mesh to measure geometric domain area/volume."""
     el = space.element
     if quad_order is None:
@@ -324,20 +338,21 @@ def compute_domain_measure(space, quad_order: int | None = None) -> float:
 
 
 def convergence_study(
-    h_values: list[float] | np.ndarray, solve_at_h: Callable[[float], dict[str, float]]
-) -> dict[str, object]:
+    h_values: Sequence[float] | FloatArray, solve_at_h: Callable[[float], Mapping[str, Any]]
+) -> ConvergenceStudyResult:
     """Run a mesh-refinement convergence study and compute empirical orders of convergence."""
     h_arr = np.asarray(h_values, dtype=np.float64)
     records = [solve_at_h(float(h)) for h in h_arr]
     keys = list(records[0].keys())
-    series = {k: np.array([r[k] for r in records], dtype=np.float64) for k in keys}
-    rates = {}
+    series: dict[str, FloatArray] = {k: np.array([r[k] for r in records], dtype=np.float64) for k in keys}
+    rates: dict[str, list[float]] = {}
     for k, vals in series.items():
-        r_list = []
+        r_list: list[float] = []
         for i in range(len(h_arr) - 1):
             if vals[i] > 0 and vals[i + 1] > 0:
                 r_list.append(float(np.log(vals[i] / vals[i + 1]) / np.log(h_arr[i] / h_arr[i + 1])))
             else:
                 r_list.append(float("nan"))
         rates[k] = r_list
-    return {"h": h_arr, "errors": series, "rates": rates}
+    result: ConvergenceStudyResult = {"h": h_arr, "errors": series, "rates": rates}
+    return result

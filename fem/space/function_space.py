@@ -4,35 +4,56 @@ from __future__ import annotations
 
 import warnings
 from dataclasses import dataclass
+from typing import TYPE_CHECKING
 
 import numpy as np
 
 from fem.elements.base import FiniteElement
 from fem.elements.lagrange import LagrangeQuad, LagrangeTetra, LagrangeTriangle, lagrange_tri_face_lattice
 from fem.mesh.mesh import Mesh
-from fem.transforms.geometry import (
-    AffineMap,
-    BernadouCurvedMap,
-    FVSDiagonalMap,
-    GeometryMap,
-    IsoparametricMap,
-    quad_diagonal_intersections,
-)
+from fem.transforms.geometry import AffineMap, BernadouCurvedMap, FVSDiagonalMap, GeometryMap, IsoparametricMap
+
+if TYPE_CHECKING:
+    from collections.abc import Sequence
+
+    from numpy.typing import NDArray
+
+    from fem.elements.base import DofLayout
+    from fem.forms.curve_source import _BatchPointLocator
+    from fem.typing import ArrayLike, CellType, FloatArray, IntArray
 
 
 @dataclass(frozen=True)
 class CellGroup:
     """Homogeneous batch of mesh cells sharing one finite element and affine/curved flag."""
 
-    cell_ids: np.ndarray
+    cell_ids: IntArray
     element: FiniteElement
-    cell_dofs: np.ndarray
+    cell_dofs: IntArray
     is_affine: bool
     default_quad_order: int
 
 
 class FunctionSpace:
     """Global finite element function space $V_h$ over a `Mesh`."""
+
+    mesh: Mesh
+    element: FiniteElement
+    geometry_map: GeometryMap
+    _locator_cache: dict[float, _BatchPointLocator]
+    n_dofs: int
+    cell_dofs: IntArray | None
+    dof_types: NDArray[np.object_]
+    dof_coords: FloatArray
+    dof_entity_kind: NDArray[np.object_]
+    dof_entity_id: IntArray
+    vertex_dof_map: IntArray
+    edge_dof_map: IntArray
+    face_dof_map: IntArray
+    active_vertices: IntArray
+    is_mixed: bool
+    _cell_to_group: IntArray
+    _cell_groups: list[CellGroup]
 
     def __init__(self, mesh: Mesh, element: FiniteElement, geometry_map: GeometryMap | None = None) -> None:
         if not isinstance(mesh, Mesh):
@@ -51,7 +72,7 @@ class FunctionSpace:
         self.mesh = mesh
         self.element = element
         self.geometry_map = geometry_map or self._default_geometry_map(mesh, element)
-        self._locator_cache: dict[float, object] = {}
+        self._locator_cache = {}
         self._validate_geometry_compatibility()
         self._build_dofmap()
 
@@ -182,20 +203,30 @@ class FunctionSpace:
         k_f = len(layout.face_dofs) if dim == 3 else 0
         k_c = len(layout.cell_dofs)
 
+        companion_cls = self.element.straight_companion
+        bernadou_map = self.geometry_map if isinstance(self.geometry_map, BernadouCurvedMap) else None
         is_mixed_curved = (
-            self.element.straight_companion is not None
-            and isinstance(self.geometry_map, BernadouCurvedMap)
-            and len(self.geometry_map.straight_cell_ids) > 0
-            and len(self.geometry_map.curved_cell_ids) > 0
+            companion_cls is not None
+            and bernadou_map is not None
+            and len(bernadou_map.straight_cell_ids) > 0
+            and len(bernadou_map.curved_cell_ids) > 0
         )
 
         n_v_dofs = len(active_verts) * k_v
         n_e_dofs = mesh.n_edges * k_e
         n_f_dofs = (mesh.faces.shape[0] * k_f) if (dim == 3 and k_f > 0) else 0
-        if is_mixed_curved:
-            curved_ids = self.geometry_map.curved_cell_ids
-            straight_ids = self.geometry_map.straight_cell_ids
-            companion = self.element.straight_companion()
+        curved_ids: IntArray | None
+        straight_ids: IntArray | None
+        companion: FiniteElement | None
+        if (
+            companion_cls is not None
+            and bernadou_map is not None
+            and len(bernadou_map.straight_cell_ids) > 0
+            and len(bernadou_map.curved_cell_ids) > 0
+        ):
+            curved_ids = bernadou_map.curved_cell_ids
+            straight_ids = bernadou_map.straight_cell_ids
+            companion = companion_cls()
             k_c_straight = len(companion.dof_layout.cell_dofs)
             n_c_dofs = len(curved_ids) * k_c + len(straight_ids) * k_c_straight
         else:
@@ -324,7 +355,7 @@ class FunctionSpace:
                 n_lf = mesh.ref_cell.n_faces
                 local_faces_arr = np.asarray(mesh.ref_cell.local_faces, dtype=np.int64)
                 face_offsets = np.empty((n_cells, n_lf, k_f), dtype=np.int64)
-                perm_cache: dict[tuple[int, int, int], np.ndarray] = {}
+                perm_cache: dict[tuple[int, int, int], IntArray] = {}
                 for r0 in range(3):
                     for r1 in range(3):
                         for r2 in range(3):
@@ -338,11 +369,11 @@ class FunctionSpace:
 
                 for lf in range(n_lf):
                     lv = mesh.cells[:, local_faces_arr[lf]]  # (N_c, 3)
-                    r0 = (lv[:, 0] > lv[:, 1]).astype(np.int64) + (lv[:, 0] > lv[:, 2]).astype(np.int64)
-                    r1 = (lv[:, 1] > lv[:, 0]).astype(np.int64) + (lv[:, 1] > lv[:, 2]).astype(np.int64)
-                    r2 = 3 - r0 - r1
+                    rank0 = (lv[:, 0] > lv[:, 1]).astype(np.int64) + (lv[:, 0] > lv[:, 2]).astype(np.int64)
+                    rank1 = (lv[:, 1] > lv[:, 0]).astype(np.int64) + (lv[:, 1] > lv[:, 2]).astype(np.int64)
+                    rank2 = 3 - rank0 - rank1
                     for key, perm_arr in perm_cache.items():
-                        mask = (r0 == key[0]) & (r1 == key[1]) & (r2 == key[2])
+                        mask = (rank0 == key[0]) & (rank1 == key[1]) & (rank2 == key[2])
                         if np.any(mask):
                             face_offsets[mask, lf, :] = perm_arr[None, :]
 
@@ -384,7 +415,7 @@ class FunctionSpace:
         self._cell_to_group = np.zeros((n_cells, 2), dtype=np.int64)
         self._cell_to_group[:, 1] = np.arange(n_cells, dtype=np.int64)
 
-        def _assign_group_cell_dofs(offset: int, c_ids: np.ndarray, grp_layout) -> np.ndarray:
+        def _assign_group_cell_dofs(offset: int, c_ids: IntArray, grp_layout: DofLayout) -> IntArray:
             k_grp = len(grp_layout.cell_dofs)
             if k_grp == 0:
                 return ve_cell_dofs[c_ids]
@@ -456,18 +487,18 @@ class FunctionSpace:
         gi, loc = self._cell_to_group[int(cell_id)]
         return self._cell_groups[int(gi)], int(loc)
 
-    def cell_dofs_of(self, cell_id: int) -> np.ndarray:
+    def cell_dofs_of(self, cell_id: int) -> IntArray:
         """Return 1D global DOF array for `cell_id` (works for both uniform and mixed spaces)."""
         grp, loc = self.cell_group_for(cell_id)
         return grp.cell_dofs[loc]
 
-    def boundary_dofs(self, tag: str = "boundary", dof_types: tuple[str, ...] | list[str] | None = None) -> np.ndarray:
+    def boundary_dofs(self, tag: str = "boundary", dof_types: Sequence[str] | None = None) -> IntArray:
         """Return sorted global DOF indices lying on boundary facets matching `tag`."""
         mesh = self.mesh
         if tag not in mesh.facet_tags:
             raise KeyError(f"Unknown boundary tag '{tag}'. Available: {list(mesh.facet_tags)}")
         f_mask = mesh.facet_tags[tag]
-        dofs: list[np.ndarray] = []
+        dofs: list[IntArray] = []
 
         # Vertex DOFs on boundary facets
         if self.vertex_dof_map.shape[1] > 0:
@@ -511,7 +542,7 @@ class FunctionSpace:
         return all_dofs
 
     @staticmethod
-    def _clamp_ref_point(cell_type: str, ref: np.ndarray) -> np.ndarray:
+    def _clamp_ref_point(cell_type: CellType | str, ref: FloatArray) -> FloatArray:
         if cell_type == "quad":
             return np.clip(ref, 0.0, 1.0).astype(np.float64)
         out = np.maximum(0.0, ref).astype(np.float64)
@@ -520,7 +551,7 @@ class FunctionSpace:
             out /= s
         return out
 
-    def locate_points(self, points: np.ndarray | list | tuple, tol: float = 1e-9) -> list[list[tuple[int, np.ndarray]]]:
+    def locate_points(self, points: ArrayLike, tol: float = 1e-9) -> list[list[tuple[int, FloatArray]]]:
         """Batch-locate physical points `(N, dim)` or `(dim,)` using a cached bounding-box locator."""
         pts = np.asarray(points, dtype=np.float64)
         if pts.ndim == 1:
@@ -538,7 +569,7 @@ class FunctionSpace:
             self._locator_cache[tol_f] = locator
         return locator.locate_many(pts)
 
-    def locate_point(self, point: np.ndarray | list | tuple, tol: float = 1e-9) -> list[tuple[int, np.ndarray]]:
+    def locate_point(self, point: ArrayLike, tol: float = 1e-9) -> list[tuple[int, FloatArray]]:
         """Return all `(cell_id, ref_pt)` pairs containing physical `point` within `tol`."""
         x_pt = np.asarray(point, dtype=np.float64).ravel()
         if len(x_pt) != self.mesh.dim:

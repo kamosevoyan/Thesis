@@ -3,18 +3,22 @@
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
-from typing import Callable, Sequence, Union
+from typing import TYPE_CHECKING, Literal
 
 import numpy as np
 
-from fem.elements.base import PhysicalBasis
-from fem.forms.linear import ScalarOrFn, eval_scalar_field
+from fem.forms.linear import eval_scalar_field
+from fem.typing import CoeffOrTensor as CoeffOrTensor
+from fem.typing import VectorCoeff as VectorCoeff
 
-CoeffOrTensor = Union[float, int, np.ndarray, Callable[..., np.ndarray]]
-VectorCoeff = Union[Sequence[float], np.ndarray, Callable[..., tuple | np.ndarray]]
+if TYPE_CHECKING:
+    from fem.elements.base import PhysicalBasis
+    from fem.typing import BiharmonicVariant, FloatArray, ScalarOrFn
 
 
-def eval_diffusivity(kappa: CoeffOrTensor, phys_pts: np.ndarray) -> tuple[str, float | np.ndarray]:
+def eval_diffusivity(
+    kappa: CoeffOrTensor, phys_pts: FloatArray
+) -> tuple[Literal["const_scalar"], float] | tuple[Literal["field_scalar", "const_tensor", "field_tensor"], FloatArray]:
     """Evaluate scalar or tensor diffusivity at `phys_pts` of shape `(..., dim)`.
 
     Returns `(kind, val)` where `kind` is one of:
@@ -54,7 +58,7 @@ def eval_diffusivity(kappa: CoeffOrTensor, phys_pts: np.ndarray) -> tuple[str, f
     )
 
 
-def eval_vector_field(vec: VectorCoeff, phys_pts: np.ndarray) -> np.ndarray:
+def eval_vector_field(vec: VectorCoeff, phys_pts: FloatArray) -> FloatArray:
     """Evaluate a constant or callable vector field `beta(x, y[, z])` to shape `phys_pts.shape`."""
     dim = phys_pts.shape[-1]
     batch_shape = phys_pts.shape[:-1]
@@ -78,8 +82,8 @@ def eval_vector_field(vec: VectorCoeff, phys_pts: np.ndarray) -> np.ndarray:
 
 
 def _diffusion_element_matrices(
-    grads: np.ndarray, weights_detJ: np.ndarray, kappa: CoeffOrTensor, phys_pts: np.ndarray | None
-) -> np.ndarray:
+    grads: FloatArray, weights_detJ: FloatArray, kappa: CoeffOrTensor, phys_pts: FloatArray | None
+) -> FloatArray:
     """Compute element diffusion matrices `int (kappa grad u) . grad v dx`."""
     if isinstance(kappa, (float, int, np.floating, np.integer)):
         k_val = float(kappa)
@@ -93,8 +97,9 @@ def _diffusion_element_matrices(
 
     kind, val = eval_diffusivity(kappa, phys_pts)
     if kind == "const_scalar":
+        assert isinstance(val, float)
         K = np.einsum("cqia,cqja,cq->cij", grads, grads, weights_detJ, optimize=True)
-        return K if val == 1.0 else (float(val) * K)
+        return K if val == 1.0 else (val * K)
     if kind == "field_scalar":
         return np.einsum("cq,cqia,cqja,cq->cij", val, grads, grads, weights_detJ, optimize=True)
     if kind == "const_tensor":
@@ -103,8 +108,8 @@ def _diffusion_element_matrices(
 
 
 def eval_normal_flux_and_kappa(
-    kappa: CoeffOrTensor, grads: np.ndarray, normals: np.ndarray, phys_pts: np.ndarray
-) -> tuple[np.ndarray, np.ndarray]:
+    kappa: CoeffOrTensor, grads: FloatArray, normals: FloatArray, phys_pts: FloatArray
+) -> tuple[FloatArray, FloatArray]:
     """Compute normal diffusive flux `(K grad phi) . n` and normal diffusivity `n^T K n` on facets.
 
     Parameters
@@ -127,11 +132,13 @@ def eval_normal_flux_and_kappa(
     """
     kind, val = eval_diffusivity(kappa, phys_pts)
     if kind == "const_scalar":
+        assert isinstance(val, float)
         dnb = np.einsum("...ia,...a->...i", grads, normals)
         k_val = float(val)
         q_n = dnb if k_val == 1.0 else (k_val * dnb)
         k_n = np.full(normals.shape[:-1], k_val, dtype=np.float64)
         return q_n, k_n
+    assert isinstance(val, np.ndarray)
     if kind == "field_scalar":
         dnb = np.einsum("...ia,...a->...i", grads, normals)
         return val[..., None] * dnb, val
@@ -151,7 +158,9 @@ class BilinearForm(ABC):
     needs_phys_pts: bool = False
 
     @abstractmethod
-    def element_matrices(self, basis: PhysicalBasis, weights_detJ: np.ndarray) -> np.ndarray:
+    def element_matrices(
+        self, basis: PhysicalBasis, weights_detJ: FloatArray, phys_pts: FloatArray | None = None
+    ) -> FloatArray:
         """Compute local stiffness/mass matrices for all cells."""
 
 
@@ -183,8 +192,8 @@ class PoissonForm(BilinearForm):
                 raise ValueError(f"PoissonForm kappa must be a scalar, square tensor, or callable; got {arr.shape}.")
 
     def element_matrices(
-        self, basis: PhysicalBasis, weights_detJ: np.ndarray, phys_pts: np.ndarray | None = None
-    ) -> np.ndarray:
+        self, basis: PhysicalBasis, weights_detJ: FloatArray, phys_pts: FloatArray | None = None
+    ) -> FloatArray:
         if basis.grads is None:
             raise ValueError("PoissonForm requires 1st derivatives.")
         return _diffusion_element_matrices(basis.grads, weights_detJ, self.kappa, phys_pts)
@@ -204,8 +213,8 @@ class MassForm(BilinearForm):
             self.needs_phys_pts = False
 
     def element_matrices(
-        self, basis: PhysicalBasis, weights_detJ: np.ndarray, phys_pts: np.ndarray | None = None
-    ) -> np.ndarray:
+        self, basis: PhysicalBasis, weights_detJ: FloatArray, phys_pts: FloatArray | None = None
+    ) -> FloatArray:
         if not callable(self.coeff):
             c_val = float(self.coeff)
             M = np.einsum("cqi,cqj,cq->cij", basis.values, basis.values, weights_detJ, optimize=True)
@@ -261,8 +270,8 @@ class AdvectionDiffusionForm(BilinearForm):
         return self.diffusivity
 
     def element_matrices(
-        self, basis: PhysicalBasis, weights_detJ: np.ndarray, phys_pts: np.ndarray | None = None
-    ) -> np.ndarray:
+        self, basis: PhysicalBasis, weights_detJ: FloatArray, phys_pts: FloatArray | None = None
+    ) -> FloatArray:
         if basis.grads is None:
             raise ValueError("AdvectionDiffusionForm requires 1st derivatives.")
         n_c, _, n_d = basis.values.shape
@@ -303,7 +312,7 @@ class BiharmonicForm(BilinearForm):
 
     required_deriv = 2
 
-    def __init__(self, variant: str = "hessian", nu: float | None = None) -> None:
+    def __init__(self, variant: BiharmonicVariant | str = "hessian", nu: float | None = None) -> None:
         if variant not in ("hessian", "laplacian", "kirchhoff"):
             raise ValueError(f"Unknown BiharmonicForm variant '{variant}'. Use 'hessian', 'laplacian', or 'kirchhoff'.")
         self.variant = variant
@@ -316,7 +325,9 @@ class BiharmonicForm(BilinearForm):
         if not (-1.0 < self.nu <= 1.0):
             raise ValueError(f"Poisson's ratio nu must satisfy -1 < nu <= 1, got {self.nu}.")
 
-    def element_matrices(self, basis: PhysicalBasis, weights_detJ: np.ndarray) -> np.ndarray:
+    def element_matrices(
+        self, basis: PhysicalBasis, weights_detJ: FloatArray, phys_pts: FloatArray | None = None
+    ) -> FloatArray:
         if basis.hess is None:
             raise ValueError("BiharmonicForm requires 2nd derivatives.")
         if self.variant == "hessian" and self.nu == 0.0:
@@ -327,3 +338,17 @@ class BiharmonicForm(BilinearForm):
         hess_part = np.einsum("cqiab,cqjab,cq->cij", basis.hess, basis.hess, weights_detJ, optimize=True)
         lap_part = np.einsum("cqi,cqj,cq->cij", lap, lap, weights_detJ, optimize=True)
         return (1.0 - self.nu) * hess_part + self.nu * lap_part
+
+
+__all__ = [
+    "CoeffOrTensor",
+    "VectorCoeff",
+    "eval_diffusivity",
+    "eval_vector_field",
+    "eval_normal_flux_and_kappa",
+    "BilinearForm",
+    "PoissonForm",
+    "MassForm",
+    "AdvectionDiffusionForm",
+    "BiharmonicForm",
+]

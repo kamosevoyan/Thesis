@@ -3,17 +3,22 @@
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
-from typing import Callable, Sequence, Union
+from typing import TYPE_CHECKING
 
 import numpy as np
 
-from fem.elements.base import PhysicalBasis
 from fem.forms.boundary import iter_boundary_facets
+from fem.typing import ScalarOrFn as ScalarOrFn
 
-ScalarOrFn = Union[float, int, Callable[..., np.ndarray]]
+if TYPE_CHECKING:
+    from collections.abc import Sequence
+
+    from fem.elements.base import PhysicalBasis
+    from fem.space.function_space import FunctionSpace
+    from fem.typing import ArrayLike, CoeffOrTensor, FloatArray, IntArray, NitscheVariant
 
 
-def eval_scalar_field(fn_or_val: ScalarOrFn, phys_pts: np.ndarray) -> np.ndarray:
+def eval_scalar_field(fn_or_val: ScalarOrFn, phys_pts: FloatArray) -> FloatArray:
     """Evaluate a constant or callable f(x, y[, z]) at physical points (..., dim)."""
     if callable(fn_or_val):
         coords = [phys_pts[..., d] for d in range(phys_pts.shape[-1])]
@@ -23,9 +28,8 @@ def eval_scalar_field(fn_or_val: ScalarOrFn, phys_pts: np.ndarray) -> np.ndarray
 
 
 def _normalize_points_weights(
-    points: np.ndarray | Sequence[float] | Sequence[Sequence[float]],
-    weights: float | int | Sequence[float] | np.ndarray = 1.0,
-) -> tuple[np.ndarray, np.ndarray]:
+    points: ArrayLike, weights: float | int | Sequence[float] | FloatArray = 1.0
+) -> tuple[FloatArray, FloatArray]:
     """Normalize point array `(N, dim)` and matching scalar/vector weights `(N,)`."""
     pts = np.asarray(points, dtype=np.float64)
     if pts.ndim == 1:
@@ -43,11 +47,11 @@ def _normalize_points_weights(
 
 
 def assemble_boundary_delta(
-    space,
-    target_vec: np.ndarray,
+    space: FunctionSpace,
+    target_vec: FloatArray,
     tag: str,
-    points: np.ndarray,
-    weights: np.ndarray,
+    points: FloatArray,
+    weights: FloatArray,
     *,
     tol: float = 1e-9,
     deriv_order: int | None = None,
@@ -58,7 +62,7 @@ def assemble_boundary_delta(
     sym_sign: float = -1.0,
     penalty: float = 20.0,
     penalty_scale_p2: bool = True,
-    facet_dof_map: dict[int, np.ndarray] | None = None,
+    facet_dof_map: dict[int, IntArray] | None = None,
     multiplier_order: int | None = None,
 ) -> None:
     """Assemble distributional Dirac-delta / n-th derivative boundary load into `target_vec`."""
@@ -109,9 +113,9 @@ def assemble_boundary_delta(
 
 
 def _unpack_boundary_delta_source(
-    field,
-    points,
-    weights,
+    field: ScalarOrFn | PointSourceLinearForm | None,
+    points: ArrayLike | None,
+    weights: float | int | Sequence[float] | FloatArray,
     tol: float,
     deriv_order: int | None,
     multi_index: Sequence[int] | None,
@@ -119,8 +123,8 @@ def _unpack_boundary_delta_source(
     normalize_direction: bool,
 ) -> tuple[
     ScalarOrFn | None,
-    np.ndarray | None,
-    np.ndarray | None,
+    FloatArray | None,
+    FloatArray | None,
     float,
     int | None,
     Sequence[int] | None,
@@ -157,7 +161,7 @@ class LinearForm(ABC):
     """Abstract linear functional assembled into global RHS vector."""
 
     @abstractmethod
-    def assemble(self, space, b: np.ndarray, quad_order: int | None = None) -> None:
+    def assemble(self, space: FunctionSpace, b: FloatArray, quad_order: int | None = None) -> None:
         """Add contributions into global vector `b` in-place."""
 
 
@@ -172,8 +176,8 @@ class SourceLinearForm(LinearForm):
         self,
         f: ScalarOrFn | PointSourceLinearForm | None = None,
         *,
-        points: np.ndarray | Sequence[float] | Sequence[Sequence[float]] | None = None,
-        weights: float | int | Sequence[float] | np.ndarray = 1.0,
+        points: ArrayLike | None = None,
+        weights: float | int | Sequence[float] | FloatArray = 1.0,
         tol: float = 1e-9,
         deriv_order: int | None = None,
         multi_index: Sequence[int] | None = None,
@@ -214,18 +218,18 @@ class SourceLinearForm(LinearForm):
         """Whether this form contains interior Dirac delta / n-th derivative point terms."""
         return self._point_form is not None
 
-    def element_vectors(self, basis: PhysicalBasis, phys_pts: np.ndarray, weights_detJ: np.ndarray) -> np.ndarray:
+    def element_vectors(self, basis: PhysicalBasis, phys_pts: FloatArray, weights_detJ: FloatArray) -> FloatArray:
         if self.f is None:
             return np.zeros((phys_pts.shape[0], basis.values.shape[-1]), dtype=np.float64)
         f_vals = eval_scalar_field(self.f, phys_pts)
         return np.einsum("cq,cqi,cq->ci", f_vals, basis.values, weights_detJ)
 
-    def assemble_point_sources(self, space, b: np.ndarray, quad_order: int | None = None) -> None:
+    def assemble_point_sources(self, space: FunctionSpace, b: FloatArray, quad_order: int | None = None) -> None:
         """Assemble only the distributional point-delta contributions into `b`."""
         if self._point_form is not None:
             self._point_form.assemble(space, b, quad_order=quad_order)
 
-    def assemble(self, space, b: np.ndarray, quad_order: int | None = None) -> None:
+    def assemble(self, space: FunctionSpace, b: FloatArray, quad_order: int | None = None) -> None:
         from fem.reference.quadrature import get_quadrature
         from fem.transforms.geometry import AffineMap
 
@@ -261,8 +265,8 @@ class NeumannLinearForm(LinearForm):
         g: ScalarOrFn | PointSourceLinearForm | None = None,
         tag: str = "neumann",
         *,
-        points: np.ndarray | Sequence[float] | Sequence[Sequence[float]] | None = None,
-        weights: float | int | Sequence[float] | np.ndarray = 1.0,
+        points: ArrayLike | None = None,
+        weights: float | int | Sequence[float] | FloatArray = 1.0,
         tol: float = 1e-9,
         deriv_order: int | None = None,
         multi_index: Sequence[int] | None = None,
@@ -282,9 +286,9 @@ class NeumannLinearForm(LinearForm):
             g, points, weights, tol, deriv_order, multi_index, direction, normalize_direction
         )
         self.tag = tag
-        self._rhs_cache: dict[tuple[int, int | None], list[tuple[np.ndarray, np.ndarray, np.ndarray]]] = {}
+        self._rhs_cache: dict[tuple[int, int | None], list[tuple[FloatArray, FloatArray, IntArray]]] = {}
 
-    def assemble(self, space, b: np.ndarray, quad_order: int | None = None) -> None:
+    def assemble(self, space: FunctionSpace, b: FloatArray, quad_order: int | None = None) -> None:
         if self.g is not None and (callable(self.g) or float(self.g) != 0.0):
             cache_key = (id(space), quad_order)
             cached = self._rhs_cache.get(cache_key)
@@ -323,12 +327,12 @@ class DirichletLinearForm(LinearForm):
         g: ScalarOrFn | PointSourceLinearForm | None = None,
         tag: str = "boundary",
         *,
-        variant: str = "nitsche",
+        variant: NitscheVariant | str = "nitsche",
         penalty: float | None = None,
         penalty_scale_p2: bool | None = None,
-        kappa: float | int | np.ndarray | Callable[..., np.ndarray] = 1.0,
-        points: np.ndarray | Sequence[float] | Sequence[Sequence[float]] | None = None,
-        weights: float | int | Sequence[float] | np.ndarray = 1.0,
+        kappa: CoeffOrTensor = 1.0,
+        points: ArrayLike | None = None,
+        weights: float | int | Sequence[float] | FloatArray = 1.0,
         tol: float = 1e-9,
         deriv_order: int | None = None,
         multi_index: Sequence[int] | None = None,
@@ -372,7 +376,7 @@ class DirichletLinearForm(LinearForm):
             g, points, weights, tol, deriv_order, multi_index, direction, normalize_direction
         )
 
-    def assemble(self, space, b: np.ndarray, quad_order: int | None = None) -> None:
+    def assemble(self, space: FunctionSpace, b: FloatArray, quad_order: int | None = None) -> None:
         if self.g is not None:
             if self.mode == "nitsche":
                 from fem.forms.bilinear import eval_normal_flux_and_kappa
@@ -380,6 +384,7 @@ class DirichletLinearForm(LinearForm):
                 if space.element.max_supported_deriv < 1:
                     raise ValueError(f"Element '{space.element.name}' must support first derivatives for Nitsche.")
                 for batch in iter_boundary_facets(space, tag=self.tag, max_deriv=1, quad_order=quad_order):
+                    assert batch.basis.grads is not None
                     q_n, k_n = eval_normal_flux_and_kappa(
                         self.kappa, batch.basis.grads, batch.normals, batch.geom.phys_pts
                     )
@@ -432,10 +437,11 @@ class BendingMomentLinearForm(LinearForm):
         self.m_n = m_n
         self.tag = tag
 
-    def assemble(self, space, b: np.ndarray, quad_order: int | None = None) -> None:
+    def assemble(self, space: FunctionSpace, b: FloatArray, quad_order: int | None = None) -> None:
         if space.element.max_supported_deriv < 1:
             raise ValueError(f"Element '{space.element.name}' must support first derivatives.")
         for batch in iter_boundary_facets(space, tag=self.tag, max_deriv=1, quad_order=quad_order):
+            assert batch.basis.grads is not None
             dnb = np.einsum("cqia,cqa->cqi", batch.basis.grads, batch.normals)
             m_vals = eval_scalar_field(self.m_n, batch.geom.phys_pts)
             local_vecs = np.einsum("cq,cqi,cq->ci", m_vals, dnb, batch.weights_dS)
@@ -449,8 +455,8 @@ class PointSourceLinearForm(LinearForm):
 
     def __init__(
         self,
-        points: np.ndarray | Sequence[float] | Sequence[Sequence[float]],
-        weights: float | int | Sequence[float] | np.ndarray = 1.0,
+        points: ArrayLike,
+        weights: float | int | Sequence[float] | FloatArray = 1.0,
         tol: float = 1e-9,
         deriv_order: int | None = None,
         multi_index: Sequence[int] | None = None,
@@ -464,7 +470,7 @@ class PointSourceLinearForm(LinearForm):
         self.direction = direction
         self.normalize_direction = bool(normalize_direction)
 
-    def assemble(self, space, b: np.ndarray, quad_order: int | None = None) -> None:
+    def assemble(self, space: FunctionSpace, b: FloatArray, quad_order: int | None = None) -> None:
         from fem.transforms.jets import eval_interior_delta_basis, resolve_derivative_spec
 
         dim = space.mesh.dim
@@ -490,3 +496,16 @@ class PointSourceLinearForm(LinearForm):
                     space, cid, ref_pt, kind=kind, order=order, multi_index=mi, d_vec=d_vec
                 )
                 np.add.at(b, dofs, scale * vals)
+
+
+__all__ = [
+    "ScalarOrFn",
+    "eval_scalar_field",
+    "assemble_boundary_delta",
+    "LinearForm",
+    "SourceLinearForm",
+    "NeumannLinearForm",
+    "DirichletLinearForm",
+    "BendingMomentLinearForm",
+    "PointSourceLinearForm",
+]

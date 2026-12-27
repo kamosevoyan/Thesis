@@ -4,11 +4,18 @@ from __future__ import annotations
 
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
+from typing import TYPE_CHECKING, Any, cast
 
 import numpy as np
 import sympy as sp
 
-from fem.reference.cells import ReferenceCell
+if TYPE_CHECKING:
+    from collections.abc import Callable, Sequence
+
+    from fem.mesh.mesh import Mesh
+    from fem.reference.cells import ReferenceCell
+    from fem.transforms.geometry import GeometryData, GeometryMap
+    from fem.typing import ArrayLike, FloatArray, IntArray
 
 
 @dataclass(frozen=True)
@@ -39,20 +46,20 @@ class DofLayout:
 class Tabulation:
     """Reference basis values and derivatives at quadrature points."""
 
-    values: np.ndarray  # (N_q, N_ref) or (N_q, N_ref, val_dim)
-    grads: np.ndarray | None = None  # (N_q, N_ref, dim)
-    hess: np.ndarray | None = None  # (N_q, N_ref, dim, dim)
-    d3: np.ndarray | None = None  # (N_q, N_ref, dim, dim, dim)
+    values: FloatArray  # (N_q, N_ref) or (N_q, N_ref, val_dim)
+    grads: FloatArray | None = None  # (N_q, N_ref, dim)
+    hess: FloatArray | None = None  # (N_q, N_ref, dim, dim)
+    d3: FloatArray | None = None  # (N_q, N_ref, dim, dim, dim)
 
 
 @dataclass
 class PhysicalBasis:
     """Physical basis values and derivatives pushed forward onto all cells."""
 
-    values: np.ndarray  # (N_c, N_q, N_dofs) or (N_c, N_q, N_dofs, val_dim)
-    grads: np.ndarray | None = None  # (N_c, N_q, N_dofs, dim)
-    hess: np.ndarray | None = None  # (N_c, N_q, N_dofs, dim, dim)
-    d3: np.ndarray | None = None  # (N_c, N_q, N_dofs, dim, dim, dim)
+    values: FloatArray  # (N_c, N_q, N_dofs) or (N_c, N_q, N_dofs, val_dim)
+    grads: FloatArray | None = None  # (N_c, N_q, N_dofs, dim)
+    hess: FloatArray | None = None  # (N_c, N_q, N_dofs, dim, dim)
+    d3: FloatArray | None = None  # (N_c, N_q, N_dofs, dim, dim, dim)
 
 
 class FiniteElement(ABC):
@@ -84,15 +91,23 @@ class FiniteElement(ABC):
         return self.dof_layout.total_dofs(self.reference_cell)
 
     @abstractmethod
-    def tabulate(self, ref_pts: np.ndarray, max_deriv: int = 1, subcell_ids: np.ndarray | None = None) -> Tabulation:
+    def tabulate(self, ref_pts: ArrayLike, max_deriv: int = 1, subcell_ids: IntArray | None = None) -> Tabulation:
         """Tabulate reference basis values (and derivatives) at ref_pts."""
 
-    def transform_matrix(self, mesh, cell_indices: np.ndarray, geometry_map=None) -> np.ndarray | None:
+    def transform_matrix(
+        self, mesh: Mesh, cell_indices: IntArray, geometry_map: GeometryMap | None = None
+    ) -> FloatArray | None:
         """Return per-cell Kirby/Hermite matrix M_K (N_c, N_phys, N_ref) or None if identity."""
         return None
 
     def pushforward(
-        self, tab: Tabulation, geom, mesh, cell_indices: np.ndarray, is_affine: bool = True, geometry_map=None
+        self,
+        tab: Tabulation,
+        geom: GeometryData,
+        mesh: Mesh,
+        cell_indices: IntArray,
+        is_affine: bool = True,
+        geometry_map: GeometryMap | None = None,
     ) -> PhysicalBasis:
         """Push forward reference tabulation onto physical cells."""
         from fem.transforms.dof_transform import pushforward_d3, pushforward_scalar
@@ -108,7 +123,9 @@ class FiniteElement(ABC):
         return PhysicalBasis(values=val, grads=grad, hess=hess, d3=d3)
 
 
-def _eval_monomial_basis_2d(pts: np.ndarray, exps: list[tuple[int, int]], C: np.ndarray, max_deriv: int) -> Tabulation:
+def _eval_monomial_basis_2d(
+    pts: FloatArray, exps: Sequence[tuple[int, int]], C: FloatArray, max_deriv: int
+) -> Tabulation:
     """Evaluate 2D polynomial basis with exact coeff matrix C (N_ref, N_mon)."""
     x = pts[:, 0]
     y = pts[:, 1]
@@ -169,7 +186,7 @@ def _eval_monomial_basis_2d(pts: np.ndarray, exps: list[tuple[int, int]], C: np.
 
 
 def _eval_monomial_basis_3d(
-    pts: np.ndarray, exps: list[tuple[int, int, int]], C: np.ndarray, max_deriv: int
+    pts: FloatArray, exps: Sequence[tuple[int, int, int]], C: FloatArray, max_deriv: int
 ) -> Tabulation:
     """Evaluate 3D polynomial basis with exact coeff matrix C (N_ref, N_mon)."""
     x, y, z = pts[:, 0], pts[:, 1], pts[:, 2]
@@ -209,25 +226,25 @@ class SympyPolynomialElement(FiniteElement):
     """Base for elements defined via exact SymPy rational Vandermonde inversion."""
 
     def __init__(self) -> None:
-        self._exps: list[tuple[int, ...]] | None = None
-        self._coeffs: np.ndarray | None = None
+        self._exps: Sequence[tuple[int, ...]] | None = None
+        self._coeffs: FloatArray | None = None
 
     @abstractmethod
-    def _build_monomial_coeffs(self) -> tuple[list[tuple[int, ...]], np.ndarray]:
+    def _build_monomial_coeffs(self) -> tuple[Sequence[tuple[int, ...]], FloatArray]:
         """Return (monomial_exponents, exact float64 coefficient matrix C)."""
 
-    def _ensure_coeffs(self) -> tuple[list[tuple[int, ...]], np.ndarray]:
+    def _ensure_coeffs(self) -> tuple[Sequence[tuple[int, ...]], FloatArray]:
         if self._coeffs is None or self._exps is None:
             self._exps, self._coeffs = self._build_monomial_coeffs()
         return self._exps, self._coeffs
 
-    def tabulate(self, ref_pts: np.ndarray, max_deriv: int = 1, subcell_ids: np.ndarray | None = None) -> Tabulation:
-        ref_pts = np.asarray(ref_pts, dtype=np.float64)
+    def tabulate(self, ref_pts: ArrayLike, max_deriv: int = 1, subcell_ids: IntArray | None = None) -> Tabulation:
+        pts = np.asarray(ref_pts, dtype=np.float64)
         exps, C = self._ensure_coeffs()
         if self.reference_cell.dim == 2:
-            return _eval_monomial_basis_2d(ref_pts, exps, C, max_deriv)
+            return _eval_monomial_basis_2d(pts, cast("Sequence[tuple[int, int]]", exps), C, max_deriv)
         if self.reference_cell.dim == 3:
-            return _eval_monomial_basis_3d(ref_pts, exps, C, max_deriv)
+            return _eval_monomial_basis_3d(pts, cast("Sequence[tuple[int, int, int]]", exps), C, max_deriv)
         raise ValueError(f"Unsupported dim {self.reference_cell.dim}")
 
 
@@ -239,7 +256,9 @@ def monomial_exponents_3d(degree: int) -> list[tuple[int, int, int]]:
     return [(i, j, d - i - j) for d in range(degree + 1) for i in range(d, -1, -1) for j in range(d - i, -1, -1)]
 
 
-def solve_vandermonde_2d(exps: list[tuple[int, int]], functional_evals) -> np.ndarray:
+def solve_vandermonde_2d(
+    exps: Sequence[tuple[int, int]], functional_evals: Callable[[Any, Any, Any], Sequence[Any]]
+) -> FloatArray:
     """Build exact SymPy Vandermonde V[m, dof] and return float64 C = V^{-1}."""
     rx, ry = sp.symbols("x y")
     mons = [rx**p * ry**q for p, q in exps]
@@ -252,7 +271,9 @@ def solve_vandermonde_2d(exps: list[tuple[int, int]], functional_evals) -> np.nd
     return np.array(V.inv().evalf(30).tolist(), dtype=np.float64)
 
 
-def solve_vandermonde_3d(exps: list[tuple[int, int, int]], functional_evals) -> np.ndarray:
+def solve_vandermonde_3d(
+    exps: Sequence[tuple[int, int, int]], functional_evals: Callable[[Any, Any, Any, Any], Sequence[Any]]
+) -> FloatArray:
     rx, ry, rz = sp.symbols("x y z")
     mons = [rx**p * ry**q * rz**r for p, q, r in exps]
     n = len(mons)
@@ -265,7 +286,10 @@ def solve_vandermonde_3d(exps: list[tuple[int, int, int]], functional_evals) -> 
 
 
 def validate_curved_geometry_map(
-    element: FiniteElement, geometry_map, mesh=None, cell_indices: np.ndarray | None = None
+    element: FiniteElement,
+    geometry_map: GeometryMap | None,
+    mesh: Mesh | None = None,
+    cell_indices: IntArray | None = None,
 ) -> None:
     """Validate curved geometry-map type, mesh compatibility, and boundary polynomial degree for `element`.
 
@@ -293,7 +317,7 @@ def validate_curved_geometry_map(
     is_bernadou = isinstance(geometry_map, BernadouCurvedMap)
     g_deg = geometry_map_degree(geometry_map)
 
-    if is_bernadou:
+    if isinstance(geometry_map, BernadouCurvedMap):
         if mesh is not None and geometry_map.mesh is not mesh:
             raise ValueError(
                 "BernadouCurvedMap was constructed for a different Mesh instance than the one passed to FunctionSpace."
@@ -309,7 +333,7 @@ def validate_curved_geometry_map(
         return
 
     if len(supported) == 0:
-        if is_bernadou and cell_indices is not None:
+        if isinstance(geometry_map, BernadouCurvedMap) and cell_indices is not None:
             c_idx = np.asarray(cell_indices, dtype=np.int64)
             if len(c_idx) == 0 or not bool(np.any(geometry_map.curved_cell_mask[c_idx])):
                 return

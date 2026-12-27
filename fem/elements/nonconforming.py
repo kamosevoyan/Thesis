@@ -1,6 +1,8 @@
-"""Nonconforming finite elements: Crouzeix-Raviart (P1), Rannacher-Turek (Q1rot), Morley (P2), and Zienkiewicz (BCIZ)."""
+"""Nonconforming elements: Crouzeix-Raviart (P1), Rannacher-Turek (Q1rot), Morley (P2), and Zienkiewicz (BCIZ)."""
 
 from __future__ import annotations
+
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
 import sympy as sp
@@ -19,6 +21,11 @@ from fem.elements.hermite import CubicHermiteTriangle
 from fem.reference.cells import REFERENCE_QUAD, REFERENCE_TRIANGLE
 from fem.transforms.dof_transform import kirby_morley_M
 
+if TYPE_CHECKING:
+    from fem.mesh.mesh import Mesh
+    from fem.transforms.geometry import GeometryData, GeometryMap
+    from fem.typing import ArrayLike, FloatArray, IntArray
+
 
 class CrouzeixRaviartP1(SympyPolynomialElement):
     """Nonconforming linear Crouzeix-Raviart element (3 edge-midpoint DOFs)."""
@@ -31,7 +38,7 @@ class CrouzeixRaviartP1(SympyPolynomialElement):
     is_nonconforming = True
     dof_layout = DofLayout(edge_dofs=("u",))
 
-    def _build_monomial_coeffs(self):
+    def _build_monomial_coeffs(self) -> tuple[list[tuple[int, int]], FloatArray]:
         exps = monomial_exponents_2d(1)
         # Edge midpoints opposite v0, v1, v2: e0=(1/2, 1/2), e1=(0, 1/2), e2=(1/2, 0)
         pts = [(R(1, 2), R(1, 2)), (0, R(1, 2)), (R(1, 2), 0)]
@@ -71,7 +78,7 @@ class RannacherTurekQuad(FiniteElement):
         self.variant = key
         self.name = "RannacherTurek" if key == "mean" else "RannacherTurekMidpoint"
 
-    def tabulate(self, ref_pts: np.ndarray, max_deriv: int = 1, subcell_ids: np.ndarray | None = None) -> Tabulation:
+    def tabulate(self, ref_pts: ArrayLike, max_deriv: int = 1, subcell_ids: IntArray | None = None) -> Tabulation:
         """Tabulate reference `[0, 1]^2` Rannacher-Turek basis functions up to `max_deriv`."""
         pts = np.asarray(ref_pts, dtype=np.float64)
         n_q = pts.shape[0]
@@ -111,11 +118,11 @@ class RannacherTurekQuad(FiniteElement):
         return Tabulation(values=values, grads=grads, hess=hess, d3=d3)
 
     def _cell_local_basis_data(
-        self, mesh, cell_indices: np.ndarray
-    ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-        """Build per-cell `(O, e1, e2, h_c, C)` for physical space `span{1, tx, ty, tx^2 - ty^2}`."""
+        self, mesh: Mesh, cell_indices: IntArray
+    ) -> tuple[FloatArray, FloatArray, FloatArray, FloatArray, FloatArray]:
+        """Build per-cell `(center, e1, e2, h_c, C)` for physical space `span{1, tx, ty, tx^2 - ty^2}`."""
         X = mesh.points[mesh.cells[cell_indices]]  # (N_c, 4, 2)
-        O = X.mean(axis=1)  # (N_c, 2)
+        center = X.mean(axis=1)  # (N_c, 2)
         m0 = 0.5 * (X[:, 0] + X[:, 1])
         m1 = 0.5 * (X[:, 1] + X[:, 2])
         m2 = 0.5 * (X[:, 2] + X[:, 3])
@@ -138,8 +145,8 @@ class RannacherTurekQuad(FiniteElement):
         e2 = np.stack([-e1[:, 1], e1[:, 0]], axis=1)
         h_c = 0.5 * (len1[:, 0] + len2[:, 0])
 
-        def _eval_mon(pts_c: np.ndarray) -> np.ndarray:
-            rel = (pts_c - O[:, None, :]) / h_c[:, None, None]
+        def _eval_mon(pts_c: FloatArray) -> FloatArray:
+            rel = (pts_c - center[:, None, :]) / h_c[:, None, None]
             tx = np.einsum("cma,ca->cm", rel, e1)
             ty = np.einsum("cma,ca->cm", rel, e2)
             return np.stack([np.ones_like(tx), tx, ty, tx * tx - ty * ty], axis=-1)
@@ -156,17 +163,23 @@ class RannacherTurekQuad(FiniteElement):
             V = 0.5 * (_eval_mon((1.0 - s1) * edge_a + s1 * edge_b) + _eval_mon((1.0 - s2) * edge_a + s2 * edge_b))
 
         C = np.linalg.inv(V)  # (N_c, 4, 4): phi_i = sum_j C[c, j, i] * mon_j
-        return O, e1, e2, h_c, C
+        return center, e1, e2, h_c, C
 
     def pushforward(
-        self, tab: Tabulation, geom, mesh, cell_indices: np.ndarray, is_affine: bool = False, geometry_map=None
+        self,
+        tab: Tabulation,
+        geom: GeometryData,
+        mesh: Mesh,
+        cell_indices: IntArray,
+        is_affine: bool = False,
+        geometry_map: GeometryMap | None = None,
     ) -> PhysicalBasis:
         """Evaluate non-parametric physical Rannacher-Turek basis directly at `geom.phys_pts`."""
-        O, e1, e2, h_c, C = self._cell_local_basis_data(mesh, cell_indices)
+        center, e1, e2, h_c, C = self._cell_local_basis_data(mesh, cell_indices)
         phys_pts = geom.phys_pts  # (N_c, N_q, 2)
         n_c, n_q, _ = phys_pts.shape
 
-        rel = (phys_pts - O[:, None, :]) / h_c[:, None, None]
+        rel = (phys_pts - center[:, None, :]) / h_c[:, None, None]
         tx = np.einsum("cqa,ca->cq", rel, e1)
         ty = np.einsum("cqa,ca->cq", rel, e2)
         M_q = np.stack([np.ones_like(tx), tx, ty, tx * tx - ty * ty], axis=-1)
@@ -205,12 +218,13 @@ class MorleyP2(SympyPolynomialElement):
     uses_geometry_map_in_transform = True
     dof_layout = DofLayout(vertex_dofs=("u",), edge_dofs=("dn",))
 
-    def _build_monomial_coeffs(self):
+    def _build_monomial_coeffs(self) -> tuple[list[tuple[int, int]], FloatArray]:
         exps = monomial_exponents_2d(2)
         n_hat = self.reference_cell.edge_normals
+        assert n_hat is not None
         mids = [(R(1, 2), R(1, 2)), (0, R(1, 2)), (R(1, 2), 0)]
 
-        def eval_dofs(m, x, y):
+        def eval_dofs(m: Any, x: Any, y: Any) -> list[Any]:
             dx = m.diff(x)
             dy = m.diff(y)
             vals = [m.subs({x: 0, y: 0}), m.subs({x: 1, y: 0}), m.subs({x: 0, y: 1})]
@@ -225,7 +239,9 @@ class MorleyP2(SympyPolynomialElement):
         C = solve_vandermonde_2d(exps, eval_dofs)
         return exps, C
 
-    def transform_matrix(self, mesh, cell_indices: np.ndarray, geometry_map=None) -> np.ndarray:
+    def transform_matrix(
+        self, mesh: Mesh, cell_indices: IntArray, geometry_map: GeometryMap | None = None
+    ) -> FloatArray:
         return kirby_morley_M(mesh, cell_indices, geometry_map=geometry_map)
 
 

@@ -20,7 +20,38 @@ viz = ["plotly>=5.18", "matplotlib>=3.8"]
 triangle = ["triangle"]
 pardiso = ["pypardiso>=0.4.6; platform_machine == 'x86_64' or platform_machine == 'AMD64'"]
 notebooks = ["ipykernel>=6.25", "nbformat>=5.9", "nbconvert>=7.0"]
-dev = ["pytest>=7.4", "pytest-xdist>=3.3", "ruff>=0.6", "ipykernel>=6.25", "nbformat>=5.9", "nbconvert>=7.0", "dill"]
+dev = ["pytest>=7.4", "pytest-xdist>=3.3", "ruff>=0.6", "mypy>=1.11", "ipykernel>=6.25", "nbformat>=5.9", "nbconvert>=7.0", "dill"]
 
 [tool.setuptools.packages.find]
 include = ["fem*"]
+
+[tool.setuptools.package-data]
+fem = ["py.typed"]
+
+[tool.mypy]
+python_version = "3.11"
+files = ["fem"]
+disallow_untyped_defs = true
+disallow_incomplete_defs = true
+check_untyped_defs = true
+no_implicit_optional = true
+warn_redundant_casts = true
+warn_unused_ignores = true
+
+[[tool.mypy.overrides]]
+module = [
+    "gmsh",
+    "gmsh.*",
+    "pypardiso",
+    "pypardiso.*",
+    "scipy.*",
+    "sympy",
+    "sympy.*",
+    "mpmath",
+    "mpmath.*",
+    "plotly.*",
+    "matplotlib.*",
+    "triangle",
+    "triangle.*",
+]
+ignore_missing_imports = true

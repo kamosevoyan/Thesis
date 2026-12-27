@@ -4,17 +4,23 @@ from __future__ import annotations
 
 import inspect
 from dataclasses import dataclass
-from typing import Callable, Sequence
+from typing import TYPE_CHECKING, Any, Literal
 
 import numpy as np
 
 from fem.reference.quadrature import get_quadrature, recommended_quad_order, validate_quad_order
 from fem.transforms.geometry import AffineMap
 
-_trapezoid = getattr(np, "trapezoid", None) or np.trapz
+if TYPE_CHECKING:
+    from collections.abc import Callable, Sequence
+
+    from fem.space.function_space import FunctionSpace
+    from fem.typing import ArrayLike, FloatArray, SpaceTimeErrorMetrics, TimeSeriesPointEvaluation
+
+_trapezoid = getattr(np, "trapezoid", None) or getattr(np, "trapz")
 
 
-def classify_time_callable(fn, dim: int) -> str:
+def classify_time_callable(fn: object, dim: int) -> Literal["static", "time_factory", "space_only", "space_time"]:
     """Classify a callable/value as `'static'`, `'time_factory'`, `'space_only'`, or `'space_time'`."""
     if not callable(fn):
         return "static"
@@ -60,7 +66,7 @@ def classify_time_callable(fn, dim: int) -> str:
     return "space_only"
 
 
-def bind_space_time_field(fn, t: float, dim: int):
+def bind_space_time_field(fn: Any, t: float, dim: int) -> Any:
     """Bind time `t` into a static, `f(t)`, `f(x, y)`, or `f(x, y, t)` field."""
     kind = classify_time_callable(fn, dim)
     if kind in ("static", "space_only"):
@@ -99,15 +105,15 @@ class TimeDependentResult:
         snapshots (populated by second-order hyperbolic solvers).
     """
 
-    times: np.ndarray
-    solutions: np.ndarray
-    space: object
+    times: FloatArray
+    solutions: FloatArray
+    space: FunctionSpace
     method: str
     n_steps: int
-    dt: float | np.ndarray
-    velocities: np.ndarray | None = None
-    accelerations: np.ndarray | None = None
-    energies: np.ndarray | None = None
+    dt: float | FloatArray
+    velocities: FloatArray | None = None
+    accelerations: FloatArray | None = None
+    energies: FloatArray | None = None
 
     @property
     def n_saved(self) -> int:
@@ -115,32 +121,32 @@ class TimeDependentResult:
         return int(len(self.times))
 
     @property
-    def initial(self) -> np.ndarray:
+    def initial(self) -> FloatArray:
         """Initial DOF vector at ``times[0]``."""
         return self.solutions[0]
 
     @property
-    def final(self) -> np.ndarray:
+    def final(self) -> FloatArray:
         """Final DOF vector at ``times[-1]``."""
         return self.solutions[-1]
 
     @property
-    def initial_velocity(self) -> np.ndarray | None:
+    def initial_velocity(self) -> FloatArray | None:
         """Initial velocity DOF vector ``du/dt`` at ``times[0]``, or ``None`` if unavailable."""
         return None if self.velocities is None else self.velocities[0]
 
     @property
-    def final_velocity(self) -> np.ndarray | None:
+    def final_velocity(self) -> FloatArray | None:
         """Final velocity DOF vector ``du/dt`` at ``times[-1]``, or ``None`` if unavailable."""
         return None if self.velocities is None else self.velocities[-1]
 
-    def velocity_at(self, t: float) -> np.ndarray:
+    def velocity_at(self, t: float) -> FloatArray:
         """Return velocity DOF vector ``du/dt`` at time `t` (exact snapshot or linear interpolation)."""
         if self.velocities is None:
             raise ValueError("This TimeDependentResult does not store velocity history.")
         return self.velocity_result().at(t)
 
-    def velocity_result(self) -> "TimeDependentResult":
+    def velocity_result(self) -> TimeDependentResult:
         """Wrap saved velocity snapshots as a `TimeDependentResult` for error evaluation or plotting."""
         if self.velocities is None:
             raise ValueError("This TimeDependentResult does not store velocity history.")
@@ -156,7 +162,7 @@ class TimeDependentResult:
     def __len__(self) -> int:
         return int(len(self.times))
 
-    def at(self, t: float) -> np.ndarray:
+    def at(self, t: float) -> FloatArray:
         """Return DOF vector at time `t` (exact snapshot match or linear interpolation)."""
         t_val = float(t)
         t0, t1 = float(self.times[0]), float(self.times[-1])
@@ -180,13 +186,13 @@ class TimeDependentResult:
 
     def evaluate_at_points(
         self,
-        phys_pts: np.ndarray | Sequence[float] | Sequence[Sequence[float]],
+        phys_pts: ArrayLike,
         *,
-        times: np.ndarray | Sequence[float] | None = None,
+        times: FloatArray | Sequence[float] | None = None,
         max_deriv: int = 0,
         tol: float = 1e-9,
         fill_value: float | None = None,
-    ) -> dict[str, np.ndarray]:
+    ) -> TimeSeriesPointEvaluation:
         """Evaluate solution history at probe coordinates `(N_p, dim)` across time snapshots.
 
         Locates and tabulates probe basis functions once and contracts across all requested
@@ -231,7 +237,7 @@ class TimeDependentResult:
         d3 = np.zeros((n_t, n_pts, mesh.dim, mesh.dim, mesh.dim), dtype=np.float64) if has_d3 else None
 
         matches_all = space.locate_points(pts, tol=tol)
-        cell_hits: dict[int, list[tuple[int, float, np.ndarray]]] = {}
+        cell_hits: dict[int, list[tuple[int, float, FloatArray]]] = {}
         for p_i, matches in enumerate(matches_all):
             if not matches:
                 if fill_value is None:
@@ -283,7 +289,7 @@ class TimeDependentResult:
                 for q_k, (pi_k, w_k) in enumerate(zip(p_ids, wts)):
                     d3[:, pi_k] += w_k * d3_c[:, q_k]
 
-        out: dict[str, np.ndarray] = {"times": t_arr, "values": vals}
+        out: TimeSeriesPointEvaluation = {"times": t_arr, "values": vals}
         if grads is not None:
             out["grads"] = grads
         if hess is not None:
@@ -294,12 +300,12 @@ class TimeDependentResult:
 
     def compute_errors(
         self,
-        u_exact: Callable[..., np.ndarray],
-        grad_exact: Callable[..., tuple | np.ndarray] | None = None,
-        hess_exact: Callable[..., np.ndarray] | None = None,
+        u_exact: Callable[..., Any],
+        grad_exact: Callable[..., Any] | None = None,
+        hess_exact: Callable[..., Any] | None = None,
         *,
         quad_order: int | None = None,
-    ) -> dict[str, float | np.ndarray]:
+    ) -> SpaceTimeErrorMetrics:
         """Compute final-time and Bochner space-time errors (`Linf_L2`, `L2_L2`, `L2_H1_semi`).
 
         `u_exact` (and optional `grad_exact`, `hess_exact`) may take ``(x, y[, z], t)``,
@@ -428,7 +434,7 @@ class TimeDependentResult:
         else:
             l2_l2 = float(l2_steps[0])
 
-        errors: dict[str, float | np.ndarray] = {
+        errors: SpaceTimeErrorMetrics = {
             "L2_final": float(l2_steps[-1]),
             "Linf_nodal_final": float(linf_nodal_steps[-1]),
             "Linf_quad_final": float(linf_quad_steps[-1]),

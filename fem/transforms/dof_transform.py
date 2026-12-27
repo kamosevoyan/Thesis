@@ -3,17 +3,25 @@
 from __future__ import annotations
 
 import math
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
 
+if TYPE_CHECKING:
+    from collections.abc import Callable, Sequence
 
-def _affine_J(mesh, cell_indices: np.ndarray) -> np.ndarray:
+    from fem.mesh.mesh import Mesh
+    from fem.transforms.geometry import GeometryData, GeometryMap
+    from fem.typing import FloatArray, IntArray
+
+
+def _affine_J(mesh: Mesh, cell_indices: IntArray) -> FloatArray:
     """Return constant Jacobian J (N_c, 2, 2) for 2D affine triangles: col0=v1-v0, col1=v2-v0."""
     X = mesh.points[mesh.cells[cell_indices]]  # (N_c, 3, 2)
     return np.stack([X[:, 1] - X[:, 0], X[:, 2] - X[:, 0]], axis=-1)
 
 
-def hessian_theta_fwd(J: np.ndarray) -> np.ndarray:
+def hessian_theta_fwd(J: FloatArray) -> FloatArray:
     """Map physical Hessian [u_xx, u_xy, u_yy] to reference [u_xixi, u_xieta, u_etaeta].
 
     Parameters
@@ -38,7 +46,7 @@ def hessian_theta_fwd(J: np.ndarray) -> np.ndarray:
     return out
 
 
-def _edge_geometry_for_cells(mesh, cell_indices: np.ndarray):
+def _edge_geometry_for_cells(mesh: Mesh, cell_indices: IntArray) -> tuple[FloatArray, FloatArray, FloatArray, IntArray]:
     """Gather global edge normals, local unit tangents, and edge lengths per cell."""
     c2e = mesh.cell_to_edges[cell_indices]  # (N_c, 3)
     signs = mesh.cell_edge_signs[cell_indices]  # (N_c, 3)
@@ -52,8 +60,8 @@ def _edge_geometry_for_cells(mesh, cell_indices: np.ndarray):
 
 
 def _edge_B_matrices(
-    J: np.ndarray, n_global: np.ndarray, t_local: np.ndarray, ref_normals: np.ndarray, ref_tangents: np.ndarray
-) -> np.ndarray:
+    J: FloatArray, n_global: FloatArray, t_local: FloatArray, ref_normals: FloatArray, ref_tangents: FloatArray
+) -> FloatArray:
     """Compute B_e = G_hat_e @ J^T @ G_phys_e^T of shape (N_c, 3, 2, 2).
 
     Maps [d/dn_global, d/dt_local]^T on physical edge e -> [d/dn_hat, d/dt_hat]^T on ref edge e.
@@ -67,7 +75,7 @@ def _edge_B_matrices(
     return np.einsum("eij,cjk,celk->ceil", G_hat, JT, G_phys)
 
 
-def hermite_triangle_M(mesh, cell_indices: np.ndarray) -> np.ndarray:
+def hermite_triangle_M(mesh: Mesh, cell_indices: IntArray) -> FloatArray:
     """Return (N_c, 9, 9) transformation M_K = diag(1, J, 1, J, 1, J) for reduced cubic Hermite."""
     J = _affine_J(mesh, cell_indices)
     n_c = J.shape[0]
@@ -79,7 +87,7 @@ def hermite_triangle_M(mesh, cell_indices: np.ndarray) -> np.ndarray:
     return M
 
 
-def bicubic_hermite_quad_M(mesh, cell_indices: np.ndarray) -> np.ndarray:
+def bicubic_hermite_quad_M(mesh: Mesh, cell_indices: IntArray) -> FloatArray:
     """Return (N_c, 16, 16) transformation M_K for bicubic Hermite rectangles."""
     X = mesh.points[mesh.cells[cell_indices]]  # (N_c, 4, 2)
     hx = X[:, 1, 0] - X[:, 0, 0]
@@ -94,9 +102,10 @@ def bicubic_hermite_quad_M(mesh, cell_indices: np.ndarray) -> np.ndarray:
     return M
 
 
-def kirby_morley_M(mesh, cell_indices: np.ndarray, geometry_map=None) -> np.ndarray:
+def kirby_morley_M(mesh: Mesh, cell_indices: IntArray, geometry_map: GeometryMap | None = None) -> FloatArray:
     """Return (N_c, 6, 6) Kirby transformation for Morley element (supports curved edges)."""
     ref_cell = mesh.ref_cell
+    assert ref_cell.edge_normals is not None and ref_cell.edge_tangents is not None
     lengths, n_global, t_local, _ = _edge_geometry_for_cells(mesh, cell_indices)
     if geometry_map is None or geometry_map.is_affine:
         J = _affine_J(mesh, cell_indices)
@@ -154,11 +163,12 @@ def kirby_morley_M(mesh, cell_indices: np.ndarray, geometry_map=None) -> np.ndar
     return np.swapaxes(V, -1, -2)  # M = V^T
 
 
-def kirby_hct_M(mesh, cell_indices: np.ndarray) -> np.ndarray:
+def kirby_hct_M(mesh: Mesh, cell_indices: IntArray) -> FloatArray:
     """Return (N_c, 12, 12) Kirby transformation for HCT macro-cubic element."""
     J = _affine_J(mesh, cell_indices)
     n_c = J.shape[0]
     ref_cell = mesh.ref_cell
+    assert ref_cell.edge_normals is not None and ref_cell.edge_tangents is not None
     lengths, n_global, t_local, _ = _edge_geometry_for_cells(mesh, cell_indices)
     B = _edge_B_matrices(J, n_global, t_local, ref_cell.edge_normals, ref_cell.edge_tangents)
     JT = np.swapaxes(J, -1, -2)
@@ -199,11 +209,12 @@ def kirby_hct_M(mesh, cell_indices: np.ndarray) -> np.ndarray:
     return np.swapaxes(V, -1, -2)
 
 
-def kirby_rhct_M(mesh, cell_indices: np.ndarray) -> np.ndarray:
+def kirby_rhct_M(mesh: Mesh, cell_indices: IntArray) -> FloatArray:
     """Return (N_c, 9, 12) Kirby transformation mapping 9 rHCT DOFs -> 12 ref basis functions."""
     J = _affine_J(mesh, cell_indices)
     n_c = J.shape[0]
     ref_cell = mesh.ref_cell
+    assert ref_cell.edge_normals is not None and ref_cell.edge_tangents is not None
     lengths, n_global, t_local, _ = _edge_geometry_for_cells(mesh, cell_indices)
     B = _edge_B_matrices(J, n_global, t_local, ref_cell.edge_normals, ref_cell.edge_tangents)
     JT = np.swapaxes(J, -1, -2)
@@ -250,11 +261,12 @@ def kirby_rhct_M(mesh, cell_indices: np.ndarray) -> np.ndarray:
     return np.swapaxes(V, -1, -2)  # (N_c, 9, 12)
 
 
-def kirby_argyris_M(mesh, cell_indices: np.ndarray) -> np.ndarray:
+def kirby_argyris_M(mesh: Mesh, cell_indices: IntArray) -> FloatArray:
     """Return (N_c, 21, 21) Kirby transformation for quintic Argyris element."""
     J = _affine_J(mesh, cell_indices)
     n_c = J.shape[0]
     ref_cell = mesh.ref_cell
+    assert ref_cell.edge_normals is not None and ref_cell.edge_tangents is not None
     lengths, n_global, t_local, _ = _edge_geometry_for_cells(mesh, cell_indices)
     B = _edge_B_matrices(J, n_global, t_local, ref_cell.edge_normals, ref_cell.edge_tangents)
     JT = np.swapaxes(J, -1, -2)
@@ -304,11 +316,12 @@ def kirby_argyris_M(mesh, cell_indices: np.ndarray) -> np.ndarray:
     return np.swapaxes(V, -1, -2)
 
 
-def kirby_bell_M(mesh, cell_indices: np.ndarray) -> np.ndarray:
+def kirby_bell_M(mesh: Mesh, cell_indices: IntArray) -> FloatArray:
     """Return (N_c, 18, 21) Kirby transformation mapping 18 Bell DOFs -> 21 ref basis functions."""
     J = _affine_J(mesh, cell_indices)
     n_c = J.shape[0]
     ref_cell = mesh.ref_cell
+    assert ref_cell.edge_normals is not None and ref_cell.edge_tangents is not None
     lengths, n_global, t_local, _ = _edge_geometry_for_cells(mesh, cell_indices)
     B = _edge_B_matrices(J, n_global, t_local, ref_cell.edge_normals, ref_cell.edge_tangents)
     JT = np.swapaxes(J, -1, -2)
@@ -355,7 +368,7 @@ def kirby_bell_M(mesh, cell_indices: np.ndarray) -> np.ndarray:
     return np.swapaxes(V, -1, -2)  # (N_c, 18, 21)
 
 
-def _solve_1d_hermite_matrix(degree: int, functionals) -> np.ndarray:
+def _solve_1d_hermite_matrix(degree: int, functionals: Callable[[Any, Any], Sequence[Any]]) -> FloatArray:
     """Invert 1D polynomial Vandermonde exactly via SymPy to obtain coeff matrix C (N, N)."""
     import sympy as sp
 
@@ -370,7 +383,7 @@ def _solve_1d_hermite_matrix(degree: int, functionals) -> np.ndarray:
     return np.array(V.inv().evalf(35).tolist(), dtype=np.float64)
 
 
-def _eval_1d_hermite(s_vals: np.ndarray, C: np.ndarray, deriv: int = 0) -> np.ndarray:
+def _eval_1d_hermite(s_vals: FloatArray, C: FloatArray, deriv: int = 0) -> FloatArray:
     """Evaluate 1D basis values (deriv=0) or derivatives (deriv=1) at s_vals -> (len(s_vals), N)."""
     s = np.asarray(s_vals, dtype=np.float64)
     n = C.shape[0]
@@ -383,13 +396,13 @@ def _eval_1d_hermite(s_vals: np.ndarray, C: np.ndarray, deriv: int = 0) -> np.nd
     return B @ C.T
 
 
-_H1D_P5_COEFFS: np.ndarray | None = None
-_H1D_P4_COEFFS: np.ndarray | None = None
-_H1D_P3_COEFFS: np.ndarray | None = None
-_H1D_P7_COEFFS: np.ndarray | None = None
+_H1D_P5_COEFFS: FloatArray | None = None
+_H1D_P4_COEFFS: FloatArray | None = None
+_H1D_P3_COEFFS: FloatArray | None = None
+_H1D_P7_COEFFS: FloatArray | None = None
 
 
-def _hermite_1d_p5_eval(s_vals: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+def _hermite_1d_p5_eval(s_vals: FloatArray) -> tuple[FloatArray, FloatArray]:
     """Return `(W_val, W_der)` of shape `(len(s_vals), 6)` for [f(0), f'(0), f''(0), f(1), f'(1), f''(1)]."""
     global _H1D_P5_COEFFS
     if _H1D_P5_COEFFS is None:
@@ -407,7 +420,7 @@ def _hermite_1d_p5_eval(s_vals: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
     return _eval_1d_hermite(s_vals, _H1D_P5_COEFFS, deriv=0), _eval_1d_hermite(s_vals, _H1D_P5_COEFFS, deriv=1)
 
 
-def _hermite_1d_p4_eval(s_vals: np.ndarray) -> np.ndarray:
+def _hermite_1d_p4_eval(s_vals: FloatArray) -> FloatArray:
     """Return `W_val` of shape `(len(s_vals), 5)` for [g(0), g'(0), g(1/2), g(1), g'(1)]."""
     global _H1D_P4_COEFFS
     if _H1D_P4_COEFFS is None:
@@ -419,7 +432,7 @@ def _hermite_1d_p4_eval(s_vals: np.ndarray) -> np.ndarray:
     return _eval_1d_hermite(s_vals, _H1D_P4_COEFFS, deriv=0)
 
 
-def _hermite_1d_p3_eval(s_vals: np.ndarray) -> np.ndarray:
+def _hermite_1d_p3_eval(s_vals: FloatArray) -> FloatArray:
     """Return `W_val` of shape `(len(s_vals), 4)` for [g(0), g'(0), g(1), g'(1)]."""
     global _H1D_P3_COEFFS
     if _H1D_P3_COEFFS is None:
@@ -429,7 +442,7 @@ def _hermite_1d_p3_eval(s_vals: np.ndarray) -> np.ndarray:
     return _eval_1d_hermite(s_vals, _H1D_P3_COEFFS, deriv=0)
 
 
-def _hermite_1d_p7_der(s_vals: np.ndarray) -> np.ndarray:
+def _hermite_1d_p7_der(s_vals: FloatArray) -> FloatArray:
     """Return `W_der` of shape `(len(s_vals), 8)` for [f(0), f'(0), f''(0), f(1/4), f(3/4), f(1), f'(1), f''(1)]."""
     global _H1D_P7_COEFFS
     if _H1D_P7_COEFFS is None:
@@ -451,11 +464,12 @@ def _hermite_1d_p7_der(s_vals: np.ndarray) -> np.ndarray:
     return _eval_1d_hermite(s_vals, _H1D_P7_COEFFS, deriv=1)
 
 
-def kirby_heptic_M(mesh, cell_indices: np.ndarray) -> np.ndarray:
+def kirby_heptic_M(mesh: Mesh, cell_indices: IntArray) -> FloatArray:
     """Return (N_c, 36, 36) Kirby transformation for Boisserie's straight Full Heptic P7 element."""
     J = _affine_J(mesh, cell_indices)
     n_c = J.shape[0]
     ref_cell = mesh.ref_cell
+    assert ref_cell.edge_normals is not None and ref_cell.edge_tangents is not None
     lengths, n_global, t_local, _ = _edge_geometry_for_cells(mesh, cell_indices)
     B = _edge_B_matrices(J, n_global, t_local, ref_cell.edge_normals, ref_cell.edge_tangents)
     JT = np.swapaxes(J, -1, -2)
@@ -509,7 +523,7 @@ def kirby_heptic_M(mesh, cell_indices: np.ndarray) -> np.ndarray:
     return np.swapaxes(V, -1, -2)
 
 
-def _jet_block_fwd(J: np.ndarray, order: int) -> np.ndarray:
+def _jet_block_fwd(J: FloatArray, order: int) -> FloatArray:
     """Return `(N_c, order+1, order+1)` matrix pushing physical order-`m` derivatives to reference ones.
 
     Derivative ordering follows `dx^a dy^(order-a)` for `a = order, order-1, ..., 0`.
@@ -520,7 +534,7 @@ def _jet_block_fwd(J: np.ndarray, order: int) -> np.ndarray:
     p0 = np.stack([J[..., 0, 0], J[..., 1, 0]], axis=-1)
     p1 = np.stack([J[..., 0, 1], J[..., 1, 1]], axis=-1)
 
-    def _mul(poly: np.ndarray, lin: np.ndarray) -> np.ndarray:
+    def _mul(poly: FloatArray, lin: FloatArray) -> FloatArray:
         res = np.zeros((n_c, poly.shape[1] + 1), dtype=np.float64)
         res[:, :-1] += poly * lin[:, 0:1]
         res[:, 1:] += poly * lin[:, 1:2]
@@ -543,7 +557,7 @@ def _jet_block_fwd(J: np.ndarray, order: int) -> np.ndarray:
     return out
 
 
-def _dir_deriv_weights(vecs_a: np.ndarray, k_a: int, vecs_b: np.ndarray | None = None, k_b: int = 0) -> np.ndarray:
+def _dir_deriv_weights(vecs_a: FloatArray, k_a: int, vecs_b: FloatArray | None = None, k_b: int = 0) -> FloatArray:
     """Return `(N_c, k_a + k_b + 1)` weights for `D^(k_a+k_b)[a^k_a, b^k_b]` in `[x^m, ..., y^m]` order."""
     n_c = vecs_a.shape[0]
     poly = np.ones((n_c, 1), dtype=np.float64)
@@ -558,7 +572,7 @@ def _dir_deriv_weights(vecs_a: np.ndarray, k_a: int, vecs_b: np.ndarray | None =
     return poly
 
 
-def _eval_1d_poly_ders(C: np.ndarray, s_vals: np.ndarray, deriv: int) -> np.ndarray:
+def _eval_1d_poly_ders(C: FloatArray, s_vals: FloatArray, deriv: int) -> FloatArray:
     """Evaluate 1D derivative `deriv` of monomial basis coeff matrix `C (N_dof, deg+1)` at `s_vals`."""
     s = np.asarray(s_vals, dtype=np.float64)
     deg = C.shape[1] - 1
@@ -575,7 +589,9 @@ def _eval_1d_poly_ders(C: np.ndarray, s_vals: np.ndarray, deriv: int) -> np.ndar
     return B @ C.T
 
 
-def _solve_1d_piecewise_spline(deg: int, s_mid: float, continuity: int, functionals) -> np.ndarray:
+def _solve_1d_piecewise_spline(
+    deg: int, s_mid: float, continuity: int, functionals: Callable[[Any, Any, int], Sequence[Any]]
+) -> FloatArray:
     """Solve exact 2-piece 1D spline `[0, s_mid] U [s_mid, 1]` -> `(2, n_dof, deg+1)` float64."""
     import sympy as sp
 
@@ -605,12 +621,12 @@ def _solve_1d_piecewise_spline(deg: int, s_mid: float, continuity: int, function
     return np.stack([C_dofs[:, :n_p], C_dofs[:, n_p:]], axis=0)
 
 
-_Z9_1D_F_C: np.ndarray | None = None
-_Z9_1D_G_C: np.ndarray | None = None
-_H7_1D_F_C: np.ndarray | None = None
-_H7_1D_G_C: np.ndarray | None = None
-_PS52_1D_F_C: np.ndarray | None = None
-_PS41_1D_G_C: np.ndarray | None = None
+_Z9_1D_F_C: FloatArray | None = None
+_Z9_1D_G_C: FloatArray | None = None
+_H7_1D_F_C: FloatArray | None = None
+_H7_1D_G_C: FloatArray | None = None
+_PS52_1D_F_C: FloatArray | None = None
+_PS41_1D_G_C: FloatArray | None = None
 
 
 def _build_c2_tri_edge_hermite_blocks(
@@ -620,11 +636,11 @@ def _build_c2_tri_edge_hermite_blocks(
     v_order: int,
     a: int,
     b: int,
-    L: np.ndarray,
-    t_e: np.ndarray,
-    n_g: np.ndarray,
+    L: FloatArray,
+    t_e: FloatArray,
+    n_g: FloatArray,
     dn_edge_cols: tuple[tuple[int, int], ...],
-) -> tuple[np.ndarray, np.ndarray]:
+) -> tuple[FloatArray, FloatArray]:
     """Assemble physical endpoint + edge DOFs rows `f_rows (n_c, n_f, n_dofs)` and `g_rows (n_c, n_g, n_dofs)`."""
     n_f = 2 * (v_order + 1)
     f_rows = np.zeros((n_c, n_f, n_dofs), dtype=np.float64)
@@ -655,7 +671,7 @@ def _build_c2_tri_edge_hermite_blocks(
     return f_rows, g_rows
 
 
-def _fill_c2_vertices_and_interior(V: np.ndarray, J: np.ndarray, v_stride: int, v_order: int, int_start: int) -> None:
+def _fill_c2_vertices_and_interior(V: FloatArray, J: FloatArray, v_stride: int, v_order: int, int_start: int) -> None:
     """Fill vertex C^k jet blocks and identity interior blocks in `V (N_c, N_dofs, N_dofs)`."""
     blocks = [_jet_block_fwd(J, m) for m in range(1, v_order + 1)]
     for v in range(3):
@@ -669,7 +685,7 @@ def _fill_c2_vertices_and_interior(V: np.ndarray, J: np.ndarray, v_stride: int, 
         V[:, i_idx, i_idx] = 1.0
 
 
-def kirby_zenisek_M(mesh, cell_indices: np.ndarray) -> np.ndarray:
+def kirby_zenisek_M(mesh: Mesh, cell_indices: IntArray) -> FloatArray:
     """Return `(N_c, 55, 55)` Kirby transformation for quintic-like C2 Zenisek P9 element."""
     global _Z9_1D_F_C, _Z9_1D_G_C
     if _Z9_1D_F_C is None or _Z9_1D_G_C is None:
@@ -690,6 +706,7 @@ def kirby_zenisek_M(mesh, cell_indices: np.ndarray) -> np.ndarray:
     J = _affine_J(mesh, cell_indices)
     n_c = J.shape[0]
     ref_cell = mesh.ref_cell
+    assert ref_cell.edge_normals is not None and ref_cell.edge_tangents is not None
     lengths, n_global, t_local, _ = _edge_geometry_for_cells(mesh, cell_indices)
     B = _edge_B_matrices(J, n_global, t_local, ref_cell.edge_normals, ref_cell.edge_tangents)
 
@@ -725,7 +742,7 @@ def kirby_zenisek_M(mesh, cell_indices: np.ndarray) -> np.ndarray:
     return np.swapaxes(V, -1, -2)
 
 
-def kirby_c2hct_M(mesh, cell_indices: np.ndarray) -> np.ndarray:
+def kirby_c2hct_M(mesh: Mesh, cell_indices: IntArray) -> FloatArray:
     """Return `(N_c, 49, 49)` Kirby transformation for C2 Clough-Tocher septic macro element."""
     global _H7_1D_F_C, _H7_1D_G_C
     if _H7_1D_F_C is None or _H7_1D_G_C is None:
@@ -746,6 +763,7 @@ def kirby_c2hct_M(mesh, cell_indices: np.ndarray) -> np.ndarray:
     J = _affine_J(mesh, cell_indices)
     n_c = J.shape[0]
     ref_cell = mesh.ref_cell
+    assert ref_cell.edge_normals is not None and ref_cell.edge_tangents is not None
     lengths, n_global, t_local, _ = _edge_geometry_for_cells(mesh, cell_indices)
     B = _edge_B_matrices(J, n_global, t_local, ref_cell.edge_normals, ref_cell.edge_tangents)
 
@@ -780,18 +798,18 @@ def kirby_c2hct_M(mesh, cell_indices: np.ndarray) -> np.ndarray:
     return np.swapaxes(V, -1, -2)
 
 
-def kirby_c2ps12_M(mesh, cell_indices: np.ndarray) -> np.ndarray:
+def kirby_c2ps12_M(mesh: Mesh, cell_indices: IntArray) -> FloatArray:
     """Return `(N_c, 58, 58)` Kirby transformation for C2 Powell-Sabin 12-split quintic element."""
     global _PS52_1D_F_C, _PS41_1D_G_C
     if _PS52_1D_F_C is None or _PS41_1D_G_C is None:
         from sympy import Rational as R
 
-        def _f_funcs(p, s, side):
+        def _f_funcs(p: Any, s: Any, side: int) -> list[Any]:
             if side == 0:
                 return [p.diff(s, k).subs(s, 0) for k in range(4)] + [0, 0, 0, 0] + [p.subs(s, R(1, 2))]
             return [0, 0, 0, 0] + [p.diff(s, k).subs(s, 1) for k in range(4)] + [0]
 
-        def _g_funcs(p, s, side):
+        def _g_funcs(p: Any, s: Any, side: int) -> list[Any]:
             if side == 0:
                 return [p.diff(s, k).subs(s, 0) for k in range(3)] + [0, 0, 0] + [p.subs(s, R(1, 4)), 0]
             return [0, 0, 0] + [p.diff(s, k).subs(s, 1) for k in range(3)] + [0, p.subs(s, R(3, 4))]
@@ -802,6 +820,7 @@ def kirby_c2ps12_M(mesh, cell_indices: np.ndarray) -> np.ndarray:
     J = _affine_J(mesh, cell_indices)
     n_c = J.shape[0]
     ref_cell = mesh.ref_cell
+    assert ref_cell.edge_normals is not None and ref_cell.edge_tangents is not None
     lengths, n_global, t_local, _ = _edge_geometry_for_cells(mesh, cell_indices)
     B = _edge_B_matrices(J, n_global, t_local, ref_cell.edge_normals, ref_cell.edge_tangents)
 
@@ -863,7 +882,7 @@ def kirby_c2ps12_M(mesh, cell_indices: np.ndarray) -> np.ndarray:
     return np.swapaxes(V, -1, -2)
 
 
-def _hermite_edge_f_rows_phys(t_vec: np.ndarray, a: int, b: int, n_c: int, n_phys: int) -> np.ndarray:
+def _hermite_edge_f_rows_phys(t_vec: FloatArray, a: int, b: int, n_c: int, n_phys: int) -> FloatArray:
     """Build 6 linear functionals [f(0), f'(0), f''(0), f(1), f'(1), f''(1)] along t_vec = p_b - p_a."""
     tx, ty = t_vec[:, 0], t_vec[:, 1]
     t2 = np.stack([tx * tx, 2.0 * tx * ty, ty * ty], axis=-1)
@@ -878,8 +897,8 @@ def _hermite_edge_f_rows_phys(t_vec: np.ndarray, a: int, b: int, n_c: int, n_phy
 
 
 def _hermite_edge_g_rows_phys(
-    n_vec: np.ndarray, t_vec: np.ndarray, a: int, b: int, mid_col: int | None, n_c: int, n_phys: int
-) -> np.ndarray:
+    n_vec: FloatArray, t_vec: FloatArray, a: int, b: int, mid_col: int | None, n_c: int, n_phys: int
+) -> FloatArray:
     """Build 5 (Argyris) or 4 (Bell) linear functionals for normal slope along straight edge."""
     nx, ny = n_vec[:, 0], n_vec[:, 1]
     tx, ty = t_vec[:, 0], t_vec[:, 1]
@@ -899,8 +918,8 @@ def _hermite_edge_g_rows_phys(
 
 
 def bernadou_curved_M(
-    mesh, cell_indices: np.ndarray, geom_map=None, degree: int = 3, family: str = "argyris"
-) -> np.ndarray:
+    mesh: Mesh, cell_indices: IntArray, geom_map: GeometryMap | None = None, degree: int = 3, family: str = "argyris"
+) -> FloatArray:
     """Build exact Bernadou transition matrix M_K (N_c, N_phys, N_ref) for curved C1 triangles.
 
     Directly constructs the C1-compatible mapping from physical Argyris (24/31 DOFs) or
@@ -915,9 +934,10 @@ def bernadou_curved_M(
         raise ValueError(f"family must be 'argyris' or 'bell', got '{family}'.")
 
     ref_cell = mesh.ref_cell
+    assert ref_cell.edge_normals is not None
     c_idx = np.asarray(cell_indices, dtype=np.int64)
     n_c = len(c_idx)
-    active_map = geom_map if geom_map is not None else AffineMap()
+    active_map: GeometryMap = geom_map if geom_map is not None else AffineMap()
     if not getattr(active_map, "is_affine", False):
         if not isinstance(active_map, BernadouCurvedMap):
             raise ValueError(
@@ -926,7 +946,8 @@ def bernadou_curved_M(
             )
         if active_map.mesh is not mesh:
             raise ValueError(
-                "BernadouCurvedMap was constructed for a different Mesh instance than the one passed to bernadou_curved_M."
+                "BernadouCurvedMap was constructed for a different Mesh instance than "
+                "the one passed to bernadou_curved_M."
             )
         if int(active_map.degree) != degree:
             raise ValueError(
@@ -1090,7 +1111,7 @@ _C4_EXP_IDX: dict[tuple[int, int], int] = {e: i for i, e in enumerate(_C4_EXPS)}
 _C4_FACTS: tuple[int, ...] = tuple(math.factorial(p) * math.factorial(q) for p, q in _C4_EXPS)
 
 
-def _poly2d_deg4_mul_batch(A: np.ndarray, B: np.ndarray) -> np.ndarray:
+def _poly2d_deg4_mul_batch(A: FloatArray, B: FloatArray) -> FloatArray:
     """Multiply two truncated degree<=4 bivariate Taylor series of shape `(..., 15)`."""
     out = np.zeros_like(A)
     for i, (p1, q1) in enumerate(_C4_EXPS):
@@ -1101,7 +1122,7 @@ def _poly2d_deg4_mul_batch(A: np.ndarray, B: np.ndarray) -> np.ndarray:
     return out
 
 
-def _poly1d_deg4_mul_batch(A: np.ndarray, B: np.ndarray) -> np.ndarray:
+def _poly1d_deg4_mul_batch(A: FloatArray, B: FloatArray) -> FloatArray:
     """Multiply two truncated degree<=4 1D Taylor series of shape `(..., 5)`."""
     out = np.zeros_like(A)
     for i in range(5):
@@ -1110,7 +1131,7 @@ def _poly1d_deg4_mul_batch(A: np.ndarray, B: np.ndarray) -> np.ndarray:
     return out
 
 
-def _c4_vertex_pushforward_mats(J: np.ndarray, H_F: np.ndarray, D3_F: np.ndarray, D4_F: np.ndarray) -> np.ndarray:
+def _c4_vertex_pushforward_mats(J: FloatArray, H_F: FloatArray, D3_F: FloatArray, D4_F: FloatArray) -> FloatArray:
     """Build exact `(..., 15, 15)` vertex jet transformation `d_ref = T @ d_phys` up to order 4."""
     lead = J.shape[:-2]
     delta_xy = np.zeros((*lead, 2, 15), dtype=np.float64)
@@ -1146,12 +1167,12 @@ def _c4_vertex_pushforward_mats(J: np.ndarray, H_F: np.ndarray, D3_F: np.ndarray
     return T
 
 
-def _directional_c4_op_rows(nvec: np.ndarray, tvec: np.ndarray, ntimes: int, ttimes: int) -> np.ndarray:
+def _directional_c4_op_rows(nvec: FloatArray, tvec: FloatArray, ntimes: int, ttimes: int) -> FloatArray:
     """Compute batched `(N_c, 15)` functional coefficients for `D_n^{ntimes} D_t^{ttimes} u`."""
     n_c = nvec.shape[0]
-    poly: dict[tuple[int, int], np.ndarray] = {(0, 0): np.ones(n_c, dtype=np.float64)}
+    poly: dict[tuple[int, int], FloatArray] = {(0, 0): np.ones(n_c, dtype=np.float64)}
     for vec in [nvec] * ntimes + [tvec] * ttimes:
-        nxt: dict[tuple[int, int], np.ndarray] = {}
+        nxt: dict[tuple[int, int], FloatArray] = {}
         vx, vy = vec[:, 0], vec[:, 1]
         for (px, py), coeff in poly.items():
             k1 = (px + 1, py)
@@ -1165,9 +1186,13 @@ def _directional_c4_op_rows(nvec: np.ndarray, tvec: np.ndarray, ntimes: int, tti
     return row
 
 
-def _eval_map_jets(active_map, mesh, c_idx: np.ndarray, ref_pts: np.ndarray, max_order: int = 4):
+def _eval_map_jets(
+    active_map: GeometryMap, mesh: Mesh, c_idx: IntArray, ref_pts: FloatArray, max_order: int = 4
+) -> tuple[FloatArray, FloatArray | None, FloatArray | None, FloatArray | None]:
     """Return `(J, H_F, D3_F, D4_F)` up to `max_order` for `BernadouCurvedMap` or affine fallback."""
-    if hasattr(active_map, "eval_jets"):
+    from fem.transforms.geometry import BernadouCurvedMap
+
+    if isinstance(active_map, BernadouCurvedMap):
         _, J, H_F, D3_F, D4_F = active_map.eval_jets(mesh, ref_pts, cell_indices=c_idx, max_order=max_order)
         return J, H_F, D3_F, D4_F
     geom = active_map.evaluate(
@@ -1181,16 +1206,16 @@ def _eval_map_jets(active_map, mesh, c_idx: np.ndarray, ref_pts: np.ndarray, max
 
 
 def _populate_c2_straight_edge(
-    M: np.ndarray,
-    st_pos: np.ndarray,
-    c_st: np.ndarray,
+    M: FloatArray,
+    st_pos: IntArray,
+    c_st: IntArray,
     e_idx: int,
     va: int,
     vb: int,
-    n_hat_vec: np.ndarray,
-    mesh,
-    active_map,
-    ev1d: dict[str, np.ndarray],
+    n_hat_vec: FloatArray,
+    mesh: Mesh,
+    active_map: GeometryMap,
+    ev1d: dict[str, FloatArray],
     base_ref: int,
     n_u_e: int,
     n_dn_e: int,
@@ -1240,6 +1265,7 @@ def _populate_c2_straight_edge(
     )
 
     J_d2, H_d2, _, _ = _eval_map_jets(active_map, mesh, c_st, ref_cell.edge_map(e_idx, ev1d["sd2"]), max_order=2)
+    assert H_d2 is not None
     v1_d2 = np.einsum("cqap,p->cqa", J_d2, n_hat_vec)
     v2_d2 = np.einsum("cqapr,p,r->cqa", H_d2, n_hat_vec, n_hat_vec)
     a_d2 = np.einsum("cqa,ca->cq", v1_d2, tau_phys)
@@ -1258,17 +1284,17 @@ def _populate_c2_straight_edge(
 
 
 def _populate_c2_curved_edge(
-    M: np.ndarray,
-    cv_pos: np.ndarray,
-    c_cv: np.ndarray,
+    M: FloatArray,
+    cv_pos: IntArray,
+    c_cv: IntArray,
     e_idx: int,
     va: int,
     vb: int,
-    tau_ref_vec: np.ndarray,
-    n_hat_vec: np.ndarray,
-    mesh,
-    active_map,
-    ev1d: dict[str, np.ndarray],
+    tau_ref_vec: FloatArray,
+    n_hat_vec: FloatArray,
+    mesh: Mesh,
+    active_map: GeometryMap,
+    ev1d: dict[str, FloatArray],
     base_ref: int,
     n_u_e: int,
     n_dn_e: int,
@@ -1281,8 +1307,9 @@ def _populate_c2_curved_edge(
     n_glob = mesh.edge_normals[eids]
     base_phys_e = 45 + 3 * e_idx
 
-    def _curve_jets(s_arr: np.ndarray):
+    def _curve_jets(s_arr: FloatArray) -> tuple[FloatArray, FloatArray, FloatArray, FloatArray, FloatArray, FloatArray]:
         Js, Hs, D3s, D4s = _eval_map_jets(active_map, mesh, c_cv, ref_cell.edge_map(e_idx, s_arr), max_order=4)
+        assert Hs is not None and D3s is not None and D4s is not None
         gp1 = np.einsum("cqap,p->cqa", Js, tau_ref_vec)
         gp2 = np.einsum("cqapr,p,r->cqa", Hs, tau_ref_vec, tau_ref_vec)
         gp3 = np.einsum("cqaprs,p,r,s->cqa", D3s, tau_ref_vec, tau_ref_vec, tau_ref_vec)
@@ -1293,7 +1320,7 @@ def _populate_c2_curved_edge(
     nu_test = np.stack([gp1_mid[:, 0, 1], -gp1_mid[:, 0, 0]], axis=-1)
     nu_sign = np.where(np.sum(nu_test * n_glob, axis=-1) >= 0.0, 1.0, -1.0)[:, None, None]
 
-    def _rot_nu(vec: np.ndarray) -> np.ndarray:
+    def _rot_nu(vec: FloatArray) -> FloatArray:
         return nu_sign * np.stack([vec[..., 1], -vec[..., 0]], axis=-1)
 
     gp1_e, gp2_e, gp3_e, gp4_e, _, _ = _curve_jets(np.array([0.0, 1.0], dtype=np.float64))
@@ -1427,8 +1454,8 @@ def _populate_c2_curved_edge(
 
 
 def bernadou_curved_c2_M(
-    mesh, cell_indices: np.ndarray, geom_map=None, geo_degree: int = 5, ref_degree: int = 17
-) -> np.ndarray:
+    mesh: Mesh, cell_indices: IntArray, geom_map: GeometryMap | None = None, geo_degree: int = 5, ref_degree: int = 17
+) -> FloatArray:
     """Build exact Zenisek/Bernadou transition matrix M_K `(N_c, N_phys, N_ref)` for curved C2 triangles."""
     from fem.elements.c2_curved import _exact_1d_hermite_c2_mats
     from fem.transforms.geometry import AffineMap, BernadouCurvedMap
@@ -1437,9 +1464,10 @@ def bernadou_curved_c2_M(
         raise ValueError(f"Curved C2 geometry degree must be 5 or 7, got {geo_degree}.")
 
     ref_cell = mesh.ref_cell
+    assert ref_cell.edge_normals is not None
     c_idx = np.asarray(cell_indices, dtype=np.int64)
     n_c = len(c_idx)
-    active_map = geom_map if geom_map is not None else AffineMap()
+    active_map: GeometryMap = geom_map if geom_map is not None else AffineMap()
     if not getattr(active_map, "is_affine", False):
         if not isinstance(active_map, BernadouCurvedMap):
             raise ValueError(
@@ -1448,7 +1476,8 @@ def bernadou_curved_c2_M(
             )
         if active_map.mesh is not mesh:
             raise ValueError(
-                "BernadouCurvedMap was constructed for a different Mesh instance than the one passed to bernadou_curved_c2_M."
+                "BernadouCurvedMap was constructed for a different Mesh instance than "
+                "the one passed to bernadou_curved_c2_M."
             )
         if int(active_map.degree) != geo_degree:
             raise ValueError(
@@ -1467,6 +1496,7 @@ def bernadou_curved_c2_M(
 
     # Step A: 45 vertex C^4 rows using exact order-4 Faa di Bruno Taylor composition
     Jv, Hv, D3v, D4v = _eval_map_jets(active_map, mesh, c_idx, ref_cell.vertices, max_order=4)
+    assert Hv is not None and D3v is not None and D4v is not None
     Tv = _c4_vertex_pushforward_mats(Jv, Hv, D3v, D4v)
     for vi in range(3):
         M[:, 15 * vi : 15 * (vi + 1), 15 * vi : 15 * (vi + 1)] = np.swapaxes(Tv[:, vi], -1, -2)
@@ -1527,14 +1557,14 @@ def bernadou_curved_c2_M(
 
 
 def pushforward_scalar(
-    tab_values: np.ndarray,
-    tab_grads: np.ndarray | None,
-    tab_hess: np.ndarray | None,
-    geom,
-    M: np.ndarray | None = None,
+    tab_values: FloatArray,
+    tab_grads: FloatArray | None,
+    tab_hess: FloatArray | None,
+    geom: GeometryData,
+    M: FloatArray | None = None,
     is_affine: bool = True,
     pre_transformed: bool = False,
-) -> tuple[np.ndarray, np.ndarray | None, np.ndarray | None]:
+) -> tuple[FloatArray, FloatArray | None, FloatArray | None]:
     """Push forward scalar reference basis values, gradients, and Hessians to physical cells.
 
     Parameters
@@ -1587,14 +1617,14 @@ def pushforward_scalar(
 
 
 def pushforward_d3(
-    tab_d3: np.ndarray,
-    grad_phys: np.ndarray | None,
-    hess_phys: np.ndarray | None,
-    geom,
-    M: np.ndarray | None = None,
+    tab_d3: FloatArray,
+    grad_phys: FloatArray | None,
+    hess_phys: FloatArray | None,
+    geom: GeometryData,
+    M: FloatArray | None = None,
     is_affine: bool = True,
     pre_transformed: bool = False,
-) -> np.ndarray:
+) -> FloatArray:
     """Push forward 3rd-order reference derivatives `(N_q, N_ref, d, d, d)` to physical cells."""
     n_c = geom.phys_pts.shape[0]
     if is_affine:
@@ -1623,12 +1653,12 @@ def pushforward_d3(
     return np.einsum("cqpa,cqrb,cqsd,cqkprs->cqkabd", geom.J_inv, geom.J_inv, geom.J_inv, D3_corr, optimize=True)
 
 
-def covariant_piola(ref_vals: np.ndarray, geom) -> np.ndarray:
+def covariant_piola(ref_vals: FloatArray, geom: GeometryData) -> FloatArray:
     """Covariant Piola mapping u = J^{-T} u_hat for H(curl) elements (Nedelec)."""
     # J_inv[..., p, a] = dxi_p/dx_a = (J^{-1})_{pa} -> (J^{-T})_{ap} = J_inv[..., p, a]
     return np.einsum("cqpa,qip->cqia", geom.J_inv, ref_vals)
 
 
-def contravariant_piola(ref_vals: np.ndarray, geom) -> np.ndarray:
+def contravariant_piola(ref_vals: FloatArray, geom: GeometryData) -> FloatArray:
     """Contravariant Piola mapping u = (1 / det(J)) * J u_hat for H(div) elements (RT, BDM)."""
     return np.einsum("cqap,qip->cqia", geom.J, ref_vals) / geom.det_J[:, :, None, None]

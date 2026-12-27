@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from typing import TYPE_CHECKING, Any
+
 import numpy as np
 import sympy as sp
 from sympy import Rational as R
@@ -18,6 +20,11 @@ from fem.elements.base import (
 from fem.reference.cells import REFERENCE_TRIANGLE
 from fem.transforms.dof_transform import kirby_argyris_M, kirby_bell_M, kirby_hct_M, kirby_rhct_M
 
+if TYPE_CHECKING:
+    from fem.mesh.mesh import Mesh
+    from fem.transforms.geometry import GeometryMap
+    from fem.typing import ArrayLike, FloatArray, IntArray
+
 
 class ArgyrisP5(SympyPolynomialElement):
     """C1-conforming quintic Argyris triangle (21 DOFs)."""
@@ -31,13 +38,14 @@ class ArgyrisP5(SympyPolynomialElement):
     supported_curved_degrees = ()
     dof_layout = DofLayout(vertex_dofs=("u", "ux", "uy", "uxx", "uxy", "uyy"), edge_dofs=("dn",))
 
-    def _build_monomial_coeffs(self):
+    def _build_monomial_coeffs(self) -> tuple[list[tuple[int, int]], FloatArray]:
         exps = monomial_exponents_2d(5)
         verts = [(0, 0), (1, 0), (0, 1)]
         mids = [(R(1, 2), R(1, 2)), (0, R(1, 2)), (R(1, 2), 0)]
         n_hat = self.reference_cell.edge_normals
+        assert n_hat is not None
 
-        def eval_dofs(m, x, y):
+        def eval_dofs(m: Any, x: Any, y: Any) -> list[Any]:
             dx = m.diff(x)
             dy = m.diff(y)
             dxx = dx.diff(x)
@@ -56,7 +64,9 @@ class ArgyrisP5(SympyPolynomialElement):
         C = solve_vandermonde_2d(exps, eval_dofs)
         return exps, C
 
-    def transform_matrix(self, mesh, cell_indices: np.ndarray) -> np.ndarray:
+    def transform_matrix(
+        self, mesh: Mesh, cell_indices: IntArray, geometry_map: GeometryMap | None = None
+    ) -> FloatArray:
         return kirby_argyris_M(mesh, cell_indices)
 
 
@@ -72,16 +82,17 @@ class BellP5(SympyPolynomialElement):
     supported_curved_degrees = ()
     dof_layout = DofLayout(vertex_dofs=("u", "ux", "uy", "uxx", "uxy", "uyy"))
 
-    def _build_monomial_coeffs(self):
+    def _build_monomial_coeffs(self) -> tuple[list[tuple[int, int]], FloatArray]:
         exps = monomial_exponents_2d(5)
         verts = [(0, 0), (1, 0), (0, 1)]
         n_hat = self.reference_cell.edge_normals
+        assert n_hat is not None
         s = sp.Symbol("s")
         L4 = R(70) * s**4 - R(140) * s**3 + R(90) * s**2 - R(20) * s + R(1)
         # Edge parameterizations along v_a -> v_b:
         edge_subs = [lambda x, y: {x: 1 - s, y: s}, lambda x, y: {x: 0, y: s}, lambda x, y: {x: s, y: 0}]
 
-        def eval_dofs(m, x, y):
+        def eval_dofs(m: Any, x: Any, y: Any) -> list[Any]:
             dx = m.diff(x)
             dy = m.diff(y)
             dxx = dx.diff(x)
@@ -101,11 +112,13 @@ class BellP5(SympyPolynomialElement):
         C = solve_vandermonde_2d(exps, eval_dofs)
         return exps, C
 
-    def transform_matrix(self, mesh, cell_indices: np.ndarray) -> np.ndarray:
+    def transform_matrix(
+        self, mesh: Mesh, cell_indices: IntArray, geometry_map: GeometryMap | None = None
+    ) -> FloatArray:
         return kirby_bell_M(mesh, cell_indices)
 
 
-def _solve_hct_subtriangle_coeffs(reduced: bool = False):
+def _solve_hct_subtriangle_coeffs(reduced: bool = False) -> tuple[list[tuple[int, int]], FloatArray]:
     """Build exact (3, 12, 10) polynomial coefficient tensor for HCT / rHCT subtriangles.
 
     Subtriangles:
@@ -229,7 +242,7 @@ def _solve_hct_subtriangle_coeffs(reduced: bool = False):
     return exps, C_sub
 
 
-def _classify_subtriangles(pts: np.ndarray) -> np.ndarray:
+def _classify_subtriangles(pts: FloatArray) -> IntArray:
     """Assign each ref triangle point (N_q, 2) to subtriangle 0, 1, or 2."""
     x = pts[:, 0]
     y = pts[:, 1]
@@ -256,21 +269,21 @@ class _BaseHCT(FiniteElement):
 
     def __init__(self, reduced: bool) -> None:
         self._reduced = reduced
-        self._exps = None
-        self._C_sub = None
+        self._exps: list[tuple[int, int]] | None = None
+        self._C_sub: FloatArray | None = None
 
-    def _ensure_coeffs(self):
-        if self._C_sub is None:
+    def _ensure_coeffs(self) -> tuple[list[tuple[int, int]], FloatArray]:
+        if self._C_sub is None or self._exps is None:
             self._exps, self._C_sub = _solve_hct_subtriangle_coeffs(reduced=self._reduced)
         return self._exps, self._C_sub
 
-    def tabulate(self, ref_pts: np.ndarray, max_deriv: int = 1, subcell_ids: np.ndarray | None = None) -> Tabulation:
-        ref_pts = np.asarray(ref_pts, dtype=np.float64)
+    def tabulate(self, ref_pts: ArrayLike, max_deriv: int = 1, subcell_ids: IntArray | None = None) -> Tabulation:
+        pts = np.asarray(ref_pts, dtype=np.float64)
         exps, C_sub = self._ensure_coeffs()
         if subcell_ids is None:
-            subcell_ids = _classify_subtriangles(ref_pts)
+            subcell_ids = _classify_subtriangles(pts)
 
-        n_q = ref_pts.shape[0]
+        n_q = pts.shape[0]
         n_ref = 12
         values = np.zeros((n_q, n_ref), dtype=np.float64)
         grads = np.zeros((n_q, n_ref, 2), dtype=np.float64) if max_deriv >= 1 else None
@@ -280,11 +293,11 @@ class _BaseHCT(FiniteElement):
             mask = subcell_ids == sid
             if not np.any(mask):
                 continue
-            tab_s = _eval_monomial_basis_2d(ref_pts[mask], exps, C_sub[sid], max_deriv)
+            tab_s = _eval_monomial_basis_2d(pts[mask], exps, C_sub[sid], max_deriv)
             values[mask] = tab_s.values
-            if grads is not None:
+            if grads is not None and tab_s.grads is not None:
                 grads[mask] = tab_s.grads
-            if hess is not None:
+            if hess is not None and tab_s.hess is not None:
                 hess[mask] = tab_s.hess
 
         return Tabulation(values=values, grads=grads, hess=hess)
@@ -301,7 +314,9 @@ class HCTMacroCubic(_BaseHCT):
     def __init__(self) -> None:
         super().__init__(reduced=False)
 
-    def transform_matrix(self, mesh, cell_indices: np.ndarray) -> np.ndarray:
+    def transform_matrix(
+        self, mesh: Mesh, cell_indices: IntArray, geometry_map: GeometryMap | None = None
+    ) -> FloatArray:
         return kirby_hct_M(mesh, cell_indices)
 
 
@@ -316,5 +331,7 @@ class ReducedHCTMacroCubic(_BaseHCT):
     def __init__(self) -> None:
         super().__init__(reduced=True)
 
-    def transform_matrix(self, mesh, cell_indices: np.ndarray) -> np.ndarray:
+    def transform_matrix(
+        self, mesh: Mesh, cell_indices: IntArray, geometry_map: GeometryMap | None = None
+    ) -> FloatArray:
         return kirby_rhct_M(mesh, cell_indices)

@@ -10,8 +10,9 @@ natural handling of rough (discontinuous L2 or Dirac-delta) boundary data.
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import dataclass
-from typing import Any, Sequence
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
 from scipy.linalg import lu_factor, lu_solve
@@ -31,17 +32,27 @@ from fem.bc.conditions import (
 )
 from fem.forms.bilinear import BiharmonicForm, MassForm, PoissonForm
 from fem.forms.boundary import iter_boundary_facets
-from fem.forms.linear import (
-    LinearForm,
-    PointSourceLinearForm,
-    ScalarOrFn,
-    SourceLinearForm,
-    assemble_boundary_delta,
-    eval_scalar_field,
-)
+from fem.forms.linear import LinearForm, PointSourceLinearForm, assemble_boundary_delta, eval_scalar_field
 from fem.reference.quadrature import gauss_legendre_1d, get_quadrature, recommended_quad_order, validate_quad_order
 from fem.solvers.linear import precondition_system, solve_linear
 from fem.transforms.geometry import AffineMap
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
+    from typing import Literal, NoReturn
+
+    from fem.elements.base import FiniteElement
+    from fem.space.function_space import FunctionSpace
+    from fem.typing import (
+        BoolArray,
+        FloatArray,
+        IntArray,
+        PreconditionerKind,
+        RefineStepsSpec,
+        ScalarOrFn,
+        SolverBackend,
+        TestNormKind,
+    )
 
 
 @dataclass
@@ -62,11 +73,11 @@ class UltraWeakResult:
         Auxiliary Riesz representer ``e_phi`` in ``test_space`` (populated by ``UltraWeakBiharmonicForm``).
     """
 
-    u: np.ndarray
+    u: FloatArray
     residual_norm: float
-    error_rep: np.ndarray
-    w: np.ndarray | None = None
-    w_error_rep: np.ndarray | None = None
+    error_rep: FloatArray
+    w: FloatArray | None = None
+    w_error_rep: FloatArray | None = None
 
 
 # ---------------------------------------------------------------------------
@@ -74,11 +85,12 @@ class UltraWeakResult:
 # ---------------------------------------------------------------------------
 
 
-def _validate_ultra_weak_spaces(trial_space, test_space, context: str) -> None:
+def _validate_ultra_weak_spaces(trial_space: FunctionSpace, test_space: FunctionSpace, context: str) -> None:
     """Validate 2D dimension, scalar trial space, and conforming H2 test space (supports non-matching meshes)."""
     if trial_space.mesh.dim != 2 or test_space.mesh.dim != 2:
         raise ValueError(
-            f"{context} currently requires 2D meshes, got trial dim={trial_space.mesh.dim}, test dim={test_space.mesh.dim}."
+            f"{context} currently requires 2D meshes, got trial dim={trial_space.mesh.dim}, "
+            f"test dim={test_space.mesh.dim}."
         )
     if trial_space.element.value_shape != ():
         raise ValueError(
@@ -125,7 +137,8 @@ def _validate_coupling_matrix(B: csc_matrix, context: str, trial_name: str, test
             f"{context}: coupling matrix B between trial '{trial_name}' ({n_cols} DOFs) and "
             f"constrained test '{test_name}' ({n_rows} free DOFs) is structurally rank-deficient: "
             f"only {n_active_rows} nonzero test rows for {n_cols} trial DOFs "
-            f"(for example, reduced elements like 'rHCT' have zero-mean Laplacian on vertex-value DOFs against 'DG_P0'). "
+            "(for example, reduced elements like 'rHCT' have zero-mean Laplacian on vertex-value DOFs "
+            "against 'DG_P0'). "
             f"Use a richer conforming H2 test element (e.g. 'HCT', 'Argyris', 'Bell', 'BSQ5', 'Zenisek') "
             f"or a lower-dimensional trial space (e.g. 'P1')."
         )
@@ -133,19 +146,19 @@ def _validate_coupling_matrix(B: csc_matrix, context: str, trial_name: str, test
 
 def _solve_saddle_system(
     K: csc_matrix,
-    rhs: np.ndarray,
+    rhs: FloatArray,
     B_r: csc_matrix,
     n_tf: int,
     *,
     context: str,
     trial_name: str,
     test_name: str,
-    backend: str = "auto",
-    preconditioner: str | None = "auto",
-    refine_steps: int | str = "auto",
+    backend: SolverBackend | str = "auto",
+    preconditioner: PreconditionerKind | str | None = "auto",
+    refine_steps: RefineStepsSpec = "auto",
     check_stability: bool = True,
     stability_tol: float = 1e-8,
-) -> np.ndarray:
+) -> FloatArray:
     """Solve saddle-point system `K sol = rhs`, reusing the factorization for an O(nnz) inf-sup rank probe."""
     if not check_stability:
         return solve_linear(K, rhs, backend=backend, preconditioner=preconditioner, refine_steps=refine_steps)
@@ -176,7 +189,7 @@ def _solve_saddle_system(
     b_norm = float(np.linalg.norm(b_work))
     a_inf = float(np.max(np.abs(A_work.data))) if A_work.nnz > 0 else 0.0
 
-    def _refine_one(y0: np.ndarray, solve_fn) -> np.ndarray:
+    def _refine_one(y0: FloatArray, solve_fn: Callable[[FloatArray], FloatArray]) -> FloatArray:
         if max_refine <= 0 or b_norm == 0.0:
             return y0
         y_cur = y0
@@ -200,7 +213,7 @@ def _solve_saddle_system(
                 break
         return y_cur
 
-    def _raise_singular(detail: str) -> None:
+    def _raise_singular(detail: str) -> NoReturn:
         raise ValueError(
             f"{context}: saddle-point system is singular or inf-sup rank-deficient for trial '{trial_name}' "
             f"({n_tr} DOFs) and test '{test_name}' ({n_tf} free DOFs) ({detail}). "
@@ -313,7 +326,7 @@ def _solve_saddle_system(
     return sol
 
 
-def _cell_dofs_for_subset(space, cell_ids: np.ndarray) -> np.ndarray:
+def _cell_dofs_for_subset(space: FunctionSpace, cell_ids: IntArray) -> IntArray:
     """Extract `(len(cell_ids), n_loc)` DOF array for uniform `space` (raises if mixed with varying sizes)."""
     if space.cell_dofs is not None:
         return space.cell_dofs[cell_ids]
@@ -325,7 +338,12 @@ def _cell_dofs_for_subset(space, cell_ids: np.ndarray) -> np.ndarray:
 
 
 def _assemble_cross_laplacian_and_mass(
-    test_space, trial_space, *, quad_order: int | None = None, need_mass: bool = False, mass_coeff: ScalarOrFn = 1.0
+    test_space: FunctionSpace,
+    trial_space: FunctionSpace,
+    *,
+    quad_order: int | None = None,
+    need_mass: bool = False,
+    mass_coeff: ScalarOrFn = 1.0,
 ) -> tuple[csc_matrix, csc_matrix | None]:
     """Assemble `B_{ij} = int (-Delta psi_i) phi_j dx` and optional `M_{ij} = int c(x) psi_i phi_j dx`."""
     if trial_space.mesh is not test_space.mesh:
@@ -352,6 +370,7 @@ def _assemble_cross_laplacian_and_mass(
 
         # Resolve trial element on this cell subset (supports both uniform and mixed curved trial spaces)
         if not trial_space.is_mixed:
+            assert trial_space.cell_dofs is not None
             sub_pairs = [
                 (
                     cids,
@@ -412,6 +431,7 @@ def _assemble_cross_laplacian_and_mass(
                 tab_u, geom_u, mesh, sub_cids, is_affine=u_is_affine, geometry_map=trial_space.geometry_map
             )
 
+            assert bas_v.hess is not None
             lap_v = bas_v.hess[..., 0, 0] + bas_v.hess[..., 1, 1]
             w_det = geom_v.abs_det_J * qrule.weights[None, :]
             B_el = np.einsum("cqi,cqj,cq->cij", -lap_v, bas_u.values, w_det)
@@ -445,7 +465,7 @@ def _assemble_cross_laplacian_and_mass(
     return B_mat, M_mat
 
 
-def _assemble_mass_laplacian_cross(test_space, quad_order: int | None = None) -> csc_matrix:
+def _assemble_mass_laplacian_cross(test_space: FunctionSpace, quad_order: int | None = None) -> csc_matrix:
     """Assemble `G_ml[i, j] = int_Omega psi_i * (Delta psi_j) dx` on `test_space`."""
     mesh = test_space.mesh
     aff = AffineMap()
@@ -470,6 +490,7 @@ def _assemble_mass_laplacian_cross(test_space, quad_order: int | None = None) ->
         )
         tab = el.tabulate(qrule.points, max_deriv=2, subcell_ids=qrule.subcell_ids)
         bas = el.pushforward(tab, geom, mesh, cids, is_affine=grp.is_affine, geometry_map=test_space.geometry_map)
+        assert bas.hess is not None
         lap = bas.hess[..., 0, 0] + bas.hess[..., 1, 1]
         w_det = geom.abs_det_J * qrule.weights[None, :]
         K_el = np.einsum("cqi,cqj,cq->cij", bas.values, lap, w_det)
@@ -486,9 +507,9 @@ def _assemble_mass_laplacian_cross(test_space, quad_order: int | None = None) ->
 
 
 def _assemble_linear_forms_into(
-    test_space,
+    test_space: FunctionSpace,
     linear_forms: LinearForm | Sequence[LinearForm] | None,
-    target: np.ndarray,
+    target: FloatArray,
     *,
     quad_order: int | None = None,
     context: str = "UltraWeak",
@@ -498,7 +519,7 @@ def _assemble_linear_forms_into(
         return
     if isinstance(linear_forms, LinearForm):
         forms: list[LinearForm] = [linear_forms]
-    elif isinstance(linear_forms, (list, tuple)):
+    elif isinstance(linear_forms, Sequence) and not isinstance(linear_forms, (str, bytes)):
         forms = list(linear_forms)
     else:
         raise TypeError(
@@ -520,7 +541,7 @@ def _flatten_bcs(bc: BoundaryCondition | Sequence[BoundaryCondition] | None, con
         for sub in (*bc.strong_bcs, *bc.weak_bcs, *bc.saddle_bcs, *bc.periodic_bcs):
             out.extend(_flatten_bcs(sub, context))
         return out
-    if isinstance(bc, (list, tuple)):
+    if isinstance(bc, Sequence) and not isinstance(bc, (str, bytes)):
         out = []
         for item in bc:
             out.extend(_flatten_bcs(item, context))
@@ -602,10 +623,10 @@ def _extract_neumann_terms(bc: NeumannBC) -> list[ScalarOrFn | PointSourceLinear
 
 
 def _assemble_boundary_grad_dot_n_load(
-    test_space,
-    target: np.ndarray,
+    test_space: FunctionSpace,
+    target: FloatArray,
     u_val: ScalarOrFn,
-    grad_val,
+    grad_val: Callable[..., tuple[FloatArray, FloatArray] | FloatArray] | None,
     tag: str,
     *,
     sign: float = 1.0,
@@ -622,8 +643,8 @@ def _assemble_boundary_grad_dot_n_load(
 
 
 def _assemble_boundary_normal_deriv_load(
-    test_space,
-    target: np.ndarray,
+    test_space: FunctionSpace,
+    target: FloatArray,
     data: ScalarOrFn | PointSourceLinearForm,
     tag: str,
     *,
@@ -663,6 +684,7 @@ def _assemble_boundary_normal_deriv_load(
                 bas = el.pushforward(
                     tab, geom, mesh, c_arr, is_affine=grp.is_affine, geometry_map=test_space.geometry_map
                 )
+                assert bas.grads is not None
                 dn_vals = bas.grads[0, 0] @ n_out
                 np.add.at(target, grp.cell_dofs[loc], scale * dn_vals)
         return
@@ -670,6 +692,7 @@ def _assemble_boundary_normal_deriv_load(
     if not callable(data) and float(data) == 0.0:
         return
     for batch in iter_boundary_facets(test_space, tag=tag, max_deriv=1, quad_order=quad_order):
+        assert batch.basis.grads is not None
         dnb = np.einsum("cqia,cqa->cqi", batch.basis.grads, batch.normals)
         g_vals = eval_scalar_field(data, batch.geom.phys_pts)
         loc_v = sign * np.einsum("cq,cqi,cq->ci", g_vals, dnb, batch.weights_dS)
@@ -677,8 +700,8 @@ def _assemble_boundary_normal_deriv_load(
 
 
 def _assemble_boundary_value_load(
-    test_space,
-    target: np.ndarray,
+    test_space: FunctionSpace,
+    target: FloatArray,
     data: ScalarOrFn | PointSourceLinearForm,
     tag: str,
     *,
@@ -710,9 +733,7 @@ def _assemble_boundary_value_load(
         np.add.at(target, batch.cell_dofs.ravel(), loc_v.ravel())
 
 
-def _build_restriction_operator(
-    n_dofs: int, Q: csc_matrix | None, bc_dofs: np.ndarray
-) -> tuple[csc_matrix, np.ndarray]:
+def _build_restriction_operator(n_dofs: int, Q: csc_matrix | None, bc_dofs: IntArray) -> tuple[csc_matrix, IntArray]:
     """Build orthogonal restriction `P_free` mapping full test DOFs -> free test subspace (`P_free @ P_free.T = I`)."""
     bc_mask = np.zeros(n_dofs, dtype=bool)
     if len(bc_dofs) > 0:
@@ -732,7 +753,7 @@ def _build_restriction_operator(
 
 
 def _assemble_neumann_coupling_and_gram(
-    test_space, trial_space, neu_mask: np.ndarray, *, quad_order: int | None = None
+    test_space: FunctionSpace, trial_space: FunctionSpace, neu_mask: BoolArray, *, quad_order: int | None = None
 ) -> tuple[csc_matrix, csc_matrix]:
     """Assemble consistent Neumann boundary coupling `B_neu` and adjoint normal-slope Gram `G_neu`.
 
@@ -837,7 +858,7 @@ def _assemble_neumann_coupling_and_gram(
                 w1d = q1d.weights
                 ps12_len = None
 
-            def _subcell_ids(el, le_i: int) -> np.ndarray | None:
+            def _subcell_ids(el: FiniteElement, le_i: int) -> IntArray | None:
                 if el.macro_mode == "tri_ps12":
                     assert ps12_len is not None
                     s0, s1 = ps12_edge_subs[le_i]
@@ -897,6 +918,7 @@ def _assemble_neumann_coupling_and_gram(
                 )
 
                 w_ds = ds_det * w1d[None, :]
+                assert bas_v.grads is not None
                 dnb = np.einsum("eqia,eqa->eqi", bas_v.grads, n_sub)
                 B_loc = np.einsum("eqi,eqj,eq->eij", dnb, bas_u.values, w_ds)
                 G_loc = np.einsum("eqi,eqj,eq,e->eij", dnb, dnb, w_ds, 1.0 / h_all[mask])
@@ -958,7 +980,9 @@ class UltraWeakPoissonForm:
     a-posteriori dual residual error indicator.
     """
 
-    def __init__(self, *, test_norm: str = "adjoint", reg: float = 0.0, corner_angle_deg: float = 15.0) -> None:
+    def __init__(
+        self, *, test_norm: TestNormKind | str = "adjoint", reg: float = 0.0, corner_angle_deg: float = 15.0
+    ) -> None:
         if test_norm not in ("adjoint", "h2"):
             raise ValueError(f"Unknown test_norm '{test_norm}'. Use 'adjoint' or 'h2'.")
         if float(reg) < 0.0:
@@ -968,7 +992,10 @@ class UltraWeakPoissonForm:
         self.corner_angle_deg = float(corner_angle_deg)
 
     def _parse_poisson_bcs(
-        self, trial_space, test_space, bc: BoundaryCondition | Sequence[BoundaryCondition] | None
+        self,
+        trial_space: FunctionSpace,
+        test_space: FunctionSpace,
+        bc: BoundaryCondition | Sequence[BoundaryCondition] | None,
     ) -> tuple[
         list[tuple[str, list[ScalarOrFn | PointSourceLinearForm], float]],
         list[tuple[str, list[ScalarOrFn | PointSourceLinearForm]]],
@@ -1013,11 +1040,11 @@ class UltraWeakPoissonForm:
         return d_specs, n_specs
 
     def _build_test_subspace(
-        self, test_space, d_specs: list[tuple[str, list[ScalarOrFn | PointSourceLinearForm], float]]
-    ) -> tuple[csc_matrix, np.ndarray]:
+        self, test_space: FunctionSpace, d_specs: list[tuple[str, list[ScalarOrFn | PointSourceLinearForm], float]]
+    ) -> tuple[csc_matrix, IntArray]:
         """Build orthogonal restriction `P_free` for `V_test_0 = {v in V_test : v|_{Gamma_D} = 0}`."""
         scalars: dict[int, float] = {}
-        blocks: dict[tuple[int, ...], list[tuple[np.ndarray, float]]] = {}
+        blocks: dict[tuple[int, ...], list[tuple[FloatArray, float]]] = {}
 
         seen_d: set[str] = set()
         for tag, _, c_ang in d_specs:
@@ -1035,13 +1062,13 @@ class UltraWeakPoissonForm:
 
     def assemble(
         self,
-        trial_space,
-        test_space,
+        trial_space: FunctionSpace,
+        test_space: FunctionSpace,
         linear_forms: LinearForm | Sequence[LinearForm] | None = None,
         *,
         bc: BoundaryCondition | Sequence[BoundaryCondition] | None = None,
         quad_order: int | None = None,
-    ) -> tuple[csc_matrix, np.ndarray, dict[str, Any]]:
+    ) -> tuple[csc_matrix, FloatArray, dict[str, Any]]:
         """Assemble the symmetric saddle-point ultra-weak Poisson system `(K, rhs, info)`."""
         _validate_ultra_weak_spaces(trial_space, test_space, "UltraWeakPoissonForm")
         if quad_order is not None:
@@ -1054,7 +1081,8 @@ class UltraWeakPoissonForm:
             raise ValueError(
                 f"UltraWeakPoissonForm requires dim(V_test_0) >= dim(U_trial) for stability, "
                 f"got {n_test_free} free test DOFs < {trial_space.n_dofs} trial DOFs. "
-                "Use a richer conforming H2 test element (e.g. 'Argyris', 'BSQ5', 'Zenisek') or lower-degree trial space."
+                "Use a richer conforming H2 test element (e.g. 'Argyris', 'BSQ5', 'Zenisek') or "
+                "lower-degree trial space."
             )
 
         # Assemble test Gram matrix G on full test_space
@@ -1118,7 +1146,7 @@ class UltraWeakPoissonForm:
         return K, rhs, info
 
     @staticmethod
-    def extract(sol: np.ndarray, trial_space) -> np.ndarray:
+    def extract(sol: FloatArray, trial_space: FunctionSpace) -> FloatArray:
         """Extract the primal trial DOF vector `u_h` from a saddle-point solution `sol = solve_linear(K, rhs)`."""
         sol_arr = np.asarray(sol, dtype=np.float64)
         if sol_arr.shape[0] < trial_space.n_dofs:
@@ -1129,15 +1157,15 @@ class UltraWeakPoissonForm:
 
     def solve(
         self,
-        trial_space,
-        test_space,
+        trial_space: FunctionSpace,
+        test_space: FunctionSpace,
         linear_forms: LinearForm | Sequence[LinearForm] | None = None,
         *,
         bc: BoundaryCondition | Sequence[BoundaryCondition] | None = None,
         quad_order: int | None = None,
-        backend: str = "auto",
-        preconditioner: str | None = "auto",
-        refine_steps: int | str = "auto",
+        backend: SolverBackend | str = "auto",
+        preconditioner: PreconditionerKind | str | None = "auto",
+        refine_steps: RefineStepsSpec = "auto",
         check_stability: bool = True,
         stability_tol: float = 1e-8,
     ) -> UltraWeakResult:
@@ -1189,7 +1217,13 @@ class UltraWeakBiharmonicForm:
     ``assemble_system((U, V), ...)``, ``assemble(...)``, or ``solve(...)``.
     """
 
-    def __init__(self, *, bc_type: str = "auto", reg: float = 0.0, corner_angle_deg: float = 15.0) -> None:
+    def __init__(
+        self,
+        *,
+        bc_type: Literal["auto", "clamped", "navier"] | str = "auto",
+        reg: float = 0.0,
+        corner_angle_deg: float = 15.0,
+    ) -> None:
         if bc_type not in ("auto", "clamped", "navier"):
             raise ValueError(
                 f"Unknown UltraWeakBiharmonicForm bc_type '{bc_type}'. Use 'auto', 'clamped', or 'navier'."
@@ -1201,7 +1235,11 @@ class UltraWeakBiharmonicForm:
         self.corner_angle_deg = float(corner_angle_deg)
 
     def _parse_biharmonic_bcs(
-        self, trial_space, w_space, test_space, bc: BoundaryCondition | Sequence[BoundaryCondition] | None
+        self,
+        trial_space: FunctionSpace,
+        w_space: FunctionSpace,
+        test_space: FunctionSpace,
+        bc: BoundaryCondition | Sequence[BoundaryCondition] | None,
     ) -> tuple[str, list[ClampedBC], list[SimplySupportedBC], list[BendingMomentBC]]:
         """Validate external plate BCs and resolve effective `bc_type` (`'clamped'` or `'navier'`)."""
         mesh = test_space.mesh
@@ -1257,14 +1295,14 @@ class UltraWeakBiharmonicForm:
 
     def assemble(
         self,
-        trial_space,
-        test_space,
+        trial_space: FunctionSpace,
+        test_space: FunctionSpace,
         linear_forms: LinearForm | Sequence[LinearForm] | None = None,
         *,
         bc: BoundaryCondition | Sequence[BoundaryCondition] | None = None,
-        w_trial_space=None,
+        w_trial_space: FunctionSpace | None = None,
         quad_order: int | None = None,
-    ) -> tuple[csc_matrix, np.ndarray, dict[str, Any]]:
+    ) -> tuple[csc_matrix, FloatArray, dict[str, Any]]:
         """Assemble the symmetric saddle-point ultra-weak Biharmonic system `(K, rhs, info)`."""
         w_space = trial_space if w_trial_space is None else w_trial_space
         _validate_ultra_weak_spaces(trial_space, test_space, "UltraWeakBiharmonicForm")
@@ -1415,7 +1453,9 @@ class UltraWeakBiharmonicForm:
         return K, rhs, info
 
     @staticmethod
-    def extract(sol: np.ndarray, trial_space, w_trial_space=None) -> tuple[np.ndarray, np.ndarray]:
+    def extract(
+        sol: FloatArray, trial_space: FunctionSpace, w_trial_space: FunctionSpace | None = None
+    ) -> tuple[FloatArray, FloatArray]:
         """Extract `(u_h, w_h)` from a saddle-point solution `sol = solve_linear(K, rhs)`."""
         w_space = trial_space if w_trial_space is None else w_trial_space
         n_u = trial_space.n_dofs
@@ -1428,20 +1468,20 @@ class UltraWeakBiharmonicForm:
 
     def solve(
         self,
-        trial_space,
-        test_space,
+        trial_space: FunctionSpace,
+        test_space: FunctionSpace,
         linear_forms: LinearForm | Sequence[LinearForm] | None = None,
         *,
         bc: BoundaryCondition | Sequence[BoundaryCondition] | None = None,
-        w_trial_space=None,
+        w_trial_space: FunctionSpace | None = None,
         quad_order: int | None = None,
-        backend: str = "auto",
-        preconditioner: str | None = "auto",
-        refine_steps: int | str = "auto",
+        backend: SolverBackend | str = "auto",
+        preconditioner: PreconditionerKind | str | None = "auto",
+        refine_steps: RefineStepsSpec = "auto",
         check_stability: bool = True,
         stability_tol: float = 1e-8,
     ) -> UltraWeakResult:
-        """Assemble and solve the ultra-weak Biharmonic system, returning `(u, w=-Delta u, residual_norm, error_rep)`."""
+        """Assemble and solve the ultra-weak Biharmonic system, returning `(u, w=-Delta u, residual_norm, ...)`."""
         w_space = trial_space if w_trial_space is None else w_trial_space
         K, rhs, info = self.assemble(
             trial_space,

@@ -1,5 +1,6 @@
 """Unified Finite Element Method package."""
 
+from fem import typing as typing
 from fem.assembly import assemble_matrix, assemble_system, assemble_vector
 from fem.bc import (
     AbsorbingBC,
@@ -103,8 +104,18 @@ from fem.transforms import (
     IsoparametricMap,
     ParametricBoundary,
 )
+from fem.typing import ArrayLike, BoolArray, CoeffOrTensor, ElementInfo, FloatArray, IntArray, ScalarOrFn, VectorCoeff
 
 __all__ = [
+    "typing",
+    "ArrayLike",
+    "FloatArray",
+    "IntArray",
+    "BoolArray",
+    "ScalarOrFn",
+    "CoeffOrTensor",
+    "VectorCoeff",
+    "ElementInfo",
     "GMSH_MAX_ORDER",
     "Mesh",
     "structured_rectangle_tri",

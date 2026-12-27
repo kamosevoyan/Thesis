@@ -5,26 +5,32 @@ from __future__ import annotations
 import math
 import warnings
 from abc import ABC, abstractmethod
+from collections.abc import Mapping
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Callable
+from typing import TYPE_CHECKING
 
 import numpy as np
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+
+    from fem.elements.base import FiniteElement
+    from fem.mesh.mesh import Mesh
     from fem.transforms.curves import BoundaryCurve
+    from fem.typing import ArrayLike, BoolArray, FloatArray, IntArray
 
 
 @dataclass
 class GeometryData:
     """Evaluated physical coordinates and Jacobian quantities at quadrature points."""
 
-    phys_pts: np.ndarray  # (N_cells, N_q, dim)
-    J: np.ndarray  # (N_cells, N_q, dim, dim)  J[..., a, b] = dx_a / dxi_b
-    J_inv: np.ndarray  # (N_cells, N_q, dim, dim)  J_inv[..., p, a] = dxi_p / dx_a
-    det_J: np.ndarray  # (N_cells, N_q)
-    abs_det_J: np.ndarray  # (N_cells, N_q)
-    H_F: np.ndarray | None = None  # (N_cells, N_q, dim, dim, dim)  H_F[..., a, p, r] = d^2 F_a / (dxi_p dxi_r)
-    D3_F: np.ndarray | None = None  # (N_cells, N_q, dim, dim, dim, dim)  d^3 F_a / (dxi_p dxi_r dxi_s)
+    phys_pts: FloatArray  # (N_cells, N_q, dim)
+    J: FloatArray  # (N_cells, N_q, dim, dim)  J[..., a, b] = dx_a / dxi_b
+    J_inv: FloatArray  # (N_cells, N_q, dim, dim)  J_inv[..., p, a] = dxi_p / dx_a
+    det_J: FloatArray  # (N_cells, N_q)
+    abs_det_J: FloatArray  # (N_cells, N_q)
+    H_F: FloatArray | None = None  # (N_cells, N_q, dim, dim, dim)  H_F[..., a, p, r] = d^2 F_a / (dxi_p dxi_r)
+    D3_F: FloatArray | None = None  # (N_cells, N_q, dim, dim, dim, dim)  d^3 F_a / (dxi_p dxi_r dxi_s)
 
 
 class GeometryMap(ABC):
@@ -36,9 +42,9 @@ class GeometryMap(ABC):
     @abstractmethod
     def evaluate(
         self,
-        mesh,
-        ref_pts: np.ndarray,
-        cell_indices: np.ndarray | None = None,
+        mesh: Mesh,
+        ref_pts: ArrayLike,
+        cell_indices: IntArray | None = None,
         compute_hess: bool = False,
         compute_d3: bool = False,
     ) -> GeometryData:
@@ -53,23 +59,23 @@ class AffineMap(GeometryMap):
 
     def evaluate(
         self,
-        mesh,
-        ref_pts: np.ndarray,
-        cell_indices: np.ndarray | None = None,
+        mesh: Mesh,
+        ref_pts: ArrayLike,
+        cell_indices: IntArray | None = None,
         compute_hess: bool = False,
         compute_d3: bool = False,
     ) -> GeometryData:
-        ref_pts = np.asarray(ref_pts, dtype=np.float64)
+        pts = np.asarray(ref_pts, dtype=np.float64)
         cells = mesh.cells if cell_indices is None else mesh.cells[cell_indices]
         X = mesh.points[cells]  # (N_c, dim+1, dim)
         n_c = X.shape[0]
-        n_q = ref_pts.shape[0]
+        n_q = pts.shape[0]
         dim = mesh.dim
 
         # x = x0 + sum_b (x_{b+1} - x0) * xi_b
         # Shape functions: [1 - sum(xi), xi_0, ..., xi_{dim-1}]
-        l0 = 1.0 - np.sum(ref_pts, axis=1, keepdims=True)
-        N = np.concatenate([l0, ref_pts], axis=1)  # (N_q, dim+1)
+        l0 = 1.0 - np.sum(pts, axis=1, keepdims=True)
+        N = np.concatenate([l0, pts], axis=1)  # (N_q, dim+1)
         phys_pts = np.einsum("qi,cid->cqd", N, X)
 
         # Constant Jacobian per cell: column b of J is (X[:, b+1, :] - X[:, 0, :])
@@ -88,9 +94,9 @@ class AffineMap(GeometryMap):
 
 
 class IsoparametricMap(GeometryMap):
-    """Unified arbitrary-order isoparametric mapping using any continuous scalar Lagrange element (`P{n}`, `Q{n}`, `P{n}_3D`)."""
+    """Unified arbitrary-order isoparametric map for continuous scalar Lagrange elements (`P{n}`, `Q{n}`, `P{n}_3D`)."""
 
-    def __init__(self, geo_element, use_geo_cells: bool | None = None) -> None:
+    def __init__(self, geo_element: FiniteElement | str, use_geo_cells: bool | None = None) -> None:
         if isinstance(geo_element, str):
             from fem.elements.registry import create_element
 
@@ -104,7 +110,8 @@ class IsoparametricMap(GeometryMap):
         layout = getattr(geo_element, "dof_layout", None)
         if layout is not None and layout.discontinuous:
             raise ValueError(
-                f"IsoparametricMap requires a continuous scalar Lagrange element, got discontinuous '{geo_element.name}'."
+                "IsoparametricMap requires a continuous scalar Lagrange element, "
+                f"got discontinuous '{geo_element.name}'."
             )
         if getattr(geo_element, "value_shape", ()) != ():
             raise ValueError(
@@ -116,12 +123,13 @@ class IsoparametricMap(GeometryMap):
                 f"IsoparametricMap(geo_element='{geo_element.name}', use_geo_cells=False) uses linear vertex "
                 f"connectivity `mesh.cells` and requires a degree-1 geometry element, got degree={int(deg)}."
             )
-        self.geo_element = geo_element
+        self.geo_element: FiniteElement = geo_element
         self.use_geo_cells = use_gc
         self.is_affine = False
+        self.degree = int(deg)
 
     @classmethod
-    def for_mesh(cls, mesh) -> IsoparametricMap:
+    def for_mesh(cls, mesh: Mesh) -> IsoparametricMap:
         """Build the matching IsoparametricMap for `mesh` (`triangle`, `quad`, or `tetra`, order 1..10+)."""
         from fem.elements.lagrange import LagrangeQuad, LagrangeTetra, LagrangeTriangle
 
@@ -135,11 +143,7 @@ class IsoparametricMap(GeometryMap):
             return cls(LagrangeTetra(order), use_geo_cells=has_high)
         raise ValueError(f"IsoparametricMap.for_mesh unsupported for cell_type '{mesh.cell_type}'.")
 
-    @property
-    def degree(self) -> int:
-        return int(self.geo_element.degree)
-
-    def validate_mesh(self, mesh) -> None:
+    def validate_mesh(self, mesh: Mesh) -> None:
         """Verify cell type, high-order `mesh.geo_cells`, and polynomial degree consistency."""
         expected_cell = self.geo_element.reference_cell.name
         if mesh.cell_type != expected_cell:
@@ -167,15 +171,16 @@ class IsoparametricMap(GeometryMap):
 
     def evaluate(
         self,
-        mesh,
-        ref_pts: np.ndarray,
-        cell_indices: np.ndarray | None = None,
+        mesh: Mesh,
+        ref_pts: ArrayLike,
+        cell_indices: IntArray | None = None,
         compute_hess: bool = False,
         compute_d3: bool = False,
     ) -> GeometryData:
-        ref_pts = np.asarray(ref_pts, dtype=np.float64)
+        pts = np.asarray(ref_pts, dtype=np.float64)
         self.validate_mesh(mesh)
         if self.use_geo_cells:
+            assert mesh.geo_cells is not None
             cells = mesh.geo_cells if cell_indices is None else mesh.geo_cells[cell_indices]
         else:
             cells = mesh.cells if cell_indices is None else mesh.cells[cell_indices]
@@ -186,9 +191,10 @@ class IsoparametricMap(GeometryMap):
             if (compute_d3 and self.geo_element.max_supported_deriv >= 3)
             else (2 if (compute_hess or compute_d3) else 1)
         )
-        tab = self.geo_element.tabulate(ref_pts, max_deriv=max_d)
+        tab = self.geo_element.tabulate(pts, max_deriv=max_d)
         N = tab.values  # (N_q, n_geo)
         dN = tab.grads  # (N_q, n_geo, dim)
+        assert dN is not None
 
         phys_pts = np.einsum("qi,cid->cqd", N, X)
         # J[c, q, a, b] = sum_i X[c, i, a] * dN[q, i, b]
@@ -205,7 +211,7 @@ class IsoparametricMap(GeometryMap):
         return GeometryData(phys_pts=phys_pts, J=J, J_inv=J_inv, det_J=det_J, abs_det_J=abs_det_J, H_F=H_F, D3_F=D3_F)
 
 
-def quad_diagonal_intersections(points: np.ndarray, cells: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+def quad_diagonal_intersections(points: FloatArray, cells: IntArray) -> tuple[FloatArray, FloatArray, FloatArray]:
     """Compute diagonal intersections O = (1-alpha)*v0 + alpha*v2 = (1-beta)*v1 + beta*v3 for convex quads."""
     X = points[cells]  # (N_c, 4, 2)
     v0, v1, v2, v3 = X[:, 0], X[:, 1], X[:, 2], X[:, 3]
@@ -219,11 +225,11 @@ def quad_diagonal_intersections(points: np.ndarray, cells: np.ndarray) -> tuple[
     beta = (d01[:, 0] * d02[:, 1] - d01[:, 1] * d02[:, 0]) / det
     if np.any(alpha <= 1e-10) or np.any(alpha >= 1.0 - 1e-10) or np.any(beta <= 1e-10) or np.any(beta >= 1.0 - 1e-10):
         raise ValueError("FVSQuad requires strictly convex quadrilaterals.")
-    O = v0 + alpha[:, None] * d02
-    return O, alpha, beta
+    diag_o = v0 + alpha[:, None] * d02
+    return diag_o, alpha, beta
 
 
-def classify_quad_diag_subtriangles(ref_pts: np.ndarray) -> np.ndarray:
+def classify_quad_diag_subtriangles(ref_pts: FloatArray) -> IntArray:
     """Assign each [0, 1]^2 point to diagonal-split sub-triangle 0 (bottom), 1 (right), 2 (top), or 3 (left)."""
     u = ref_pts[:, 0] - 0.5
     v = ref_pts[:, 1] - 0.5
@@ -240,50 +246,48 @@ class FVSDiagonalMap(GeometryMap):
     degree = 1
 
     @staticmethod
-    def subtriangle_jacobians(mesh, cell_indices: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    def subtriangle_jacobians(mesh: Mesh, cell_indices: IntArray | None = None) -> tuple[FloatArray, FloatArray]:
         """Return per-cell, per-subtriangle constant (J_sub, J_inv_sub) of shape (N_c, 4, 2, 2)."""
         cells = mesh.cells if cell_indices is None else mesh.cells[cell_indices]
         X = mesh.points[cells]  # (N_c, 4, 2)
-        O, _, _ = quad_diagonal_intersections(mesh.points, cells)
+        diag_o, _, _ = quad_diagonal_intersections(mesh.points, cells)
         v0, v1, v2, v3 = X[:, 0], X[:, 1], X[:, 2], X[:, 3]
         n_c = X.shape[0]
         J_sub = np.empty((n_c, 4, 2, 2), dtype=np.float64)
         # m=0: col0 = v1 - v0, col1 = 2*O - v0 - v1
         J_sub[:, 0, :, 0] = v1 - v0
-        J_sub[:, 0, :, 1] = 2.0 * O - v0 - v1
+        J_sub[:, 0, :, 1] = 2.0 * diag_o - v0 - v1
         # m=1: col0 = v1 + v2 - 2*O, col1 = v2 - v1
-        J_sub[:, 1, :, 0] = v1 + v2 - 2.0 * O
+        J_sub[:, 1, :, 0] = v1 + v2 - 2.0 * diag_o
         J_sub[:, 1, :, 1] = v2 - v1
         # m=2: col0 = v2 - v3, col1 = v2 + v3 - 2*O
         J_sub[:, 2, :, 0] = v2 - v3
-        J_sub[:, 2, :, 1] = v2 + v3 - 2.0 * O
+        J_sub[:, 2, :, 1] = v2 + v3 - 2.0 * diag_o
         # m=3: col0 = 2*O - v3 - v0, col1 = v3 - v0
-        J_sub[:, 3, :, 0] = 2.0 * O - v3 - v0
+        J_sub[:, 3, :, 0] = 2.0 * diag_o - v3 - v0
         J_sub[:, 3, :, 1] = v3 - v0
         J_inv_sub = np.linalg.inv(J_sub)
         return J_sub, J_inv_sub
 
     def evaluate(
         self,
-        mesh,
-        ref_pts: np.ndarray,
-        cell_indices: np.ndarray | None = None,
+        mesh: Mesh,
+        ref_pts: ArrayLike,
+        cell_indices: IntArray | None = None,
         compute_hess: bool = False,
         compute_d3: bool = False,
-        subcell_ids: np.ndarray | None = None,
+        subcell_ids: IntArray | None = None,
     ) -> GeometryData:
-        ref_pts = np.asarray(ref_pts, dtype=np.float64)
+        pts = np.asarray(ref_pts, dtype=np.float64)
         cells = mesh.cells if cell_indices is None else mesh.cells[cell_indices]
         X = mesh.points[cells]  # (N_c, 4, 2)
-        O, _, _ = quad_diagonal_intersections(mesh.points, cells)
+        diag_o, _, _ = quad_diagonal_intersections(mesh.points, cells)
         n_c = X.shape[0]
-        n_q = ref_pts.shape[0]
+        n_q = pts.shape[0]
 
-        sids = (
-            classify_quad_diag_subtriangles(ref_pts) if subcell_ids is None else np.asarray(subcell_ids, dtype=np.int64)
-        )
-        xi = ref_pts[:, 0]
-        eta = ref_pts[:, 1]
+        sids = classify_quad_diag_subtriangles(pts) if subcell_ids is None else np.asarray(subcell_ids, dtype=np.int64)
+        xi = pts[:, 0]
+        eta = pts[:, 1]
 
         J_sub, J_inv_sub = self.subtriangle_jacobians(mesh, cell_indices)
         phys_pts = np.empty((n_c, n_q, 2), dtype=np.float64)
@@ -317,7 +321,7 @@ class FVSDiagonalMap(GeometryMap):
             phys_pts[:, mask, :] = (
                 l0[None, :, None] * va[:, None, :]
                 + l1[None, :, None] * vb[:, None, :]
-                + l2[None, :, None] * O[:, None, :]
+                + l2[None, :, None] * diag_o[:, None, :]
             )
             J[:, mask, :, :] = J_sub[:, m : m + 1, :, :]
             J_inv[:, mask, :, :] = J_inv_sub[:, m : m + 1, :, :]
@@ -330,8 +334,8 @@ class FVSDiagonalMap(GeometryMap):
 
 
 def _eval_cubic_hermite_10_ref(
-    ref_pts: np.ndarray, compute_hess: bool = False, compute_d3: bool = False
-) -> tuple[np.ndarray, np.ndarray, np.ndarray | None, np.ndarray | None]:
+    ref_pts: FloatArray, compute_hess: bool = False, compute_d3: bool = False
+) -> tuple[FloatArray, FloatArray, FloatArray | None, FloatArray | None]:
     """Evaluate 10-DOF cubic Hermite mapping basis on reference triangle.
 
     DOFs: [v0, v1, v2, dv0_e2(v0->v1), dv0_e1(v0->v2),
@@ -409,10 +413,10 @@ def _eval_cubic_hermite_10_ref(
     return N, dN, ddN, d3N
 
 
-_HERMITE10_CACHE: tuple[np.ndarray, list[tuple[int, int]]] | None = None
+_HERMITE10_CACHE: tuple[FloatArray, list[tuple[int, int]]] | None = None
 
 
-def _cubic_hermite_10_coeffs() -> tuple[np.ndarray, list[tuple[int, int]]]:
+def _cubic_hermite_10_coeffs() -> tuple[FloatArray, list[tuple[int, int]]]:
     global _HERMITE10_CACHE
     if _HERMITE10_CACHE is not None:
         return _HERMITE10_CACHE
@@ -467,8 +471,8 @@ class CubicHermiteBoundaryMap(GeometryMap):
 
     def __init__(
         self,
-        boundary_tangent_fn: Callable[[np.ndarray], np.ndarray] | None = None,
-        boundary_normal_fn: Callable[[np.ndarray], np.ndarray] | None = None,
+        boundary_tangent_fn: Callable[[FloatArray], ArrayLike] | None = None,
+        boundary_normal_fn: Callable[[FloatArray], ArrayLike] | None = None,
         arc_scale: float = 1.0,
     ) -> None:
         if boundary_tangent_fn is None and boundary_normal_fn is None:
@@ -478,22 +482,23 @@ class CubicHermiteBoundaryMap(GeometryMap):
         self.arc_scale = arc_scale
         self.is_affine = False
 
-    def validate_mesh(self, mesh) -> None:
+    def validate_mesh(self, mesh: Mesh) -> None:
         if mesh.cell_type != "triangle":
             raise ValueError(
                 f"CubicHermiteBoundaryMap only supports 2D triangular meshes, got cell_type='{mesh.cell_type}'."
             )
 
-    def _unit_tangents(self, pts: np.ndarray) -> np.ndarray:
+    def _unit_tangents(self, pts: FloatArray) -> FloatArray:
         if self.boundary_tangent_fn is not None:
             t = np.asarray(self.boundary_tangent_fn(pts), dtype=np.float64)
         else:
+            assert self.boundary_normal_fn is not None
             n = np.asarray(self.boundary_normal_fn(pts), dtype=np.float64)
             t = np.stack([-n[:, 1], n[:, 0]], axis=1)
         nrm = np.linalg.norm(t, axis=1, keepdims=True)
         return t / np.where(nrm > 0, nrm, 1.0)
 
-    def _cell_control_points(self, mesh, c_idx: np.ndarray) -> np.ndarray:
+    def _cell_control_points(self, mesh: Mesh, c_idx: IntArray) -> FloatArray:
         """Compute (N_c, 10, 2) cubic Hermite control points for `c_idx`."""
         cells = mesh.cells[c_idx]
         X = mesh.points[cells]  # (N_c, 3, 2)
@@ -508,7 +513,9 @@ class CubicHermiteBoundaryMap(GeometryMap):
 
         bnd_edges = mesh.is_boundary_edge[mesh.cell_to_edges[c_idx]]  # (N_c, 3): [e0, e1, e2]
 
-        def curve_pair(p_a, p_b, chord_ab, chord_ba, mask):
+        def curve_pair(
+            p_a: FloatArray, p_b: FloatArray, chord_ab: FloatArray, chord_ba: FloatArray, mask: BoolArray
+        ) -> tuple[FloatArray, FloatArray]:
             if not np.any(mask):
                 return chord_ab, chord_ba
             ta = self._unit_tangents(p_a[mask])
@@ -529,17 +536,21 @@ class CubicHermiteBoundaryMap(GeometryMap):
 
     def evaluate(
         self,
-        mesh,
-        ref_pts: np.ndarray,
-        cell_indices: np.ndarray | None = None,
+        mesh: Mesh,
+        ref_pts: ArrayLike,
+        cell_indices: IntArray | None = None,
         compute_hess: bool = False,
         compute_d3: bool = False,
     ) -> GeometryData:
         self.validate_mesh(mesh)
-        ref_pts = np.asarray(ref_pts, dtype=np.float64)
-        c_idx = np.arange(mesh.n_cells) if cell_indices is None else np.asarray(cell_indices)
+        pts = np.asarray(ref_pts, dtype=np.float64)
+        c_idx = (
+            np.arange(mesh.n_cells, dtype=np.int64)
+            if cell_indices is None
+            else np.asarray(cell_indices, dtype=np.int64)
+        )
         N, dN, ddN, d3N = _eval_cubic_hermite_10_ref(
-            ref_pts, compute_hess=(compute_hess or compute_d3), compute_d3=compute_d3
+            pts, compute_hess=(compute_hess or compute_d3), compute_d3=compute_d3
         )
         ctrl = self._cell_control_points(mesh, c_idx)
         phys_pts = np.einsum("qi,cid->cqd", N, ctrl)
@@ -558,12 +569,12 @@ class CubicHermiteBoundaryMap(GeometryMap):
 #   e*=1 (opp v1, arc v2->v0): u = eta,         v = 1 - xi - eta
 #   e*=2 (opp v2, arc v0->v1): u = 1 - xi - eta, v = xi
 _BERNADOU_EDGE_TRIPLETS: tuple[tuple[int, int, int], ...] = ((0, 1, 2), (1, 2, 0), (2, 0, 1))
-_BERNADOU_A: tuple[np.ndarray, ...] = (
+_BERNADOU_A: tuple[FloatArray, ...] = (
     np.array([[1.0, 0.0], [0.0, 1.0]], dtype=np.float64),
     np.array([[0.0, 1.0], [-1.0, -1.0]], dtype=np.float64),
     np.array([[-1.0, -1.0], [1.0, 0.0]], dtype=np.float64),
 )
-_BERNADOU_B: tuple[np.ndarray, ...] = (
+_BERNADOU_B: tuple[FloatArray, ...] = (
     np.array([0.0, 0.0], dtype=np.float64),
     np.array([0.0, 1.0], dtype=np.float64),
     np.array([1.0, 0.0], dtype=np.float64),
@@ -571,8 +582,8 @@ _BERNADOU_B: tuple[np.ndarray, ...] = (
 
 
 def _bernadou_deg7_coeffs(
-    d: np.ndarray, p0: np.ndarray, p1: np.ndarray, q0: np.ndarray, q1: np.ndarray, r0: np.ndarray, r1: np.ndarray
-) -> np.ndarray:
+    d: FloatArray, p0: FloatArray, p1: FloatArray, q0: FloatArray, q1: FloatArray, r0: FloatArray, r1: FloatArray
+) -> FloatArray:
     """Compute the 6 vector coefficients of the degree-7 Bernadou Hermite edge factor Q(t)."""
     return np.stack(
         [
@@ -587,12 +598,12 @@ def _bernadou_deg7_coeffs(
     )
 
 
-def _bernadou_eval_1d_derivs(coeffs: np.ndarray, x: np.ndarray, max_order: int) -> list[np.ndarray]:
+def _bernadou_eval_1d_derivs(coeffs: FloatArray, x: FloatArray, max_order: int) -> list[FloatArray]:
     """Evaluate batched 1D polynomial `sum_l coeffs[..., l] * x^l` and derivatives 0..max_order."""
     n_poly = coeffs.shape[-1]
     n_c = coeffs.shape[0]
     n_q = x.shape[0]
-    out: list[np.ndarray] = []
+    out: list[FloatArray] = []
     for d_ord in range(max_order + 1):
         if d_ord >= n_poly:
             out.append(np.zeros((n_c, n_q, 2), dtype=np.float64))
@@ -620,7 +631,7 @@ class BernadouCurvedMap(GeometryMap):
     """
 
     def __init__(
-        self, mesh, curve: "BoundaryCurve | dict[str, BoundaryCurve]", degree: int = 3, tag: str = "boundary"
+        self, mesh: Mesh, curve: BoundaryCurve | Mapping[str, BoundaryCurve], degree: int = 3, tag: str = "boundary"
     ) -> None:
         if mesh.cell_type not in ("triangle", "quad"):
             raise ValueError(
@@ -638,7 +649,7 @@ class BernadouCurvedMap(GeometryMap):
         self.degree = int(degree)
         self.is_affine = False
 
-        if isinstance(curve, dict):
+        if isinstance(curve, Mapping):
             self.curve_by_tag: dict[str, BoundaryCurve] = dict(curve)
         else:
             self.curve_by_tag = {tag: curve}
@@ -694,9 +705,9 @@ class BernadouCurvedMap(GeometryMap):
             pts = mesh.points
             for cid in self.curved_cell_ids:
                 le = int(self.curved_local_edge[cid])
-                eid = int(c2e[cid, le])
-                crv = self.edge_curve[eid]
-                assert crv is not None
+                edge_id = int(c2e[cid, le])
+                edge_crv = self.edge_curve[edge_id]
+                assert edge_crv is not None
                 opp, va, vb = _BERNADOU_EDGE_TRIPLETS[le]
                 tri = mesh.cells[cid]
                 x3 = pts[tri[opp]]
@@ -708,13 +719,13 @@ class BernadouCurvedMap(GeometryMap):
                 self._dx1[cid] = x1 - x3
                 self._dx2[cid] = x2 - x3
                 if degree == 3:
-                    p0, p1, _, _ = crv.edge_hermite_data(x1, x2)
+                    p0, p1, _, _ = edge_crv.edge_hermite_data(x1, x2)
                     self._beta[cid, :, 0] = -d + p0
                     self._beta[cid, :, 1] = 2.0 * d - (p0 + p1)
                     self._beta_tilde[cid, :, 0] = d - p1
                     self._beta_tilde[cid, :, 1] = -2.0 * d + (p0 + p1)
                 elif degree == 5:
-                    p0, p1, q0, q1 = crv.edge_hermite_data(x1, x2)
+                    p0, p1, q0, q1 = edge_crv.edge_hermite_data(x1, x2)
                     self._beta[cid, :, 0] = -d + p0
                     self._beta[cid, :, 1] = -d + p0 + 0.5 * q0
                     self._beta[cid, :, 2] = 9.0 * d - (5.0 * p0 + 4.0 * p1) - 0.5 * (2.0 * q0 - q1)
@@ -724,7 +735,7 @@ class BernadouCurvedMap(GeometryMap):
                     self._beta_tilde[cid, :, 2] = -9.0 * d + (5.0 * p1 + 4.0 * p0) - 0.5 * (2.0 * q1 - q0)
                     self._beta_tilde[cid, :, 3] = 6.0 * d - 3.0 * (p1 + p0) + 0.5 * (q1 - q0)
                 else:
-                    p0, p1, q0, q1, r0, r1 = crv.edge_hermite_c2_data(x1, x2)
+                    p0, p1, q0, q1, r0, r1 = edge_crv.edge_hermite_c2_data(x1, x2)
                     self._beta[cid] = _bernadou_deg7_coeffs(d, p0, p1, q0, q1, r0, r1)
                     self._beta_tilde[cid] = _bernadou_deg7_coeffs(-d, -p1, -p0, q1, q0, -r1, -r0)
         else:
@@ -734,22 +745,22 @@ class BernadouCurvedMap(GeometryMap):
             self.curved_cell_mask = has_curved
             self.curved_cell_ids = np.where(has_curved)[0]
             self.straight_cell_ids = np.where(~has_curved)[0]
-            # Store per-cell, per-side (0..3) 1D Hermite departure from chord delta_gamma_s(t) in monomials [1..t^5]
-            # Side 0 (eta=0, xi: v0->v1), Side 1 (xi=1, eta: v1->v2), Side 2 (eta=1, xi: v3->v2), Side 3 (xi=0, eta: v0->v3)
+            # Store per-cell, per-side (0..3) 1D Hermite departure from chord delta_gamma_s(t) in monomials [1..t^5].
+            # Sides: 0 (eta=0, v0->v1), 1 (xi=1, v1->v2), 2 (eta=1, v3->v2), 3 (xi=0, v0->v3).
             self._quad_delta = np.zeros((mesh.n_cells, 4, 2, 6), dtype=np.float64)
             pts = mesh.points
             quad_sides = ((0, 1, 0), (1, 2, 1), (3, 2, 2), (0, 3, 3))
             for cid in self.curved_cell_ids:
                 q_verts = mesh.cells[cid]
                 for s_idx, (va, vb, le) in enumerate(quad_sides):
-                    eid = int(c2e[cid, le])
-                    crv = self.edge_curve[eid]
-                    if crv is None:
+                    edge_id = int(c2e[cid, le])
+                    edge_crv = self.edge_curve[edge_id]
+                    if edge_crv is None:
                         continue
                     x1 = pts[q_verts[va]]
                     x2 = pts[q_verts[vb]]
                     d = x2 - x1
-                    p0, p1, q0, q1 = crv.edge_hermite_data(x1, x2)
+                    p0, p1, q0, q1 = edge_crv.edge_hermite_data(x1, x2)
                     # delta_gamma(t) = gamma(t) - ((1-t)*x1 + t*x2) vanishes at t=0,1
                     if degree == 3:
                         # t*(1-t)^2*(p0 - d) + t^2*(t-1)*(p1 - d)
@@ -817,8 +828,8 @@ class BernadouCurvedMap(GeometryMap):
             )
 
     def _eval_curved_group(
-        self, cids: np.ndarray, le: int, ref_pts: np.ndarray, max_order: int = 1
-    ) -> tuple[np.ndarray, np.ndarray, np.ndarray | None, np.ndarray | None, np.ndarray | None]:
+        self, cids: IntArray, le: int, ref_pts: FloatArray, max_order: int = 1
+    ) -> tuple[FloatArray, FloatArray, FloatArray | None, FloatArray | None, FloatArray | None]:
         """Evaluate F_K, J, and optional higher derivatives up to `max_order` (1..4) on one curved group."""
         A = _BERNADOU_A[le]
         b = _BERNADOU_B[le]
@@ -893,17 +904,17 @@ class BernadouCurvedMap(GeometryMap):
         return phys, J, H_F, D3_F, D4_F
 
     def eval_jets(
-        self, mesh, ref_pts: np.ndarray, cell_indices: np.ndarray | None = None, max_order: int = 4
-    ) -> tuple[np.ndarray, np.ndarray, np.ndarray | None, np.ndarray | None, np.ndarray | None]:
+        self, mesh: Mesh, ref_pts: ArrayLike, cell_indices: IntArray | None = None, max_order: int = 4
+    ) -> tuple[FloatArray, FloatArray, FloatArray | None, FloatArray | None, FloatArray | None]:
         """Evaluate F_K, J, and exact derivatives up to `max_order` (1..4) for mixed straight/curved cells."""
-        ref_pts = np.asarray(ref_pts, dtype=np.float64)
+        pts = np.asarray(ref_pts, dtype=np.float64)
         c_idx = (
             np.arange(mesh.n_cells, dtype=np.int64)
             if cell_indices is None
             else np.asarray(cell_indices, dtype=np.int64)
         )
         n_c = len(c_idx)
-        n_q = ref_pts.shape[0]
+        n_q = pts.shape[0]
         le_sel = self.curved_local_edge[c_idx]
 
         phys_pts = np.empty((n_c, n_q, 2), dtype=np.float64)
@@ -914,7 +925,7 @@ class BernadouCurvedMap(GeometryMap):
 
         straight_pos = np.where(le_sel < 0)[0]
         if len(straight_pos) > 0:
-            aff = AffineMap().evaluate(mesh, ref_pts, cell_indices=c_idx[straight_pos])
+            aff = AffineMap().evaluate(mesh, pts, cell_indices=c_idx[straight_pos])
             phys_pts[straight_pos] = aff.phys_pts
             J[straight_pos] = aff.J
 
@@ -922,7 +933,7 @@ class BernadouCurvedMap(GeometryMap):
             pos = np.where(le_sel == le)[0]
             if len(pos) == 0:
                 continue
-            p_sub, j_sub, h_sub, d3_sub, d4_sub = self._eval_curved_group(c_idx[pos], le, ref_pts, max_order=max_order)
+            p_sub, j_sub, h_sub, d3_sub, d4_sub = self._eval_curved_group(c_idx[pos], le, pts, max_order=max_order)
             phys_pts[pos] = p_sub
             J[pos] = j_sub
             if H_F is not None and h_sub is not None:
@@ -935,7 +946,7 @@ class BernadouCurvedMap(GeometryMap):
         return phys_pts, J, H_F, D3_F, D4_F
 
     def _eval_quad(
-        self, c_idx: np.ndarray, ref_pts: np.ndarray, compute_hess: bool, compute_d3: bool = False
+        self, c_idx: IntArray, ref_pts: FloatArray, compute_hess: bool, compute_d3: bool = False
     ) -> GeometryData:
         """Evaluate bilinear Coons-Gordon curved quadrilateral map at ref_pts."""
         from fem.elements.lagrange import LagrangeQ1
@@ -1057,36 +1068,34 @@ class BernadouCurvedMap(GeometryMap):
 
     def evaluate(
         self,
-        mesh,
-        ref_pts: np.ndarray,
-        cell_indices: np.ndarray | None = None,
+        mesh: Mesh,
+        ref_pts: ArrayLike,
+        cell_indices: IntArray | None = None,
         compute_hess: bool = False,
         compute_d3: bool = False,
     ) -> GeometryData:
-        ref_pts = np.asarray(ref_pts, dtype=np.float64)
+        pts = np.asarray(ref_pts, dtype=np.float64)
         c_idx = (
             np.arange(mesh.n_cells, dtype=np.int64)
             if cell_indices is None
             else np.asarray(cell_indices, dtype=np.int64)
         )
         if mesh.cell_type == "quad":
-            return self._eval_quad(c_idx, ref_pts, compute_hess=compute_hess, compute_d3=compute_d3)
+            return self._eval_quad(c_idx, pts, compute_hess=compute_hess, compute_d3=compute_d3)
         le_sel = self.curved_local_edge[c_idx]
 
         # Fast path when all selected cells are straight
         if np.all(le_sel < 0):
-            return AffineMap().evaluate(
-                mesh, ref_pts, cell_indices=c_idx, compute_hess=compute_hess, compute_d3=compute_d3
-            )
+            return AffineMap().evaluate(mesh, pts, cell_indices=c_idx, compute_hess=compute_hess, compute_d3=compute_d3)
 
         max_order = 3 if compute_d3 else (2 if compute_hess else 1)
-        phys_pts, J, H_F, D3_F, _ = self.eval_jets(mesh, ref_pts, cell_indices=c_idx, max_order=max_order)
+        phys_pts, J, H_F, D3_F, _ = self.eval_jets(mesh, pts, cell_indices=c_idx, max_order=max_order)
         J_inv = np.linalg.inv(J)
         det_J = np.linalg.det(J)
         abs_det_J = np.abs(det_J)
         return GeometryData(phys_pts=phys_pts, J=J, J_inv=J_inv, det_J=det_J, abs_det_J=abs_det_J, H_F=H_F, D3_F=D3_F)
 
-    def _smooth_vertex_curves(self, tag: str = "boundary") -> dict[int, "BoundaryCurve"]:
+    def _smooth_vertex_curves(self, tag: str = "boundary") -> dict[int, BoundaryCurve]:
         """Return `{vertex_idx: curve}` for boundary vertices whose incident edges on `tag` share one smooth curve."""
         mesh = self.mesh
         if tag not in mesh.facet_tags:
@@ -1117,19 +1126,19 @@ class BernadouCurvedMap(GeometryMap):
             if len(crvs) == bnd_deg.get(vidx, 0) and all(c is crvs[0] for c in crvs)
         }
 
-    def boundary_vertex_geometry(self, tag: str = "boundary") -> dict[int, tuple[np.ndarray, np.ndarray, float]]:
+    def boundary_vertex_geometry(self, tag: str = "boundary") -> dict[int, tuple[FloatArray, FloatArray, float]]:
         """Return `{vertex_idx: (unit_tangent, unit_outward_normal, signed_kappa)}` on smooth curved vertices."""
         pts = self.mesh.points
         return {vidx: crv.vertex_geometry(pts[vidx]) for vidx, crv in self._smooth_vertex_curves(tag).items()}
 
     def boundary_vertex_c2_geometry(
         self, tag: str = "boundary"
-    ) -> dict[int, tuple[np.ndarray, np.ndarray, float, float, float]]:
+    ) -> dict[int, tuple[FloatArray, FloatArray, float, float, float]]:
         """Return `{vertex_idx: (tau, n, kappa, dkappa_ds, d2kappa_ds2)}` on smooth curved vertices."""
         pts = self.mesh.points
         return {vidx: crv.vertex_c2_geometry(pts[vidx]) for vidx, crv in self._smooth_vertex_curves(tag).items()}
 
-    def curved_edge_unit_normals_at(self, edge_ids: np.ndarray, s_vals: np.ndarray) -> np.ndarray:
+    def curved_edge_unit_normals_at(self, edge_ids: ArrayLike, s_vals: ArrayLike) -> FloatArray:
         """Return exact unit normals `(len(edge_ids), len(s_vals), 2)` aligned with `mesh.edge_normals`."""
         e_arr = np.asarray(edge_ids, dtype=np.int64)
         s_arr = np.asarray(s_vals, dtype=np.float64)
@@ -1156,6 +1165,6 @@ class BernadouCurvedMap(GeometryMap):
             normals[k] = n_cand
         return normals
 
-    def curved_edge_midpoint_normals(self, edge_ids: np.ndarray) -> np.ndarray:
+    def curved_edge_midpoint_normals(self, edge_ids: ArrayLike) -> FloatArray:
         """Return exact unit normal at the midpoint of each edge, sign-aligned with `mesh.edge_normals`."""
         return self.curved_edge_unit_normals_at(edge_ids, np.array([0.5], dtype=np.float64))[:, 0, :]

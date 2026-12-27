@@ -14,7 +14,7 @@ from __future__ import annotations
 
 import copy
 from dataclasses import dataclass
-from typing import Callable, Sequence
+from typing import TYPE_CHECKING, Any, TypeVar
 
 import numpy as np
 from scipy.sparse import bmat, csc_matrix, diags, vstack
@@ -37,17 +37,9 @@ from fem.bc.conditions import (
     RobinBC,
     SimplySupportedBC,
 )
-from fem.forms.bilinear import (
-    AdvectionDiffusionForm,
-    BiharmonicForm,
-    BilinearForm,
-    CoeffOrTensor,
-    MassForm,
-    PoissonForm,
-    VectorCoeff,
-)
+from fem.forms.bilinear import AdvectionDiffusionForm, BiharmonicForm, MassForm, PoissonForm
 from fem.forms.dg import DGPoissonRDGP0Form, DGPoissonSIPGForm
-from fem.forms.linear import LinearForm, ScalarOrFn, SourceLinearForm, eval_scalar_field
+from fem.forms.linear import LinearForm, SourceLinearForm, eval_scalar_field
 from fem.forms.ultra_weak import (
     UltraWeakPoissonForm,
     _assemble_boundary_normal_deriv_load,
@@ -64,6 +56,28 @@ from fem.time.impulse import _assemble_impulse_vector, _partition_source_spec, _
 from fem.time.projection import _extract_essential_bc, lump_mass_matrix, project_l2
 from fem.time.result import TimeDependentResult, bind_space_time_field, classify_time_callable
 from fem.transforms.geometry import AffineMap
+
+if TYPE_CHECKING:
+    from collections.abc import Callable, Sequence
+
+    from fem.forms.bilinear import BilinearForm
+    from fem.space.function_space import FunctionSpace
+    from fem.typing import (
+        BCSpec,
+        CoeffOrTensor,
+        FloatArray,
+        InitialProjectionKind,
+        IntArray,
+        ParabolicMethod,
+        PreconditionerKind,
+        RefineStepsSpec,
+        ScalarOrFn,
+        SolverBackend,
+        SpacePair,
+        TestNormKind,
+        TimeSourceSpec,
+        VectorCoeff,
+    )
 
 _METHOD_ALIASES: dict[str, str] = {
     "backward_euler": "backward_euler",
@@ -91,7 +105,7 @@ _TR_BDF2_W_STAR = 1.0 / (_TR_BDF2_GAMMA * (2.0 - _TR_BDF2_GAMMA))
 _TR_BDF2_W_N = -((1.0 - _TR_BDF2_GAMMA) ** 2) / (_TR_BDF2_GAMMA * (2.0 - _TR_BDF2_GAMMA))
 
 
-def _normalize_method(method: str, theta: float | None) -> tuple[str, float]:
+def _normalize_method(method: ParabolicMethod | str, theta: float | None) -> tuple[str, float]:
     key = method.lower().strip()
     if key not in _METHOD_ALIASES:
         valid = ("backward_euler", "forward_euler", "crank_nicolson", "rannacher", "tr_bdf2", "bdf2", "bdf3", "theta")
@@ -115,7 +129,7 @@ def _normalize_method(method: str, theta: float | None) -> tuple[str, float]:
 
 def _build_time_grid(
     t_span: tuple[float, float], dt: float | None, n_steps: int | None
-) -> tuple[np.ndarray, np.ndarray]:
+) -> tuple[FloatArray, FloatArray]:
     """Construct monotonically increasing time grid `(times, dts)` hitting `t_span[1]` exactly."""
     if not isinstance(t_span, (tuple, list)) or len(t_span) != 2:
         raise ValueError(f"t_span must be a 2-tuple (t0, t1), got {t_span!r}.")
@@ -150,7 +164,7 @@ def _build_time_grid(
     return times, np.diff(times)
 
 
-def _bdf_coeffs(times_desc: Sequence[float]) -> tuple[float, np.ndarray]:
+def _bdf_coeffs(times_desc: Sequence[float]) -> tuple[float, FloatArray]:
     """Compute exact variable-step BDF coefficients `(alpha, weights)` for nodes `[t_{n+1}, t_n, ...]`.
 
     Satisfies ``M u^{n+1} + alpha * A u^{n+1} = M (sum_j weights[j] u^{n-j}) + alpha * b^{n+1}``.
@@ -171,7 +185,7 @@ def _bdf_coeffs(times_desc: Sequence[float]) -> tuple[float, np.ndarray]:
     return 1.0 / c0, -c_prev / c0
 
 
-def _is_unit_scalar_kappa(kappa) -> bool:
+def _is_unit_scalar_kappa(kappa: CoeffOrTensor | None) -> bool:
     if kappa is None:
         return True
     if isinstance(kappa, (float, int, np.floating, np.integer)):
@@ -179,13 +193,13 @@ def _is_unit_scalar_kappa(kappa) -> bool:
     return False
 
 
-def _field_is_time_dependent(val, dim: int) -> bool:
+def _field_is_time_dependent(val: object, dim: int) -> bool:
     if val is None or not callable(val):
         return False
     return classify_time_callable(val, dim) in ("space_time", "time_factory")
 
 
-def _bc_time_flags(bc_spec, dim: int) -> tuple[bool, bool]:
+def _bc_time_flags(bc_spec: BCSpec, dim: int) -> tuple[bool, bool]:
     """Return `(has_time_values, has_time_matrix)` for a BC spec (None, BC, sequence, or factory)."""
     if bc_spec is None:
         return False, False
@@ -196,7 +210,7 @@ def _bc_time_flags(bc_spec, dim: int) -> tuple[bool, bool]:
     has_val = False
     has_mat = False
 
-    def _inspect(obj) -> None:
+    def _inspect(obj: object) -> None:
         nonlocal has_val, has_mat
         if isinstance(obj, CompositeBC):
             for sub in (*obj.weak_bcs, *obj.periodic_bcs, *obj.strong_bcs, *obj.saddle_bcs):
@@ -262,7 +276,7 @@ def _bc_time_flags(bc_spec, dim: int) -> tuple[bool, bool]:
     return has_val, has_mat
 
 
-def _bc_essential_time_flag(bc_spec, dim: int) -> bool:
+def _bc_essential_time_flag(bc_spec: BCSpec, dim: int) -> bool:
     """Return True only if strong essential or saddle BCs have time-varying values (or `bc_spec` is a factory)."""
     if bc_spec is None:
         return False
@@ -272,7 +286,7 @@ def _bc_essential_time_flag(bc_spec, dim: int) -> bool:
     items = list(bc_spec) if isinstance(bc_spec, (list, tuple)) else [bc_spec]
     has_ess = False
 
-    def _inspect(obj) -> None:
+    def _inspect(obj: object) -> None:
         nonlocal has_ess
         if has_ess:
             return
@@ -322,7 +336,10 @@ def _bc_essential_time_flag(bc_spec, dim: int) -> bool:
     return has_ess
 
 
-def _bind_bc_instance(obj: BoundaryCondition, t: float, dim: int, kappa) -> BoundaryCondition:
+_BC_T = TypeVar("_BC_T", bound=BoundaryCondition)
+
+
+def _bind_bc_instance(obj: _BC_T, t: float, dim: int, kappa: CoeffOrTensor | None) -> _BC_T:
     """Return a shallow time-bound clone of `obj` at time `t` with optional Nitsche/Penalty `kappa` propagation."""
     c = copy.copy(obj)
 
@@ -386,6 +403,7 @@ def _bind_bc_instance(obj: BoundaryCondition, t: float, dim: int, kappa) -> Boun
         if rf.g is not None:
             rf.g = bind_space_time_field(rf.g, t, dim)
         if not getattr(c, "_kappa_explicit", False) and not _is_unit_scalar_kappa(kappa):
+            assert kappa is not None
             c.kappa = kappa
             rf.kappa = kappa
         c._rhs_form = rf
@@ -426,7 +444,9 @@ def _bind_bc_instance(obj: BoundaryCondition, t: float, dim: int, kappa) -> Boun
     return c
 
 
-def _resolve_bc_at_time(bc_spec, t: float, space, kappa) -> CompositeBC | None:
+def _resolve_bc_at_time(
+    bc_spec: BCSpec, t: float, space: FunctionSpace, kappa: CoeffOrTensor | None
+) -> CompositeBC | None:
     """Resolve `bc_spec` at time `t` into a normalized `CompositeBC` (or `None`)."""
     if bc_spec is None:
         return None
@@ -467,12 +487,12 @@ def _csc_matrices_equal(A: csc_matrix | None, B: csc_matrix | None, tol: float =
 class _VolumeSourceCache:
     """Precomputed volume quadrature basis for fast repeated assembly of time-dependent `f(x, y, t)`."""
 
-    def __init__(self, space, quad_order: int | None) -> None:
+    def __init__(self, space: FunctionSpace, quad_order: int | None) -> None:
         mesh = space.mesh
         aff_map = AffineMap()
         self.n_dofs = space.n_dofs
         self.dim = mesh.dim
-        self.groups: list[tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]] = []
+        self.groups: list[tuple[FloatArray, FloatArray, FloatArray, IntArray]] = []
         for grp in space.cell_groups():
             el = grp.element
             q_order = quad_order if quad_order is not None else max(grp.default_quad_order + 2, el.degree + 4)
@@ -489,7 +509,7 @@ class _VolumeSourceCache:
             w_det = geom.abs_det_J * qrule.weights[None, :]
             self.groups.append((geom.phys_pts, basis.values, w_det, grp.cell_dofs))
 
-    def assemble(self, fn_or_val: ScalarOrFn) -> np.ndarray:
+    def assemble(self, fn_or_val: ScalarOrFn) -> FloatArray:
         b = np.zeros(self.n_dofs, dtype=np.float64)
         if not callable(fn_or_val) and float(fn_or_val) == 0.0:
             return b
@@ -506,13 +526,13 @@ class _BCState:
 
     t: float
     A_w: csc_matrix | None
-    b_w: np.ndarray
+    b_w: FloatArray
     P: csc_matrix | None
     Q: csc_matrix | None
-    bc_dofs: np.ndarray
-    bc_vals: np.ndarray
+    bc_dofs: IntArray
+    bc_vals: FloatArray
     B_full: csc_matrix | None
-    d_rhs: np.ndarray | None
+    d_rhs: FloatArray | None
 
 
 def _alpha_key(alpha: float) -> float:
@@ -525,20 +545,20 @@ class _ParabolicOperatorEngine:
 
     def __init__(
         self,
-        space,
+        space: FunctionSpace,
         M_base: csc_matrix,
         A_base: csc_matrix,
-        b_dg_static: np.ndarray,
-        source_spec,
-        bc_spec,
-        kappa,
+        b_dg_static: FloatArray,
+        source_spec: Any,
+        bc_spec: BCSpec,
+        kappa: CoeffOrTensor | None,
         *,
         static_forms: Sequence[LinearForm] = (),
         quad_order: int | None,
         mass_lumping: bool,
-        backend: str,
-        preconditioner: str | None,
-        refine_steps: int | str,
+        backend: SolverBackend | str,
+        preconditioner: PreconditionerKind | str | None,
+        refine_steps: RefineStepsSpec,
     ) -> None:
         self.space = space
         self.dim = space.mesh.dim
@@ -559,7 +579,7 @@ class _ParabolicOperatorEngine:
         # Source precomputation
         self._vol_cache: _VolumeSourceCache | None = None
         self._src_kind: str = "none"
-        self._b_src_static: np.ndarray = b_dg_static.copy()
+        self._b_src_static: FloatArray = b_dg_static.copy()
         self._init_source()
 
         # BC time-dependence classification
@@ -567,13 +587,13 @@ class _ParabolicOperatorEngine:
         self._bc_has_time_vals, self._bc_has_time_mat = _bc_time_flags(bc_spec, self.dim)
         self._bc_has_time_essential = _bc_essential_time_flag(bc_spec, self.dim)
         self._static_bc_state: _BCState | None = None
-        self._static_bc_vals: np.ndarray = np.zeros(0, dtype=np.float64)
-        self._static_d_rhs: np.ndarray | None = None
+        self._static_bc_vals: FloatArray = np.zeros(0, dtype=np.float64)
+        self._static_d_rhs: FloatArray | None = None
 
         # Cached transformed matrices & factorized solvers (keyed by rounded alpha)
         self.P: csc_matrix | None = None
         self.Q: csc_matrix | None = None
-        self.bc_dofs: np.ndarray = np.zeros(0, dtype=np.int64)
+        self.bc_dofs: IntArray = np.zeros(0, dtype=np.int64)
         self.A_w: csc_matrix | None = None
         self.B_full: csc_matrix | None = None
         self.B_y: csc_matrix | None = None
@@ -632,7 +652,7 @@ class _ParabolicOperatorEngine:
         else:
             raise ValueError(f"Unsupported source callable classification '{kind}'.")
 
-    def assemble_source_full(self, t: float) -> np.ndarray:
+    def assemble_source_full(self, t: float) -> FloatArray:
         if self._src_kind == "static":
             return self._b_src_static
         if self._src_kind == "space_time":
@@ -746,7 +766,7 @@ class _ParabolicOperatorEngine:
     def close(self) -> None:
         self._clear_solvers()
 
-    def sync_operators(self, st: _BCState, state_vectors: list[np.ndarray] | None = None) -> None:
+    def sync_operators(self, st: _BCState, state_vectors: list[FloatArray] | None = None) -> None:
         """Ensure `(M_y, A_y, B_y, bc_dofs)` match `st`, clearing cached factorizations only on matrix change."""
         if self._initialized and st is self._synced_state:
             return
@@ -814,7 +834,7 @@ class _ParabolicOperatorEngine:
         self._diag_mass_only = self.mass_lumping and self.P is None and self.Q is None and self.B_y is None
         self._initialized = True
 
-    def rhs_to_y(self, b_full: np.ndarray) -> np.ndarray:
+    def rhs_to_y(self, b_full: FloatArray) -> FloatArray:
         out = b_full
         if self.P is not None:
             out = self.P.T @ out
@@ -822,11 +842,11 @@ class _ParabolicOperatorEngine:
             out = self.Q @ out
         return out
 
-    def eval_total_rhs_y(self, t: float, st: _BCState) -> np.ndarray:
+    def eval_total_rhs_y(self, t: float, st: _BCState) -> FloatArray:
         b_full = self.assemble_source_full(t) + st.b_w
         return self.rhs_to_y(b_full)
 
-    def to_full(self, y: np.ndarray) -> np.ndarray:
+    def to_full(self, y: FloatArray) -> FloatArray:
         u = y
         if self.Q is not None:
             u = self.Q.T @ u
@@ -834,7 +854,7 @@ class _ParabolicOperatorEngine:
             u = self.P @ u
         return u.copy()
 
-    def to_y(self, u_full: np.ndarray) -> np.ndarray:
+    def to_y(self, u_full: FloatArray) -> FloatArray:
         u = np.asarray(u_full, dtype=np.float64)
         if self.P is not None:
             ptp = np.asarray((self.P.T @ self.P).diagonal(), dtype=np.float64)
@@ -843,10 +863,10 @@ class _ParabolicOperatorEngine:
             u = self.Q @ u
         return u.copy()
 
-    def apply_M(self, y: np.ndarray) -> np.ndarray:
+    def apply_M(self, y: FloatArray) -> FloatArray:
         return self.M_y @ y
 
-    def apply_A(self, y: np.ndarray) -> np.ndarray:
+    def apply_A(self, y: FloatArray) -> FloatArray:
         return self.A_y @ y
 
     def _get_solver(self, alpha: float) -> tuple[csc_matrix, FactorizedLinearSolver | None]:
@@ -894,7 +914,7 @@ class _ParabolicOperatorEngine:
         self._solvers[key] = (L, solver)
         return L, solver
 
-    def solve_impulse_jump(self, b_full: np.ndarray) -> np.ndarray:
+    def solve_impulse_jump(self, b_full: FloatArray) -> FloatArray:
         """Solve `M_y dy = rhs_to_y(b_full)` subject to homogeneous strong and saddle constraints."""
         rhs_y = self.rhs_to_y(b_full)
         _, solver = self._get_solver(0.0)
@@ -918,12 +938,12 @@ class _ParabolicOperatorEngine:
         if entry is not None and entry[1] is not None:
             entry[1].close()
 
-    def solve_step(self, alpha: float, rhs_y: np.ndarray, st: _BCState) -> np.ndarray:
+    def solve_step(self, alpha: float, rhs_y: FloatArray, st: _BCState) -> FloatArray:
         """Solve `(M_y + alpha A_y) y = rhs_y` subject to `st`'s strong and saddle constraints."""
         L, solver = self._get_solver(alpha)
         n_y = self.M_y.shape[0]
         r_mod = rhs_y.copy()
-        y_bc: np.ndarray | None = None
+        y_bc: FloatArray | None = None
 
         if len(self.bc_dofs) > 0:
             y_bc = np.zeros(n_y, dtype=np.float64)
@@ -957,9 +977,9 @@ class _UWBCState:
     """Evaluated ultra-weak BC specs at time `t`."""
 
     t: float
-    d_specs: list[tuple[str, list, float]]
-    n_specs: list[tuple[str, list]]
-    struct_sig: tuple
+    d_specs: list[tuple[str, list[Any], float]]
+    n_specs: list[tuple[str, list[Any]]]
+    struct_sig: tuple[Any, ...]
 
 
 class _UltraWeakParabolicEngine:
@@ -972,19 +992,19 @@ class _UltraWeakParabolicEngine:
 
     def __init__(
         self,
-        trial_space,
-        test_space,
+        trial_space: FunctionSpace,
+        test_space: FunctionSpace,
         uw_form: UltraWeakPoissonForm,
         mass_form: MassForm,
         diffusivity: float,
-        source_spec,
-        bc_spec,
+        source_spec: Any,
+        bc_spec: BCSpec,
         *,
         static_forms: Sequence[LinearForm] = (),
         quad_order: int | None,
-        backend: str,
-        preconditioner: str | None,
-        refine_steps: int | str,
+        backend: SolverBackend | str,
+        preconditioner: PreconditionerKind | str | None,
+        refine_steps: RefineStepsSpec,
     ) -> None:
         self.trial_space = trial_space
         self.test_space = test_space
@@ -1031,7 +1051,7 @@ class _UltraWeakParabolicEngine:
         self._bc_has_time_vals, self._bc_has_time_mat = _bc_time_flags(bc_spec, self.dim)
         self._static_bc_state: _UWBCState | None = None
 
-        self._struct_sig: tuple | None = None
+        self._struct_sig: tuple[Any, ...] | None = None
         self.P_free: csc_matrix | None = None
         self.G_r: csc_matrix | None = None
         self.M_vu_r: csc_matrix | None = None
@@ -1075,7 +1095,7 @@ class _UltraWeakParabolicEngine:
         else:
             raise ValueError(f"Unsupported source callable classification '{kind}'.")
 
-    def _assemble_source_test_full(self, t: float) -> np.ndarray:
+    def _assemble_source_test_full(self, t: float) -> FloatArray:
         if self._src_kind == "static":
             return self._ell_src_static
         if self._src_kind == "space_time":
@@ -1100,6 +1120,7 @@ class _UltraWeakParabolicEngine:
             return self._static_bc_state
 
         raw_bc = self.bc_spec(float(t)) if callable(self.bc_spec) else self.bc_spec
+        bound_bc: BoundaryCondition | list[BoundaryCondition] | None
         if raw_bc is None:
             bound_bc = None
         elif isinstance(raw_bc, (list, tuple)):
@@ -1126,7 +1147,7 @@ class _UltraWeakParabolicEngine:
     def close(self) -> None:
         self._clear_solvers()
 
-    def sync_operators(self, st: _UWBCState, state_vectors: list[np.ndarray] | None = None) -> None:
+    def sync_operators(self, st: _UWBCState, state_vectors: list[FloatArray] | None = None) -> None:
         if self._struct_sig == st.struct_sig:
             return
         self._clear_solvers()
@@ -1164,7 +1185,7 @@ class _UltraWeakParabolicEngine:
         self.M_vu_r = (P_free @ self.M_vu_full).tocsc()
         self.B_stiff_r = (P_free @ B_full).tocsc()
 
-    def eval_total_rhs_y(self, t: float, st: _UWBCState) -> np.ndarray:
+    def eval_total_rhs_y(self, t: float, st: _UWBCState) -> FloatArray:
         assert self.P_free is not None
         ell_full = self._assemble_source_test_full(t).copy()
         for tag, terms, _ in st.d_specs:
@@ -1179,18 +1200,18 @@ class _UltraWeakParabolicEngine:
                 )
         return self.P_free @ ell_full
 
-    def apply_M(self, y: np.ndarray) -> np.ndarray:
+    def apply_M(self, y: FloatArray) -> FloatArray:
         assert self.M_vu_r is not None
         return self.M_vu_r @ y
 
-    def apply_A(self, y: np.ndarray) -> np.ndarray:
+    def apply_A(self, y: FloatArray) -> FloatArray:
         assert self.B_stiff_r is not None
         return self.B_stiff_r @ y
 
-    def to_full(self, y: np.ndarray) -> np.ndarray:
+    def to_full(self, y: FloatArray) -> FloatArray:
         return y.copy()
 
-    def to_y(self, u_full: np.ndarray) -> np.ndarray:
+    def to_y(self, u_full: FloatArray) -> FloatArray:
         return np.asarray(u_full, dtype=np.float64).copy()
 
     def _get_solver(self, alpha: float) -> FactorizedLinearSolver:
@@ -1218,7 +1239,7 @@ class _UltraWeakParabolicEngine:
         self._solvers[key] = solver
         return solver
 
-    def solve_impulse_jump(self, ell_full: np.ndarray) -> np.ndarray:
+    def solve_impulse_jump(self, ell_full: FloatArray) -> FloatArray:
         """Solve ultra-weak mass projection for trial-space state jump from test functional `ell_full`."""
         assert self.G_r is not None and self.P_free is not None
         rhs_y = self.P_free @ ell_full
@@ -1234,7 +1255,7 @@ class _UltraWeakParabolicEngine:
         if solver is not None:
             solver.close()
 
-    def solve_step(self, alpha: float, rhs_y: np.ndarray, st: _UWBCState) -> np.ndarray:
+    def solve_step(self, alpha: float, rhs_y: FloatArray, st: _UWBCState) -> FloatArray:
         assert self.G_r is not None
         n_tf = self.G_r.shape[0]
         n_tr = self.trial_space.n_dofs
@@ -1255,14 +1276,16 @@ class ParabolicProblem:
 
     def __init__(
         self,
-        space,
+        space: FunctionSpace | SpacePair,
         *,
         stiffness_form: BilinearForm | DGPoissonSIPGForm | DGPoissonRDGP0Form | UltraWeakPoissonForm | None = None,
         mass_form: BilinearForm | None = None,
-        source=None,
-        bc=None,
+        source: TimeSourceSpec = None,
+        bc: BCSpec = None,
         quad_order: int | None = None,
     ) -> None:
+        self.space: FunctionSpace
+        self.test_space: FunctionSpace | None
         if isinstance(space, (tuple, list)):
             if len(space) != 2:
                 raise ValueError(
@@ -1305,7 +1328,7 @@ class ParabolicProblem:
 
     def _assemble_base_matrices(
         self, quad_order: int | None, mass_lumping: bool
-    ) -> tuple[csc_matrix, csc_matrix, np.ndarray]:
+    ) -> tuple[csc_matrix, csc_matrix, FloatArray]:
         M_base = assemble_matrix(self.space, self.mass_form, quad_order=quad_order)
         if mass_lumping:
             M_base = lump_mass_matrix(M_base, space=self.space)
@@ -1319,22 +1342,22 @@ class ParabolicProblem:
 
     def solve(
         self,
-        u0: ScalarOrFn | LinearForm | Sequence[LinearForm] | np.ndarray,
+        u0: ScalarOrFn | LinearForm | Sequence[LinearForm] | FloatArray,
         t_span: tuple[float, float] = (0.0, 1.0),
         *,
         dt: float | None = None,
         n_steps: int | None = None,
-        method: str = "bdf2",
+        method: ParabolicMethod | str = "bdf2",
         theta: float | None = None,
         save_every: int = 1,
-        save_times: Sequence[float] | np.ndarray | None = None,
-        initial_projection: str = "l2_bc",
+        save_times: Sequence[float] | FloatArray | None = None,
+        initial_projection: InitialProjectionKind = "l2_bc",
         mass_lumping: bool = False,
-        backend: str = "auto",
-        preconditioner: str | None = "auto",
-        refine_steps: int | str = "auto",
+        backend: SolverBackend | str = "auto",
+        preconditioner: PreconditionerKind | str | None = "auto",
+        refine_steps: RefineStepsSpec = "auto",
         quad_order: int | None = None,
-        callback: Callable[[int, float, np.ndarray], None] | None = None,
+        callback: Callable[[int, float, FloatArray], None] | None = None,
     ) -> TimeDependentResult:
         """Integrate the parabolic PDE over ``t_span = (t0, T)``.
 
@@ -1393,7 +1416,7 @@ class ParabolicProblem:
         t0, t_end = float(times_grid[0]), float(times_grid[-1])
         total_steps = len(dts)
 
-        target_save_times: np.ndarray | None = None
+        target_save_times: FloatArray | None = None
         if save_times is not None:
             target_save_times = np.asarray(save_times, dtype=np.float64).ravel()
             if len(target_save_times) == 0:
@@ -1410,12 +1433,14 @@ class ParabolicProblem:
         )
         kappa = getattr(self.stiffness_form, "kappa", None)
 
+        engine: Any
         if self._is_ultra_weak:
             if mass_lumping:
                 raise ValueError("mass_lumping=True is not supported for ultra-weak parabolic formulations.")
+            assert self.test_space is not None
             assert isinstance(self.stiffness_form, UltraWeakPoissonForm)
             assert isinstance(self.mass_form, MassForm)
-            engine: _ParabolicOperatorEngine | _UltraWeakParabolicEngine = _UltraWeakParabolicEngine(
+            engine = _UltraWeakParabolicEngine(
                 self.space,
                 self.test_space,
                 self.stiffness_form,
@@ -1449,8 +1474,8 @@ class ParabolicProblem:
             )
             uw_diag_mode = False
 
-        imp_cache: dict[int, np.ndarray] = {}
-        imp_target_space = self.test_space if uw_diag_mode else self.space
+        imp_cache: dict[int, FloatArray] = {}
+        imp_target_space = self.test_space if (uw_diag_mode and self.test_space is not None) else self.space
 
         try:
             st_prev = engine.eval_bc_state(t0)
@@ -1493,14 +1518,14 @@ class ParabolicProblem:
                 u0_full = engine.to_full(y_curr)
 
             saved_times: list[float] = []
-            saved_sols: list[np.ndarray] = []
+            saved_sols: list[FloatArray] = []
             st_ptr = 0
 
             def _record_interval(
                 ta: float,
-                ua: np.ndarray,
+                ua: FloatArray,
                 tb: float,
-                ub: np.ndarray,
+                ub: FloatArray,
                 step_idx: int,
                 orig_idx: int = 0,
                 strict_upper: bool = False,
@@ -1547,8 +1572,8 @@ class ParabolicProblem:
 
             # Helper: single TR-BDF2 step from (t_a, y_a, st_a, b_a) -> (t_b, y_b, st_b, b_b)
             def _tr_bdf2_step(
-                t_a: float, t_b: float, y_a: np.ndarray, st_a, b_a: np.ndarray | None
-            ) -> tuple[np.ndarray, object, np.ndarray]:
+                t_a: float, t_b: float, y_a: FloatArray, st_a: Any, b_a: FloatArray | None
+            ) -> tuple[FloatArray, Any, FloatArray]:
                 dt_k = t_b - t_a
                 t_star = t_a + _TR_BDF2_GAMMA * dt_k
                 d_dt = _TR_BDF2_D * dt_k
@@ -1579,10 +1604,10 @@ class ParabolicProblem:
                 return y_b, st_b, b_b
 
             # History ring buffer for BDF2/BDF3 and cached previous RHS for theta/CN/TR-BDF2
-            y_hist: list[np.ndarray] = [y_curr]
+            y_hist: list[FloatArray] = [y_curr]
             t_hist: list[float] = [t0]
-            b_prev_y: np.ndarray | None = None
-            u_prev_full: np.ndarray = u0_full
+            b_prev_y: FloatArray | None = None
+            u_prev_full: FloatArray = u0_full
             startup_alpha_to_drop: float | None = None
             substep_age = 0
             orig_step_idx = 0
@@ -1749,7 +1774,7 @@ class ParabolicProblem:
                         callback(step + 1, t_np1, u_curr_full)
                     u_prev_full = u_curr_full
 
-            dt_out: float | np.ndarray = (
+            dt_out: float | FloatArray = (
                 float(dts[0]) if np.allclose(dts, dts[0], rtol=1e-12, atol=1e-15) else dts.copy()
             )
             return TimeDependentResult(
@@ -1783,16 +1808,16 @@ class HeatEquation(ParabolicProblem):
 
     def __init__(
         self,
-        space,
+        space: FunctionSpace | SpacePair,
         diffusivity: CoeffOrTensor = 1.0,
         *,
         capacity: ScalarOrFn = 1.0,
         velocity: VectorCoeff | None = None,
         reaction: ScalarOrFn = 0.0,
-        source=None,
-        bc=None,
+        source: TimeSourceSpec = None,
+        bc: BCSpec = None,
         dg_penalty: float = 10.0,
-        test_norm: str = "h2",
+        test_norm: TestNormKind = "h2",
         quad_order: int | None = None,
     ) -> None:
         self.diffusivity = diffusivity
@@ -1856,27 +1881,27 @@ class HeatEquation(ParabolicProblem):
 
 
 def solve_parabolic(
-    space,
-    u0: ScalarOrFn | LinearForm | Sequence[LinearForm] | np.ndarray,
+    space: FunctionSpace | SpacePair,
+    u0: ScalarOrFn | LinearForm | Sequence[LinearForm] | FloatArray,
     t_span: tuple[float, float] = (0.0, 1.0),
     *,
     dt: float | None = None,
     n_steps: int | None = None,
     stiffness_form: BilinearForm | DGPoissonSIPGForm | DGPoissonRDGP0Form | UltraWeakPoissonForm | None = None,
     mass_form: BilinearForm | None = None,
-    source=None,
-    bc=None,
-    method: str = "bdf2",
+    source: TimeSourceSpec = None,
+    bc: BCSpec = None,
+    method: ParabolicMethod | str = "bdf2",
     theta: float | None = None,
     save_every: int = 1,
-    save_times: Sequence[float] | np.ndarray | None = None,
-    initial_projection: str = "l2_bc",
+    save_times: Sequence[float] | FloatArray | None = None,
+    initial_projection: InitialProjectionKind = "l2_bc",
     mass_lumping: bool = False,
-    backend: str = "auto",
-    preconditioner: str | None = "auto",
-    refine_steps: int | str = "auto",
+    backend: SolverBackend | str = "auto",
+    preconditioner: PreconditionerKind | str | None = "auto",
+    refine_steps: RefineStepsSpec = "auto",
     quad_order: int | None = None,
-    callback: Callable[[int, float, np.ndarray], None] | None = None,
+    callback: Callable[[int, float, FloatArray], None] | None = None,
 ) -> TimeDependentResult:
     """Functional shortcut for :class:`ParabolicProblem`."""
     prob = ParabolicProblem(

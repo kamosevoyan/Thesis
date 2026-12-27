@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import math
 from functools import lru_cache
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
 
@@ -28,6 +29,7 @@ from fem.elements.base import (
 from fem.reference.cells import REFERENCE_QUAD
 from fem.transforms.dof_transform import hessian_theta_fwd, pushforward_scalar
 from fem.transforms.geometry import (
+    BernadouCurvedMap,
     FVSDiagonalMap,
     GeometryData,
     IsoparametricMap,
@@ -35,12 +37,17 @@ from fem.transforms.geometry import (
     quad_diagonal_intersections,
 )
 
+if TYPE_CHECKING:
+    from fem.mesh.mesh import Mesh
+    from fem.transforms.geometry import GeometryMap
+    from fem.typing import ArrayLike, BoolArray, FloatArray, IntArray
+
 # ---------------------------------------------------------------------------
 # Shared Bilinear H_F fallback helper for manual callers with compute_hess=False
 # ---------------------------------------------------------------------------
 
 
-def _ensure_bilinear_hess(geom: GeometryData, mesh, cell_indices: np.ndarray) -> GeometryData:
+def _ensure_bilinear_hess(geom: GeometryData, mesh: Mesh, cell_indices: IntArray) -> GeometryData:
     """Attach exact bilinear Q1 geometry Hessian H_F if missing when 2nd derivatives are requested."""
     if geom.H_F is not None:
         return geom
@@ -60,7 +67,7 @@ def _ensure_bilinear_hess(geom: GeometryData, mesh, cell_indices: np.ndarray) ->
 # ---------------------------------------------------------------------------
 
 
-def _bspline_sympy_polys(degree: int) -> tuple:
+def _bspline_sympy_polys(degree: int) -> tuple[Any, Any, Any, int, int, list[list[Any]]]:
     """Build exact SymPy Cox-de Boor polynomials per segment on [0, 1]."""
     import sympy as sp
     from sympy import Rational as R
@@ -102,7 +109,7 @@ def _bspline_sympy_polys(degree: int) -> tuple:
 
 
 @lru_cache(maxsize=4)
-def _bspline_piecewise_monomials(degree: int) -> tuple[int, int, np.ndarray]:
+def _bspline_piecewise_monomials(degree: int) -> tuple[int, int, FloatArray]:
     """Return `(n_basis, n_segs, coeffs)` of shape `(n_segs, n_basis, degree + 1)` via exact SymPy Cox-de Boor.
 
     coeffs[seg, j, m] is the exact float64 coefficient of t^m for 1D basis function b_j^p(t)
@@ -119,7 +126,7 @@ def _bspline_piecewise_monomials(degree: int) -> tuple[int, int, np.ndarray]:
 
 
 @lru_cache(maxsize=4)
-def _bspline_local_monomials(degree: int) -> tuple[int, int, np.ndarray]:
+def _bspline_local_monomials(degree: int) -> tuple[int, int, FloatArray]:
     """Return `(n_basis, n_segs, local_coeffs)` in segment-local u = n_segs * t - seg in [0, 1]."""
     sp, R, t, n_basis, n_segs, seg_exprs = _bspline_sympy_polys(degree)
     u = sp.Symbol("u")
@@ -134,7 +141,7 @@ def _bspline_local_monomials(degree: int) -> tuple[int, int, np.ndarray]:
 
 
 @lru_cache(maxsize=12)
-def _shift_scale_matrix(max_deg: int, n_segs: int) -> np.ndarray:
+def _shift_scale_matrix(max_deg: int, n_segs: int) -> FloatArray:
     """Return S[seg, m, r] mapping global t^m coeffs to local u^r (t = (seg + u) / n_segs)."""
     n = max_deg + 1
     S = np.zeros((n_segs, n, n), dtype=np.float64)
@@ -148,7 +155,7 @@ def _shift_scale_matrix(max_deg: int, n_segs: int) -> np.ndarray:
 
 
 @lru_cache(maxsize=4)
-def _seg_local_vandermonde_inv(degree: int) -> tuple[np.ndarray, np.ndarray]:
+def _seg_local_vandermonde_inv(degree: int) -> tuple[FloatArray, FloatArray]:
     """Return Chebyshev nodes u_q in (0, 1) and V_inv[r, q] recovering local u^r coeffs up to degree-1."""
     m = degree  # degree of wn is degree - 1 -> m = degree coefficients
     k = np.arange(m, dtype=np.float64)
@@ -158,8 +165,8 @@ def _seg_local_vandermonde_inv(degree: int) -> tuple[np.ndarray, np.ndarray]:
 
 
 def _eval_1d_bspline(
-    x: np.ndarray, degree: int, max_deriv: int, seg_ids: np.ndarray | None = None
-) -> tuple[np.ndarray, np.ndarray | None, np.ndarray | None]:
+    x: FloatArray, degree: int, max_deriv: int, seg_ids: IntArray | None = None
+) -> tuple[FloatArray, FloatArray | None, FloatArray | None]:
     """Evaluate 1D Brenner-Sung Bernstein/B-spline basis (and 1st/2nd derivatives) at x in [0, 1]."""
     n_basis, n_segs, coeffs = _bspline_piecewise_monomials(degree)
     n_q = len(x)
@@ -194,7 +201,7 @@ def _eval_1d_bspline(
 
 
 @lru_cache(maxsize=8)
-def _monomial_to_bernstein_matrix(deg: int) -> np.ndarray:
+def _monomial_to_bernstein_matrix(deg: int) -> FloatArray:
     """Return exact (deg+1, deg+1) upper-triangular matrix mapping u^r coeffs to Bernstein B_m^deg(u)."""
     T = np.zeros((deg + 1, deg + 1), dtype=np.float64)
     for r in range(deg + 1):
@@ -205,7 +212,7 @@ def _monomial_to_bernstein_matrix(deg: int) -> np.ndarray:
 
 
 @lru_cache(maxsize=4)
-def _bspline_local_bernstein(degree: int, ref_deg: int) -> np.ndarray:
+def _bspline_local_bernstein(degree: int, ref_deg: int) -> FloatArray:
     """Return exact segment-local Bernstein coeffs of 1D B-splines elevated to degree `ref_deg`."""
     sp, R, t, n_basis, n_segs, seg_exprs = _bspline_sympy_polys(degree)
     u = sp.Symbol("u")
@@ -225,8 +232,8 @@ def _bspline_local_bernstein(degree: int, ref_deg: int) -> np.ndarray:
 
 
 def _eval_1d_bernstein(
-    x: np.ndarray, degree: int, max_deriv: int
-) -> tuple[np.ndarray, np.ndarray | None, np.ndarray | None]:
+    x: FloatArray, degree: int, max_deriv: int
+) -> tuple[FloatArray, FloatArray | None, FloatArray | None]:
     """Evaluate 1D Bernstein basis B_m^degree(x) via de Casteljau (exact 0/1 endpoint vanishing)."""
     n_q = len(x)
     omx = 1.0 - x
@@ -263,12 +270,12 @@ def _eval_1d_bernstein(
 
 
 def _tensor_product_from_1d(
-    b1: np.ndarray,
-    b1_d: np.ndarray | None,
-    b1_dd: np.ndarray | None,
-    b2: np.ndarray,
-    b2_d: np.ndarray | None,
-    b2_dd: np.ndarray | None,
+    b1: FloatArray,
+    b1_d: FloatArray | None,
+    b1_dd: FloatArray | None,
+    b2: FloatArray,
+    b2_d: FloatArray | None,
+    b2_dd: FloatArray | None,
     max_deriv: int,
 ) -> Tabulation:
     """Assemble 2D tensor-product Tabulation from evaluated 1D basis & derivative arrays."""
@@ -299,10 +306,10 @@ def _tensor_product_from_1d(
 
 
 def _tabulate_tensor_bspline(
-    ref_pts: np.ndarray, degree: int, max_deriv: int, subcell_ids: np.ndarray | None = None
+    ref_pts: ArrayLike, degree: int, max_deriv: int, subcell_ids: IntArray | None = None
 ) -> Tabulation:
     """Tabulate tensor-product 2D Brenner-Sung basis b_{j1}(xi1) * b_{j2}(xi2), flat idx = j1 * n + j2."""
-    ref_pts = np.asarray(ref_pts, dtype=np.float64)
+    pts = np.asarray(ref_pts, dtype=np.float64)
     _, n_segs, _ = _bspline_piecewise_monomials(degree)
     if subcell_ids is not None and n_segs > 1:
         sub_arr = np.asarray(subcell_ids, dtype=np.int64)
@@ -312,8 +319,8 @@ def _tabulate_tensor_bspline(
         seg1 = None
         seg2 = None
 
-    b1, b1_d, b1_dd = _eval_1d_bspline(ref_pts[:, 0], degree, max_deriv, seg_ids=seg1)
-    b2, b2_d, b2_dd = _eval_1d_bspline(ref_pts[:, 1], degree, max_deriv, seg_ids=seg2)
+    b1, b1_d, b1_dd = _eval_1d_bspline(pts[:, 0], degree, max_deriv, seg_ids=seg1)
+    b2, b2_d, b2_dd = _eval_1d_bspline(pts[:, 1], degree, max_deriv, seg_ids=seg2)
     return _tensor_product_from_1d(b1, b1_d, b1_dd, b2, b2_d, b2_dd, max_deriv)
 
 
@@ -335,7 +342,7 @@ def _bs_interior_ref_coords(degree: int) -> tuple[tuple[float, float], ...]:
 
 
 @lru_cache(maxsize=4)
-def _bs_interior_nodalization(degree: int) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+def _bs_interior_nodalization(degree: int) -> tuple[FloatArray, IntArray, FloatArray]:
     """Precompute `(B_eval_all, bub_flat_indices, A_bub_inv_T)` for nodal face evaluation DOFs."""
     n = 11 - degree
     pts = np.asarray(_bs_interior_ref_coords(degree), dtype=np.float64)
@@ -348,14 +355,14 @@ def _bs_interior_nodalization(degree: int) -> tuple[np.ndarray, np.ndarray, np.n
     return B_all, bub_indices, W_bub
 
 
-def _rot_bs(C: np.ndarray, v: int) -> np.ndarray:
+def _rot_bs(C: FloatArray, v: int) -> FloatArray:
     """Apply Kapl-Sangalli-Takacs local rotation operator R_{v+1} on array of shape (N_c, n, n)."""
     if v == 0:
         return C
     return np.rot90(C, k=v, axes=(1, 2))
 
 
-def _brenner_sung_M(mesh, cell_indices: np.ndarray, degree: int) -> np.ndarray:
+def _brenner_sung_M(mesh: Mesh, cell_indices: IntArray, degree: int) -> FloatArray:
     """Build vectorized Brenner-Sung basis coefficient matrix M_K of shape (N_c, 28 + (7-p)^2, (11-p)^2)."""
     X = mesh.points[mesh.cells[cell_indices]]  # (N_c, 4, 2)
     n_c = X.shape[0]
@@ -607,15 +614,23 @@ class _BaseBrennerSungQuad(FiniteElement):
     supported_curved_degrees = ()
     bs_degree: int
 
-    def tabulate(self, ref_pts: np.ndarray, max_deriv: int = 1, subcell_ids: np.ndarray | None = None) -> Tabulation:
+    def tabulate(self, ref_pts: ArrayLike, max_deriv: int = 1, subcell_ids: IntArray | None = None) -> Tabulation:
         return _tabulate_tensor_bspline(ref_pts, self.bs_degree, max_deriv, subcell_ids=subcell_ids)
 
-    def transform_matrix(self, mesh, cell_indices: np.ndarray, geometry_map=None) -> np.ndarray:
+    def transform_matrix(
+        self, mesh: Mesh, cell_indices: IntArray, geometry_map: GeometryMap | None = None
+    ) -> FloatArray:
         validate_curved_geometry_map(self, geometry_map, mesh=mesh, cell_indices=cell_indices)
         return _brenner_sung_M(mesh, cell_indices, self.bs_degree)
 
     def pushforward(
-        self, tab: Tabulation, geom, mesh, cell_indices: np.ndarray, is_affine: bool = False, geometry_map=None
+        self,
+        tab: Tabulation,
+        geom: GeometryData,
+        mesh: Mesh,
+        cell_indices: IntArray,
+        is_affine: bool = False,
+        geometry_map: GeometryMap | None = None,
     ) -> PhysicalBasis:
         M = self.transform_matrix(mesh, cell_indices)
         g_use = _ensure_bilinear_hess(geom, mesh, cell_indices) if tab.hess is not None else geom
@@ -680,7 +695,7 @@ class BrennerSungQ3(_BaseBrennerSungQuad):
 
 
 @lru_cache(maxsize=8)
-def _tensor_monomial_basis(ref_deg: int) -> tuple[list[tuple[int, int]], np.ndarray]:
+def _tensor_monomial_basis(ref_deg: int) -> tuple[list[tuple[int, int]], FloatArray]:
     """Return cached tensor-product monomial exponents [(p, q)] and identity coefficient matrix."""
     n1d = ref_deg + 1
     exps = [(p, q) for p in range(n1d) for q in range(n1d)]
@@ -688,12 +703,12 @@ def _tensor_monomial_basis(ref_deg: int) -> tuple[list[tuple[int, int]], np.ndar
 
 
 def _quad_curved_geom_terms(
-    mesh, cell_indices: np.ndarray, geometry_map, X: np.ndarray, n_phys: int
-) -> tuple[bool, np.ndarray | None, np.ndarray, np.ndarray | None]:
+    mesh: Mesh, cell_indices: IntArray, geometry_map: GeometryMap | None, X: FloatArray, n_phys: int
+) -> tuple[bool, BoolArray | None, FloatArray, FloatArray | None]:
     """Compute exact degree-5 transverse Jacobian dF/dnu_ref and corner reference DOF map for quad Coons-Gordon."""
     n_c = X.shape[0]
     c2e = mesh.cell_to_edges[cell_indices]
-    curved_edge_mask = getattr(geometry_map, "curved_edge_mask", None)
+    curved_edge_mask = geometry_map.curved_edge_mask if isinstance(geometry_map, BernadouCurvedMap) else None
     has_any_curved = curved_edge_mask is not None and bool(np.any(curved_edge_mask[c2e]))
 
     v0, v1, v2, v3 = X[:, 0], X[:, 1], X[:, 2], X[:, 3]
@@ -715,6 +730,7 @@ def _quad_curved_geom_terms(
     if not has_any_curved:
         return False, None, d_nu_poly, None
 
+    assert isinstance(geometry_map, BernadouCurvedMap)
     qd = geometry_map._quad_delta[cell_indices]  # (N_c, 4, 2, 6)
     qd_t = np.swapaxes(qd, -1, -2)  # (N_c, 4, 6, 2)
     qd_d0 = qd_t[:, :, 1, :]
@@ -753,24 +769,24 @@ def _quad_curved_geom_terms(
 
 
 def _quad_curved_side_hermite(
-    mesh,
-    cell_indices: np.ndarray,
-    geometry_map,
-    V_ref_v: np.ndarray,
-    c2e: np.ndarray,
+    mesh: Mesh,
+    cell_indices: IntArray,
+    geometry_map: GeometryMap,
+    V_ref_v: FloatArray,
+    c2e: IntArray,
     le: int,
     va: int,
     vb: int,
     tau_ref: tuple[float, float],
     nu_ref: tuple[float, float],
-    cv_pos: np.ndarray,
+    cv_pos: IntArray,
     with_edge_dofs: bool,
     n_phys: int,
-    C_p5: np.ndarray,
-    C_p5_der: np.ndarray,
-    C_p4: np.ndarray,
-    C_p3: np.ndarray,
-) -> tuple[np.ndarray, np.ndarray]:
+    C_p5: FloatArray,
+    C_p5_der: FloatArray,
+    C_p4: FloatArray,
+    C_p3: FloatArray,
+) -> tuple[FloatArray, FloatArray]:
     """Compute reference quintic boundary value (fs_c) and normal-slope (gs_c) polynomials on curved edge `cv_pos`."""
     tx, ty = float(tau_ref[0]), float(tau_ref[1])
     nx_r, ny_r = float(nu_ref[0]), float(nu_ref[1])
@@ -802,7 +818,7 @@ def _quad_curved_side_hermite(
         t_b = np.einsum("cab,b->ca", J_m, np.array([tx, ty], dtype=np.float64))
         t_b_sq = np.sum(t_b * t_b, axis=-1)
         d_b = np.einsum("cab,b->ca", J_m, np.array([nx_r, ny_r], dtype=np.float64))
-        if hasattr(geometry_map, "curved_edge_midpoint_normals"):
+        if isinstance(geometry_map, BernadouCurvedMap):
             n_b = geometry_map.curved_edge_midpoint_normals(c2e[cv_pos, le])
         else:
             n_b = mesh.edge_normals[c2e[cv_pos, le]]
@@ -818,16 +834,16 @@ def _quad_curved_side_hermite(
 
 
 def _coons_gordon_corner_matrix(
-    f1_lo: np.ndarray,
-    f1_hi: np.ndarray,
-    f3_lo: np.ndarray,
-    f3_hi: np.ndarray,
-    g1_lo: np.ndarray,
-    g1_hi: np.ndarray,
-    g3_lo: np.ndarray,
-    g3_hi: np.ndarray,
+    f1_lo: FloatArray,
+    f1_hi: FloatArray,
+    f3_lo: FloatArray,
+    f3_hi: FloatArray,
+    g1_lo: FloatArray,
+    g1_hi: FloatArray,
+    g3_lo: FloatArray,
+    g3_hi: FloatArray,
     deriv_scale: float = 1.0,
-) -> np.ndarray:
+) -> FloatArray:
     """Assemble 4x4 corner Hermite tensor matrix C_corner matching [h1, h2, h3, h4] x [h1, h2, h3, h4]."""
     n_c, n_phys, n1d = f1_lo.shape
     p_der = deriv_scale * np.arange(1, n1d, dtype=np.float64)
@@ -856,18 +872,18 @@ def _coons_gordon_corner_matrix(
 
 
 def _coons_gordon_blend_block(
-    f1: np.ndarray,
-    f2: np.ndarray,
-    f3: np.ndarray,
-    f4: np.ndarray,
-    g1: np.ndarray,
-    g2: np.ndarray,
-    g3: np.ndarray,
-    g4: np.ndarray,
-    H_x: np.ndarray,
-    H_y: np.ndarray,
-    C_corner: np.ndarray,
-) -> np.ndarray:
+    f1: FloatArray,
+    f2: FloatArray,
+    f3: FloatArray,
+    f4: FloatArray,
+    g1: FloatArray,
+    g2: FloatArray,
+    g3: FloatArray,
+    g4: FloatArray,
+    H_x: FloatArray,
+    H_y: FloatArray,
+    C_corner: FloatArray,
+) -> FloatArray:
     """Assemble Coons-Gordon bivariate polynomial tensor P_xi + P_eta - P_xi P_eta."""
     return (
         H_x[0][None, None, :, None] * f4[:, :, None, :]
@@ -883,7 +899,7 @@ def _coons_gordon_blend_block(
 
 
 @lru_cache(maxsize=1)
-def _cq_1d_polynomial_tables() -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+def _cq_1d_polynomial_tables() -> tuple[FloatArray, FloatArray, FloatArray, FloatArray, FloatArray]:
     """Return exact 1D monomial coeff tables padded to degree 5: (H_blend, C_p5, C_p5_der, C_p3, C_p4)."""
     # Cubic Hermite blending functions on [0, 1] in monomial basis [1, t, t^2, t^3, t^4, t^5]
     # h1 = (1-t)^2(1+2t) = 1 - 3 t^2 + 2 t^3
@@ -939,8 +955,8 @@ def _cq_1d_polynomial_tables() -> tuple[np.ndarray, np.ndarray, np.ndarray, np.n
 
 
 def _wu_xing_liu_M(
-    mesh, cell_indices: np.ndarray, with_edge_dofs: bool, geometry_map=None, ref_deg: int = 5
-) -> np.ndarray:
+    mesh: Mesh, cell_indices: IntArray, with_edge_dofs: bool, geometry_map: GeometryMap | None = None, ref_deg: int = 5
+) -> FloatArray:
     """Build vectorized Coons-Gordon blending matrix M_K of shape (N_c, 24|28, (ref_deg+1)^2)."""
     H_blend_6, C_p5, C_p5_der, C_p3, C_p4 = _cq_1d_polynomial_tables()
     n1d = ref_deg + 1
@@ -1016,7 +1032,7 @@ def _wu_xing_liu_M(
                 gs[:, :, k1 + k2] += np.einsum("cpa,ca->cp", grad_w[:, :, k1, :], d_nu[:, k2, :])
 
         if has_any_curved:
-            assert curved_edge_mask is not None and V_ref_v is not None
+            assert geometry_map is not None and curved_edge_mask is not None and V_ref_v is not None
             cv_pos = np.where(curved_edge_mask[c2e[:, le]])[0]
             if len(cv_pos) > 0:
                 fs_c, gs_c = _quad_curved_side_hermite(
@@ -1052,7 +1068,9 @@ def _wu_xing_liu_M(
     return W_mat.reshape(n_c, n_phys, n1d * n1d)
 
 
-def _curved_brenner_sung_M(mesh, cell_indices: np.ndarray, degree: int, geometry_map=None) -> np.ndarray:
+def _curved_brenner_sung_M(
+    mesh: Mesh, cell_indices: IntArray, degree: int, geometry_map: GeometryMap | None = None
+) -> FloatArray:
     """Build C1-compatible curved Brenner-Sung transition matrix M_K in local subcell coordinates."""
     from fem.elements.lagrange import LagrangeQ1
 
@@ -1152,6 +1170,7 @@ def _curved_brenner_sung_M(mesh, cell_indices: np.ndarray, degree: int, geometry
                 s_y = np.full(len(ts), sy_s, dtype=np.int64)
                 b1, b1d, _ = _eval_1d_bspline(ref_s[:, 0], degree, 1, seg_ids=s_x)
                 b2, b2d, _ = _eval_1d_bspline(ref_s[:, 1], degree, 1, seg_ids=s_y)
+                assert b1d is not None and b2d is not None
                 g_ref = np.stack(
                     [
                         (b1d[:, :, None] * b2[:, None, :]).reshape(len(ts), n_bs * n_bs),
@@ -1176,7 +1195,7 @@ def _curved_brenner_sung_M(mesh, cell_indices: np.ndarray, degree: int, geometry
                         )
 
         if len(cv_pos) > 0:
-            assert V_ref_v is not None
+            assert geometry_map is not None and V_ref_v is not None
             fs_c, gs_c = _quad_curved_side_hermite(
                 mesh,
                 cell_indices,
@@ -1283,25 +1302,33 @@ class _BaseWuXingLiuQuad(FiniteElement):
     default_quad_order = 10
     max_supported_deriv = 2
     continuity_order = 1
-    supported_curved_degrees = ()
+    supported_curved_degrees: tuple[int, ...] | None = ()
     is_macro = False
     macro_mode = None
     uses_geometry_map_in_transform = True
     with_edge_dofs: bool
     ref_deg: int = 5
 
-    def tabulate(self, ref_pts: np.ndarray, max_deriv: int = 1, subcell_ids: np.ndarray | None = None) -> Tabulation:
+    def tabulate(self, ref_pts: ArrayLike, max_deriv: int = 1, subcell_ids: IntArray | None = None) -> Tabulation:
         exps, eye = _tensor_monomial_basis(self.ref_deg)
         return _eval_monomial_basis_2d(np.asarray(ref_pts, dtype=np.float64), exps, eye, max_deriv)
 
-    def transform_matrix(self, mesh, cell_indices: np.ndarray, geometry_map=None) -> np.ndarray:
+    def transform_matrix(
+        self, mesh: Mesh, cell_indices: IntArray, geometry_map: GeometryMap | None = None
+    ) -> FloatArray:
         validate_curved_geometry_map(self, geometry_map, mesh=mesh, cell_indices=cell_indices)
         return _wu_xing_liu_M(
             mesh, cell_indices, with_edge_dofs=self.with_edge_dofs, geometry_map=geometry_map, ref_deg=self.ref_deg
         )
 
     def pushforward(
-        self, tab: Tabulation, geom, mesh, cell_indices: np.ndarray, is_affine: bool = False, geometry_map=None
+        self,
+        tab: Tabulation,
+        geom: GeometryData,
+        mesh: Mesh,
+        cell_indices: IntArray,
+        is_affine: bool = False,
+        geometry_map: GeometryMap | None = None,
     ) -> PhysicalBasis:
         M = self.transform_matrix(mesh, cell_indices, geometry_map=geometry_map)
         g_use = _ensure_bilinear_hess(geom, mesh, cell_indices) if tab.hess is not None else geom
@@ -1361,7 +1388,7 @@ class _BaseCurvedBrennerSungQuad(FiniteElement):
     ref_deg: int
     n_segs: int
 
-    def tabulate(self, ref_pts: np.ndarray, max_deriv: int = 1, subcell_ids: np.ndarray | None = None) -> Tabulation:
+    def tabulate(self, ref_pts: ArrayLike, max_deriv: int = 1, subcell_ids: IntArray | None = None) -> Tabulation:
         pts = np.asarray(ref_pts, dtype=np.float64)
         n_segs = self.n_segs
         if n_segs == 1:
@@ -1402,12 +1429,20 @@ class _BaseCurvedBrennerSungQuad(FiniteElement):
                 hess[mask, s0:s1] = (n_segs * n_segs) * base_tab.hess[mask]
         return Tabulation(values=vals, grads=grads, hess=hess)
 
-    def transform_matrix(self, mesh, cell_indices: np.ndarray, geometry_map=None) -> np.ndarray:
+    def transform_matrix(
+        self, mesh: Mesh, cell_indices: IntArray, geometry_map: GeometryMap | None = None
+    ) -> FloatArray:
         validate_curved_geometry_map(self, geometry_map, mesh=mesh, cell_indices=cell_indices)
         return _curved_brenner_sung_M(mesh, cell_indices, self.bs_degree, geometry_map=geometry_map)
 
     def pushforward(
-        self, tab: Tabulation, geom, mesh, cell_indices: np.ndarray, is_affine: bool = False, geometry_map=None
+        self,
+        tab: Tabulation,
+        geom: GeometryData,
+        mesh: Mesh,
+        cell_indices: IntArray,
+        is_affine: bool = False,
+        geometry_map: GeometryMap | None = None,
     ) -> PhysicalBasis:
         M = self.transform_matrix(mesh, cell_indices, geometry_map=geometry_map)
         g_use = _ensure_bilinear_hess(geom, mesh, cell_indices) if tab.hess is not None else geom
@@ -1484,7 +1519,7 @@ _FVS_BERN_MULT: tuple[float, ...] = tuple(
 )
 
 # Linear barycentric coordinate derivatives d(l0, l1, l2)/d(xi, eta) on each ref sub-triangle m=0..3
-_FVS_DL_DXI: tuple[np.ndarray, ...] = (
+_FVS_DL_DXI: tuple[FloatArray, ...] = (
     np.array([[-1.0, -1.0], [1.0, -1.0], [0.0, 2.0]], dtype=np.float64),  # m=0: 1-x-y, x-y, 2y
     np.array([[1.0, -1.0], [1.0, 1.0], [-2.0, 0.0]], dtype=np.float64),  # m=1: x-y, x+y-1, 2-2x
     np.array([[1.0, 1.0], [-1.0, 1.0], [0.0, -2.0]], dtype=np.float64),  # m=2: x+y-1, y-x, 2-2y
@@ -1493,8 +1528,8 @@ _FVS_DL_DXI: tuple[np.ndarray, ...] = (
 
 
 def _eval_cubic_bernstein_subtri(
-    l0: np.ndarray, l1: np.ndarray, l2: np.ndarray, dl_dxi: np.ndarray, max_deriv: int
-) -> tuple[np.ndarray, np.ndarray | None, np.ndarray | None]:
+    l0: FloatArray, l1: FloatArray, l2: FloatArray, dl_dxi: FloatArray, max_deriv: int
+) -> tuple[FloatArray, FloatArray | None, FloatArray | None]:
     """Evaluate 10 cubic Bernstein polynomials and their (xi, eta) derivatives on one ref sub-triangle."""
     n_q = len(l0)
     ls = (l0, l1, l2)
@@ -1546,11 +1581,11 @@ def _eval_cubic_bernstein_subtri(
     return vals, grads, hess
 
 
-def _fvs_quad_M(mesh, cell_indices: np.ndarray) -> np.ndarray:
+def _fvs_quad_M(mesh: Mesh, cell_indices: IntArray) -> FloatArray:
     """Build exact closed-form (N_c, 16, 40) Bernstein-Bezier coefficient matrix for FVS macro-quad."""
     cells = mesh.cells[cell_indices]
     X = mesh.points[cells]  # (N_c, 4, 2)
-    O, alpha, beta = quad_diagonal_intersections(mesh.points, cells)
+    diag_o, alpha, beta = quad_diagonal_intersections(mesh.points, cells)
     n_c = X.shape[0]
     c2e = mesh.cell_to_edges[cell_indices]  # (N_c, 4)
     n_glob = mesh.edge_normals[c2e]  # (N_c, 4, 2)
@@ -1563,7 +1598,7 @@ def _fvs_quad_M(mesh, cell_indices: np.ndarray) -> np.ndarray:
     d_jet = np.zeros((n_c, 4, 16), dtype=np.float64)
     for m in range(4):
         d_jet[:, m, 3 * m] = 1.0
-        d_jet[:, m, 3 * m + 1 : 3 * m + 3] = (O - X[:, m]) / 3.0
+        d_jet[:, m, 3 * m + 1 : 3 * m + 3] = (diag_o - X[:, m]) / 3.0
 
     c111 = np.zeros((n_c, 4, 16), dtype=np.float64)
 
@@ -1596,7 +1631,7 @@ def _fvs_quad_M(mesh, cell_indices: np.ndarray) -> np.ndarray:
 
         # Midpoint vector O - M_AB = mu * tau + nu * n_m
         M_ab = 0.5 * (va + vb)
-        v_mo = O - M_ab
+        v_mo = diag_o - M_ab
         mu = np.sum(v_mo * tau, axis=-1)  # (N_c,)
         nu = np.sum(v_mo * n_m, axis=-1)  # (N_c,)
 
@@ -1655,18 +1690,16 @@ class FVSQuad(FiniteElement):
     macro_mode = "quad_diag"
     dof_layout = DofLayout(vertex_dofs=("u", "ux", "uy"), edge_dofs=("dn",))
 
-    def tabulate(self, ref_pts: np.ndarray, max_deriv: int = 1, subcell_ids: np.ndarray | None = None) -> Tabulation:
-        ref_pts = np.asarray(ref_pts, dtype=np.float64)
-        sids = (
-            classify_quad_diag_subtriangles(ref_pts) if subcell_ids is None else np.asarray(subcell_ids, dtype=np.int64)
-        )
-        n_q = ref_pts.shape[0]
+    def tabulate(self, ref_pts: ArrayLike, max_deriv: int = 1, subcell_ids: IntArray | None = None) -> Tabulation:
+        pts = np.asarray(ref_pts, dtype=np.float64)
+        sids = classify_quad_diag_subtriangles(pts) if subcell_ids is None else np.asarray(subcell_ids, dtype=np.int64)
+        n_q = pts.shape[0]
         vals = np.zeros((n_q, 40), dtype=np.float64)
         grads = np.zeros((n_q, 40, 2), dtype=np.float64) if max_deriv >= 1 else None
         hess = np.zeros((n_q, 40, 2, 2), dtype=np.float64) if max_deriv >= 2 else None
 
-        xi = ref_pts[:, 0]
-        eta = ref_pts[:, 1]
+        xi = pts[:, 0]
+        eta = pts[:, 1]
         for m in range(4):
             mask = sids == m
             if not np.any(mask):
@@ -1692,12 +1725,20 @@ class FVSQuad(FiniteElement):
 
         return Tabulation(values=vals, grads=grads, hess=hess)
 
-    def transform_matrix(self, mesh, cell_indices: np.ndarray, geometry_map=None) -> np.ndarray:
+    def transform_matrix(
+        self, mesh: Mesh, cell_indices: IntArray, geometry_map: GeometryMap | None = None
+    ) -> FloatArray:
         validate_curved_geometry_map(self, geometry_map, mesh=mesh, cell_indices=cell_indices)
         return _fvs_quad_M(mesh, cell_indices)
 
     def pushforward(
-        self, tab: Tabulation, geom, mesh, cell_indices: np.ndarray, is_affine: bool = False, geometry_map=None
+        self,
+        tab: Tabulation,
+        geom: GeometryData,
+        mesh: Mesh,
+        cell_indices: IntArray,
+        is_affine: bool = False,
+        geometry_map: GeometryMap | None = None,
     ) -> PhysicalBasis:
         """Push forward FVS sub-triangle cubics using exact per-subtriangle affine Jacobians (H_F = 0)."""
         M = self.transform_matrix(mesh, cell_indices)  # (N_c, 16, 40)

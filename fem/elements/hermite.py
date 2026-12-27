@@ -2,13 +2,27 @@
 
 from __future__ import annotations
 
+from typing import TYPE_CHECKING, Any
+
 import numpy as np
 import sympy as sp
 from sympy import Rational as R
 
-from fem.elements.base import DofLayout, SympyPolynomialElement, monomial_exponents_2d, solve_vandermonde_2d
+from fem.elements.base import (
+    DofLayout,
+    PhysicalBasis,
+    SympyPolynomialElement,
+    Tabulation,
+    monomial_exponents_2d,
+    solve_vandermonde_2d,
+)
 from fem.reference.cells import REFERENCE_QUAD, REFERENCE_TRIANGLE
 from fem.transforms.dof_transform import bicubic_hermite_quad_M, hermite_triangle_M
+
+if TYPE_CHECKING:
+    from fem.mesh.mesh import Mesh
+    from fem.transforms.geometry import GeometryData, GeometryMap
+    from fem.typing import FloatArray, IntArray
 
 
 class CubicHermiteTriangle(SympyPolynomialElement):
@@ -22,7 +36,7 @@ class CubicHermiteTriangle(SympyPolynomialElement):
     supported_curved_degrees = ()
     dof_layout = DofLayout(vertex_dofs=("u", "ux", "uy"))
 
-    def _build_monomial_coeffs(self):
+    def _build_monomial_coeffs(self) -> tuple[list[tuple[int, int]], FloatArray]:
         exps = monomial_exponents_2d(3)
         rx, ry = sp.symbols("x y")
         p1, p2, p3 = rx, ry, R(1) - rx - ry
@@ -49,7 +63,9 @@ class CubicHermiteTriangle(SympyPolynomialElement):
                 C[i, j] = float(poly.coeff_monomial(rx**px * ry**py))
         return exps, C
 
-    def transform_matrix(self, mesh, cell_indices: np.ndarray) -> np.ndarray:
+    def transform_matrix(
+        self, mesh: Mesh, cell_indices: IntArray, geometry_map: GeometryMap | None = None
+    ) -> FloatArray:
         return hermite_triangle_M(mesh, cell_indices)
 
 
@@ -64,11 +80,11 @@ class CubicHermiteTriangleFull(SympyPolynomialElement):
     supported_curved_degrees = ()
     dof_layout = DofLayout(vertex_dofs=("u", "ux", "uy"), cell_dofs=("u_center",))
 
-    def _build_monomial_coeffs(self):
+    def _build_monomial_coeffs(self) -> tuple[list[tuple[int, int]], FloatArray]:
         exps = monomial_exponents_2d(3)
         verts = [(0, 0), (1, 0), (0, 1)]
 
-        def eval_dofs(m, x, y):
+        def eval_dofs(m: Any, x: Any, y: Any) -> list[Any]:
             dx = m.diff(x)
             dy = m.diff(y)
             vals = []
@@ -80,7 +96,9 @@ class CubicHermiteTriangleFull(SympyPolynomialElement):
         C = solve_vandermonde_2d(exps, eval_dofs)
         return exps, C
 
-    def transform_matrix(self, mesh, cell_indices: np.ndarray) -> np.ndarray:
+    def transform_matrix(
+        self, mesh: Mesh, cell_indices: IntArray, geometry_map: GeometryMap | None = None
+    ) -> FloatArray:
         M9 = hermite_triangle_M(mesh, cell_indices)
         n_c = M9.shape[0]
         M10 = np.zeros((n_c, 10, 10), dtype=np.float64)
@@ -102,11 +120,11 @@ class BicubicHermiteQuad(SympyPolynomialElement):
     requires_cartesian_rect = True
     dof_layout = DofLayout(vertex_dofs=("u", "ux", "uy", "uxy"))
 
-    def _build_monomial_coeffs(self):
+    def _build_monomial_coeffs(self) -> tuple[list[tuple[int, int]], FloatArray]:
         exps = [(i, j) for i in range(4) for j in range(4)]
         verts = [(0, 0), (1, 0), (1, 1), (0, 1)]
 
-        def eval_dofs(m, x, y):
+        def eval_dofs(m: Any, x: Any, y: Any) -> list[Any]:
             dx = m.diff(x)
             dy = m.diff(y)
             dxy = dx.diff(y)
@@ -120,10 +138,20 @@ class BicubicHermiteQuad(SympyPolynomialElement):
         C = solve_vandermonde_2d(exps, eval_dofs)
         return exps, C
 
-    def transform_matrix(self, mesh, cell_indices: np.ndarray) -> np.ndarray:
+    def transform_matrix(
+        self, mesh: Mesh, cell_indices: IntArray, geometry_map: GeometryMap | None = None
+    ) -> FloatArray:
         return bicubic_hermite_quad_M(mesh, cell_indices)
 
-    def pushforward(self, tab, geom, mesh, cell_indices, is_affine=True, geometry_map=None):
+    def pushforward(
+        self,
+        tab: Tabulation,
+        geom: GeometryData,
+        mesh: Mesh,
+        cell_indices: IntArray,
+        is_affine: bool = True,
+        geometry_map: GeometryMap | None = None,
+    ) -> PhysicalBasis:
         # On Cartesian rectangles, Q1 map is strictly affine (D^2 F == 0).
         X = mesh.points[mesh.cells[cell_indices]]
         off1 = np.max(np.abs(X[:, 1, 1] - X[:, 0, 1]))

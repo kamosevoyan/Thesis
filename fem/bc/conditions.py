@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Callable, Sequence, Union
+from typing import TYPE_CHECKING, cast
 
 import numpy as np
 from scipy.sparse import bmat, csc_matrix, diags, lil_matrix
@@ -19,15 +19,33 @@ from fem.forms.linear import (
 )
 from fem.reference.quadrature import validate_quad_order
 
-ScalarOrFn = Union[float, int, Callable[..., np.ndarray]]
+if TYPE_CHECKING:
+    from collections.abc import Callable, Sequence
+    from typing import Literal, Protocol, TypeAlias
+
+    from fem.mesh.mesh import Mesh
+    from fem.space.function_space import FunctionSpace
+    from fem.typing import ArrayLike, CoeffOrTensor, DirichletMethod, FloatArray, IntArray, ScalarOrFn
+
+    GradFn: TypeAlias = Callable[..., tuple[FloatArray, FloatArray] | FloatArray]
+    HessFn: TypeAlias = Callable[..., tuple[FloatArray, FloatArray, FloatArray] | FloatArray]
+
+    class _WeakBCProtocol(Protocol):
+        def build_boundary_terms(self) -> tuple[csc_matrix, FloatArray]: ...
+        def build_boundary_rhs(self) -> FloatArray: ...
+
+    class _StrongBCProtocol(Protocol):
+        def collect_block_constraints(
+            self,
+        ) -> tuple[dict[int, float], dict[tuple[int, ...], list[tuple[FloatArray, float]]]]: ...
 
 
-def _validate_bc_tag(space, tag: str, bc_name: str) -> None:
+def _validate_bc_tag(space: FunctionSpace, tag: str, bc_name: str) -> None:
     if tag not in space.mesh.facet_tags:
         raise KeyError(f"{bc_name}: unknown boundary tag '{tag}'. Available: {list(space.mesh.facet_tags)}")
 
 
-def _validate_plate_bc_space(space, bc_name: str) -> None:
+def _validate_plate_bc_space(space: FunctionSpace, bc_name: str) -> None:
     if space.mesh.dim != 2:
         raise ValueError(f"{bc_name} requires a 2D mesh, got dim={space.mesh.dim}.")
     el = space.element
@@ -40,7 +58,7 @@ def _validate_plate_bc_space(space, bc_name: str) -> None:
 
 
 def _bc_smooth_arg(
-    value: ScalarOrFn | PointSourceLinearForm | None, points
+    value: ScalarOrFn | PointSourceLinearForm | None, points: ArrayLike | None
 ) -> ScalarOrFn | PointSourceLinearForm | None:
     """Drop default scalar 0.0 smooth field when distributional `points` are provided."""
     if (
@@ -57,21 +75,21 @@ def _bc_smooth_arg(
 class BoundaryCondition:
     """Common interface for all essential, natural, weak, periodic, saddle-point, and composite BCs."""
 
-    space: object
+    space: FunctionSpace
 
-    def apply(self, A: csc_matrix, b: np.ndarray) -> tuple[csc_matrix, np.ndarray]:
+    def apply(self, A: csc_matrix, b: FloatArray) -> tuple[csc_matrix, FloatArray]:
         raise NotImplementedError
 
     def apply_matrix(self, A: csc_matrix) -> csc_matrix:
         return A
 
-    def recover(self, u: np.ndarray) -> np.ndarray:
+    def recover(self, u: FloatArray) -> FloatArray:
         return u
 
 
 def _apply_symmetric_elimination(
-    A: csc_matrix, b: np.ndarray, bc_dofs: np.ndarray, bc_vals: np.ndarray
-) -> tuple[csc_matrix, np.ndarray]:
+    A: csc_matrix, b: FloatArray, bc_dofs: IntArray, bc_vals: FloatArray
+) -> tuple[csc_matrix, FloatArray]:
     """Enforce u[bc_dofs] = bc_vals symmetrically: zero rows & cols, diag = 1, lift RHS."""
     if len(bc_dofs) == 0:
         return A, b
@@ -91,8 +109,8 @@ def _apply_symmetric_elimination(
 
 
 def _apply_bc_transform(
-    A: csc_matrix, b: np.ndarray, Q: csc_matrix | None, bc_dofs: np.ndarray, bc_vals: np.ndarray
-) -> tuple[csc_matrix, np.ndarray]:
+    A: csc_matrix, b: FloatArray, Q: csc_matrix | None, bc_dofs: IntArray, bc_vals: FloatArray
+) -> tuple[csc_matrix, FloatArray]:
     """Rotate (A, b) by optional orthogonal Q and symmetrically eliminate constrained DOFs."""
     A_cur = (Q @ A @ Q.T).tocsc() if Q is not None else A
     b_cur = (Q @ b) if Q is not None else b
@@ -100,11 +118,8 @@ def _apply_bc_transform(
 
 
 def _eval_grad_field(
-    u_val: ScalarOrFn,
-    grad_val: Callable[..., tuple[np.ndarray, np.ndarray] | np.ndarray] | None,
-    pts: np.ndarray,
-    fd_if_missing: bool = True,
-) -> np.ndarray:
+    u_val: ScalarOrFn, grad_val: GradFn | None, pts: FloatArray, fd_if_missing: bool = True
+) -> FloatArray:
     """Return (N, 2) gradient at points, with optional central-FD fallback from u_val."""
     if grad_val is not None:
         res = grad_val(pts[:, 0], pts[:, 1])
@@ -130,12 +145,8 @@ def _eval_grad_field(
 
 
 def _eval_hess_field(
-    u_val: ScalarOrFn,
-    grad_val: Callable[..., tuple[np.ndarray, np.ndarray] | np.ndarray] | None,
-    hess_val: Callable[..., tuple[np.ndarray, np.ndarray, np.ndarray] | np.ndarray] | None,
-    pts: np.ndarray,
-    fd_from_u: bool = True,
-) -> np.ndarray:
+    u_val: ScalarOrFn, grad_val: GradFn | None, hess_val: HessFn | None, pts: FloatArray, fd_from_u: bool = True
+) -> FloatArray:
     """Return (N, 3) Hessian [uxx, uxy, uyy] at points."""
     if hess_val is not None:
         res = hess_val(pts[:, 0], pts[:, 1])
@@ -178,7 +189,7 @@ def _eval_hess_field(
     return np.stack([uxx, uxy, uyy], axis=1)
 
 
-def _fd_tangential_scalar(u_val: ScalarOrFn, pt: np.ndarray, t: np.ndarray, order: int) -> float:
+def _fd_tangential_scalar(u_val: ScalarOrFn, pt: FloatArray, t: FloatArray, order: int) -> float:
     """Evaluate 3rd or 4th tangential derivative along unit vector `t` at `pt` (`O(h^4)` stencil)."""
     if not callable(u_val):
         return 0.0
@@ -195,12 +206,7 @@ def _fd_tangential_scalar(u_val: ScalarOrFn, pt: np.ndarray, t: np.ndarray, orde
 
 
 def _fd_tangential_normal(
-    u_val: ScalarOrFn,
-    grad_val: Callable[..., tuple[np.ndarray, np.ndarray] | np.ndarray] | None,
-    pt: np.ndarray,
-    t: np.ndarray,
-    n: np.ndarray,
-    order_t: int,
+    u_val: ScalarOrFn, grad_val: GradFn | None, pt: FloatArray, t: FloatArray, n: FloatArray, order_t: int
 ) -> float:
     """Evaluate `d_t^{order_t} (n . grad u)` at `pt` using `grad_val` (with central-FD fallback)."""
     if grad_val is None and not callable(u_val):
@@ -219,7 +225,7 @@ def _fd_tangential_normal(
     return float(np.dot(w, gn))
 
 
-def _vertex_tag_tangents(mesh, tag: str, corner_angle_deg: float = 15.0) -> dict[int, list[np.ndarray]]:
+def _vertex_tag_tangents(mesh: Mesh, tag: str, corner_angle_deg: float = 15.0) -> dict[int, list[FloatArray]]:
     """Map each vertex on `tag` to 1 smoothed unit tangent (smooth/endpoint) or multiple tangents (corner)."""
     if tag not in mesh.facet_tags:
         raise KeyError(f"Unknown boundary tag '{tag}'. Available: {list(mesh.facet_tags)}")
@@ -255,9 +261,9 @@ def _vertex_tag_tangents(mesh, tag: str, corner_angle_deg: float = 15.0) -> dict
 def _compile_block_constraints(
     n_dofs: int,
     scalar_constraints: dict[int, float],
-    block_constraints: dict[tuple[int, ...], list[tuple[np.ndarray, float]]],
+    block_constraints: dict[tuple[int, ...], list[tuple[FloatArray, float]]],
     svd_tol: float = 1e-6,
-) -> tuple[csc_matrix | None, np.ndarray, np.ndarray]:
+) -> tuple[csc_matrix | None, IntArray, FloatArray]:
     """Compile scalar and rank-revealing SVD block equations into `(Q, bc_dofs, bc_vals)`.
 
     Automatically merges overlapping blocks via connected components so mixed straight/curved
@@ -389,7 +395,7 @@ def _compile_block_constraints(
 
 
 def _assemble_facet_coo(
-    space, rows_list: list[np.ndarray], cols_list: list[np.ndarray], vals_list: list[np.ndarray]
+    space: FunctionSpace, rows_list: list[IntArray], cols_list: list[IntArray], vals_list: list[FloatArray]
 ) -> csc_matrix:
     n = space.n_dofs
     if not vals_list:
@@ -401,7 +407,7 @@ def _assemble_facet_coo(
     )
 
 
-def _can_use_strong_tangential(space, tag: str) -> bool:
+def _can_use_strong_tangential(space: FunctionSpace, tag: str) -> bool:
     """Return True when boundary `tag` has straight axis-aligned parallel sides (so strong tangential
     constraints require no rotation matrix Q and incur zero polygonal corner locking/bulging).
     """
@@ -447,7 +453,9 @@ def _can_use_strong_tangential(space, tag: str) -> bool:
     return n_corners < len(vert_to_edges)
 
 
-def _eval_dirichlet_bc_dofs(space, value: ScalarOrFn, bc_dofs: np.ndarray, quad_order: int | None = None) -> np.ndarray:
+def _eval_dirichlet_bc_dofs(
+    space: FunctionSpace, value: ScalarOrFn, bc_dofs: IntArray, quad_order: int | None = None
+) -> FloatArray:
     """Evaluate strong Dirichlet DOF values (exact edge averages for RannacherTurek mean variant)."""
     if len(bc_dofs) == 0:
         return np.zeros(0, dtype=np.float64)
@@ -521,21 +529,21 @@ class DirichletBC(BoundaryCondition):
 
     def __init__(
         self,
-        space,
+        space: FunctionSpace,
         value: ScalarOrFn | PointSourceLinearForm | None = 0.0,
         tag: str = "boundary",
         dof_types: tuple[str, ...] | list[str] | None = None,
-        method: str = "auto",
+        method: DirichletMethod | str = "auto",
         penalty: float | None = None,
-        grad_val: Callable[..., tuple[np.ndarray, np.ndarray] | np.ndarray] | None = None,
-        hess_val: Callable[..., tuple[np.ndarray, np.ndarray, np.ndarray] | np.ndarray] | None = None,
+        grad_val: GradFn | None = None,
+        hess_val: HessFn | None = None,
         corner_angle_deg: float = 15.0,
         quad_order: int | None = None,
         multiplier_order: int | None = None,
-        kappa: ScalarOrFn | np.ndarray | None = None,
+        kappa: CoeffOrTensor | None = None,
         *,
-        points: np.ndarray | Sequence[float] | Sequence[Sequence[float]] | None = None,
-        weights: float | int | Sequence[float] | np.ndarray = 1.0,
+        points: ArrayLike | None = None,
+        weights: float | int | Sequence[float] | FloatArray = 1.0,
         tol: float = 1e-9,
         deriv_order: int | None = None,
         multi_index: Sequence[int] | None = None,
@@ -601,19 +609,9 @@ class DirichletBC(BoundaryCondition):
         is_dg_or_nc = space.element.dof_layout.discontinuous or space.element.is_nonconforming
         default_nitsche_pen = 10.0 if is_dg_or_nc else 4.0
 
-        self._weak_impl = None
+        self._weak_impl: NitscheDirichletBC | PenaltyDirichletBC | None = None
         self._strong_impl: PoissonHermiteBC | None = None
         self._saddle_impl: LagrangeMultiplierDirichletBC | None = None
-
-        delta_kw = dict(
-            points=points,
-            weights=weights,
-            tol=tol,
-            deriv_order=deriv_order,
-            multi_index=multi_index,
-            direction=direction,
-            normalize_direction=normalize_direction,
-        )
 
         if eff_method == "nitsche":
             self._weak_impl = NitscheDirichletBC(
@@ -624,7 +622,13 @@ class DirichletBC(BoundaryCondition):
                 quad_order=quad_order,
                 symmetric=True,
                 kappa=kappa,
-                **delta_kw,
+                points=points,
+                weights=weights,
+                tol=tol,
+                deriv_order=deriv_order,
+                multi_index=multi_index,
+                direction=direction,
+                normalize_direction=normalize_direction,
             )
         elif eff_method == "nitsche_unsymmetric":
             self._weak_impl = NitscheDirichletBC(
@@ -635,7 +639,13 @@ class DirichletBC(BoundaryCondition):
                 quad_order=quad_order,
                 symmetric=False,
                 kappa=kappa,
-                **delta_kw,
+                points=points,
+                weights=weights,
+                tol=tol,
+                deriv_order=deriv_order,
+                multi_index=multi_index,
+                direction=direction,
+                normalize_direction=normalize_direction,
             )
         elif eff_method == "penalty":
             self._weak_impl = PenaltyDirichletBC(
@@ -644,18 +654,37 @@ class DirichletBC(BoundaryCondition):
                 tag=tag,
                 penalty=1e6 if penalty is None else penalty,
                 quad_order=quad_order,
-                **delta_kw,
+                points=points,
+                weights=weights,
+                tol=tol,
+                deriv_order=deriv_order,
+                multi_index=multi_index,
+                direction=direction,
+                normalize_direction=normalize_direction,
             )
         elif eff_method == "lagrange":
             self._saddle_impl = LagrangeMultiplierDirichletBC(
-                space, value=value, tag=tag, multiplier_order=multiplier_order, quad_order=quad_order, **delta_kw
+                space,
+                value=value,
+                tag=tag,
+                multiplier_order=multiplier_order,
+                quad_order=quad_order,
+                points=points,
+                weights=weights,
+                tol=tol,
+                deriv_order=deriv_order,
+                multi_index=multi_index,
+                direction=direction,
+                normalize_direction=normalize_direction,
             )
         elif eff_method == "strong" and dof_types is None and has_deriv_dofs:
+            assert value is not None and not isinstance(value, PointSourceLinearForm)
             self._strong_impl = PoissonHermiteBC(
                 space, u_val=value, grad_val=grad_val, hess_val=hess_val, tag=tag, corner_angle_deg=corner_angle_deg
             )
         elif eff_method == "auto" and dof_types is None and has_deriv_dofs:
             if _can_use_strong_tangential(space, tag):
+                assert value is not None and not isinstance(value, PointSourceLinearForm)
                 self._strong_impl = PoissonHermiteBC(
                     space, u_val=value, grad_val=grad_val, hess_val=hess_val, tag=tag, corner_angle_deg=corner_angle_deg
                 )
@@ -701,17 +730,18 @@ class DirichletBC(BoundaryCondition):
 
     def collect_block_constraints(
         self,
-    ) -> tuple[dict[int, float], dict[tuple[int, ...], list[tuple[np.ndarray, float]]]]:
+    ) -> tuple[dict[int, float], dict[tuple[int, ...], list[tuple[FloatArray, float]]]]:
         if self._weak_impl is not None or self._saddle_impl is not None:
             return {}, {}
         if self._strong_impl is not None:
             return self._strong_impl.collect_block_constraints()
         if len(self.bc_dofs) == 0:
             return {}, {}
+        assert self.value is not None and not isinstance(self.value, PointSourceLinearForm)
         vals = _eval_dirichlet_bc_dofs(self.space, self.value, self.bc_dofs, quad_order=self.quad_order)
         return {int(d): float(v) for d, v in zip(self.bc_dofs, vals)}, {}
 
-    def build_constraint_transform(self) -> tuple[csc_matrix | None, np.ndarray, np.ndarray]:
+    def build_constraint_transform(self) -> tuple[csc_matrix | None, IntArray, FloatArray]:
         """Return `(Q, bc_dofs, bc_vals)` for uniform BC handling."""
         if self._weak_impl is not None or self._saddle_impl is not None:
             return None, np.zeros(0, dtype=np.int64), np.zeros(0, dtype=np.float64)
@@ -719,6 +749,7 @@ class DirichletBC(BoundaryCondition):
             return self._strong_impl.build_constraint_transform()
         if len(self.bc_dofs) == 0:
             return None, self.bc_dofs, np.zeros(0, dtype=np.float64)
+        assert self.value is not None and not isinstance(self.value, PointSourceLinearForm)
         vals = _eval_dirichlet_bc_dofs(self.space, self.value, self.bc_dofs, quad_order=self.quad_order)
         return None, self.bc_dofs, vals
 
@@ -742,16 +773,16 @@ class DirichletBC(BoundaryCondition):
 
 def _curved_arc_c4_equations(
     v_types: list[str],
-    curved_geom_c2: tuple[np.ndarray, np.ndarray, float, float, float],
-    pt_v: np.ndarray,
+    curved_geom_c2: tuple[FloatArray, FloatArray, float, float, float],
+    pt_v: FloatArray,
     u_val: ScalarOrFn,
-    grad_val: Callable[..., tuple[np.ndarray, np.ndarray] | np.ndarray] | None,
-    hess_val: Callable[..., np.ndarray] | None,
-    g_pt: np.ndarray | None,
-    h_pt: np.ndarray | None,
+    grad_val: GradFn | None,
+    hess_val: HessFn | None,
+    g_pt: FloatArray | None,
+    h_pt: FloatArray | None,
     max_order: int,
     include_normal_slope: bool,
-) -> tuple[list[int], list[tuple[np.ndarray, float]]]:
+) -> tuple[list[int], list[tuple[FloatArray, float]]]:
     """Build coupled intrinsic curve C^k equations `(k=1..max_order)` at a curved boundary vertex."""
     import math
 
@@ -887,10 +918,10 @@ class PoissonHermiteBC(BoundaryCondition):
 
     def __init__(
         self,
-        space,
+        space: FunctionSpace,
         u_val: ScalarOrFn = 0.0,
-        grad_val: Callable[..., tuple[np.ndarray, np.ndarray] | np.ndarray] | None = None,
-        hess_val: Callable[..., tuple[np.ndarray, np.ndarray, np.ndarray] | np.ndarray] | None = None,
+        grad_val: GradFn | None = None,
+        hess_val: HessFn | None = None,
         tag: str = "boundary",
         corner_angle_deg: float = 15.0,
         constrain_tangential_hessian: bool = True,
@@ -922,10 +953,10 @@ class PoissonHermiteBC(BoundaryCondition):
                 if hasattr(space.geometry_map, "boundary_vertex_geometry")
                 else {}
             )
-            curved_vgeom_c2 = (
+            curved_vgeom_c2: dict[int, tuple[FloatArray, FloatArray, float, float, float]] = (
                 space.geometry_map.boundary_vertex_c2_geometry(self.tag)
                 if hasattr(space.geometry_map, "boundary_vertex_c2_geometry")
-                else {v_k: (*vals, 0.0, 0.0) for v_k, vals in curved_vgeom.items()}
+                else {v_k: (vals[0], vals[1], float(vals[2]), 0.0, 0.0) for v_k, vals in curved_vgeom.items()}
             )
             v_map = space.vertex_dof_map
             d_types = list(layout.vertex_dofs)
@@ -1054,14 +1085,14 @@ class SimplySupportedBC(BoundaryCondition):
 
     def __init__(
         self,
-        space,
+        space: FunctionSpace,
         u_val: ScalarOrFn = 0.0,
-        grad_val: Callable[..., tuple[np.ndarray, np.ndarray] | np.ndarray] | None = None,
-        hess_val: Callable[..., tuple[np.ndarray, np.ndarray, np.ndarray] | np.ndarray] | None = None,
+        grad_val: GradFn | None = None,
+        hess_val: HessFn | None = None,
         tag: str = "boundary",
         corner_angle_deg: float = 15.0,
         constrain_tangential_hessian: bool = True,
-        method: str = "auto",
+        method: DirichletMethod | str = "auto",
         penalty: float | None = None,
         quad_order: int | None = None,
         multiplier_order: int | None = None,
@@ -1075,6 +1106,7 @@ class SimplySupportedBC(BoundaryCondition):
         self.tag = tag
         self.method = method
         self.corner_angle_deg = float(corner_angle_deg)
+        self._impl: PoissonHermiteBC | DirichletBC
         v_types = space.element.dof_layout.vertex_dofs
         if "ux" in v_types and "uy" in v_types:
             if method == "strong" or (method == "auto" and _can_use_strong_tangential(space, tag)):
@@ -1122,8 +1154,8 @@ class SimplySupportedBC(BoundaryCondition):
     def _is_saddle(self) -> bool:
         return bool(getattr(self._impl, "_is_saddle", False))
 
-    def build_boundary_terms(self) -> tuple[csc_matrix, np.ndarray]:
-        if hasattr(self._impl, "build_boundary_terms"):
+    def build_boundary_terms(self) -> tuple[csc_matrix, FloatArray]:
+        if isinstance(self._impl, DirichletBC):
             return self._impl.build_boundary_terms()
         n = self.space.n_dofs
         return csc_matrix((n, n), dtype=np.float64), np.zeros(n, dtype=np.float64)
@@ -1133,14 +1165,14 @@ class SimplySupportedBC(BoundaryCondition):
 
     def collect_block_constraints(
         self,
-    ) -> tuple[dict[int, float], dict[tuple[int, ...], list[tuple[np.ndarray, float]]]]:
+    ) -> tuple[dict[int, float], dict[tuple[int, ...], list[tuple[FloatArray, float]]]]:
         return self._impl.collect_block_constraints()
 
-    def build_constraint_transform(self) -> tuple[csc_matrix | None, np.ndarray, np.ndarray]:
+    def build_constraint_transform(self) -> tuple[csc_matrix | None, IntArray, FloatArray]:
         return self._impl.build_constraint_transform()
 
-    def build_constraint_system(self) -> tuple[csc_matrix, np.ndarray]:
-        if hasattr(self._impl, "build_constraint_system"):
+    def build_constraint_system(self) -> tuple[csc_matrix, FloatArray]:
+        if isinstance(self._impl, DirichletBC):
             return self._impl.build_constraint_system()
         return csc_matrix((0, self.space.n_dofs), dtype=np.float64), np.zeros(0, dtype=np.float64)
 
@@ -1161,14 +1193,14 @@ class ClampedBC(BoundaryCondition):
 
     def __init__(
         self,
-        space,
+        space: FunctionSpace,
         u_val: ScalarOrFn = 0.0,
-        grad_val: Callable[..., tuple[np.ndarray, np.ndarray] | np.ndarray] | None = None,
+        grad_val: GradFn | None = None,
         tag: str = "boundary",
         constrain_hessian: bool = True,
         corner_angle_deg: float = 15.0,
-        hess_val: Callable[..., tuple[np.ndarray, np.ndarray, np.ndarray] | np.ndarray] | None = None,
-        method: str = "strong",
+        hess_val: HessFn | None = None,
+        method: Literal["strong", "nitsche"] | str = "strong",
         nu: float = 0.0,
         penalty: float = 20.0,
         dn_val: ScalarOrFn | None = None,
@@ -1288,10 +1320,10 @@ class ClampedBC(BoundaryCondition):
                 if hasattr(space.geometry_map, "boundary_vertex_geometry")
                 else {}
             )
-            curved_vgeom_c2 = (
+            curved_vgeom_c2: dict[int, tuple[FloatArray, FloatArray, float, float, float]] = (
                 space.geometry_map.boundary_vertex_c2_geometry(self.tag)
                 if hasattr(space.geometry_map, "boundary_vertex_c2_geometry")
-                else {v_k: (*vals, 0.0, 0.0) for v_k, vals in curved_vgeom.items()}
+                else {v_k: (vals[0], vals[1], float(vals[2]), 0.0, 0.0) for v_k, vals in curved_vgeom.items()}
             )
             has_d3 = all(nm in v_types for nm in ("uxxx", "uxxy", "uxyy", "uyyy"))
             has_d4 = all(nm in v_types for nm in ("uxxxx", "uxxxy", "uxxyy", "uxyyy", "uyyyy"))
@@ -1322,8 +1354,8 @@ class ClampedBC(BoundaryCondition):
                     straight_verts.append((k, v_i))
 
             for k, v_i in straight_verts:
-                key = (int(v_map[v_i, i_xx]), int(v_map[v_i, i_xy]), int(v_map[v_i, i_yy]))
-                eqs = blocks.setdefault(key, [])
+                key3 = (int(v_map[v_i, i_xx]), int(v_map[v_i, i_xy]), int(v_map[v_i, i_yy]))
+                eqs = blocks.setdefault(key3, [])
                 hk = h_all[k]
                 tangents = [curved_vgeom[v_i][0]] if v_i in curved_vgeom else vert_tangents[v_i]
                 for t in tangents:
@@ -1453,13 +1485,13 @@ class NeumannBC(BoundaryCondition):
 
     def __init__(
         self,
-        space,
+        space: FunctionSpace,
         value: ScalarOrFn | PointSourceLinearForm | None = 0.0,
         tag: str = "neumann",
         quad_order: int | None = None,
         *,
-        points: np.ndarray | Sequence[float] | Sequence[Sequence[float]] | None = None,
-        weights: float | int | Sequence[float] | np.ndarray = 1.0,
+        points: ArrayLike | None = None,
+        weights: float | int | Sequence[float] | FloatArray = 1.0,
         tol: float = 1e-9,
         deriv_order: int | None = None,
         multi_index: Sequence[int] | None = None,
@@ -1508,7 +1540,9 @@ class NeumannBC(BoundaryCondition):
 class BendingMomentBC(BoundaryCondition):
     """Natural Kirchhoff-Love plate bending moment BC: M_nn = value on `tag` (adds int value * (du/dn) ds to RHS)."""
 
-    def __init__(self, space, value: ScalarOrFn = 0.0, tag: str = "boundary", quad_order: int | None = None) -> None:
+    def __init__(
+        self, space: FunctionSpace, value: ScalarOrFn = 0.0, tag: str = "boundary", quad_order: int | None = None
+    ) -> None:
         _validate_plate_bc_space(space, "BendingMomentBC")
         validate_exterior_facet_tag(space.mesh, tag, context="BendingMomentBC")
         if quad_order is not None:
@@ -1545,7 +1579,7 @@ class RobinBC(BoundaryCondition):
 
     def __init__(
         self,
-        space,
+        space: FunctionSpace,
         alpha: ScalarOrFn = 1.0,
         value: ScalarOrFn = 0.0,
         tag: str = "boundary",
@@ -1629,7 +1663,7 @@ class AbsorbingBC(BoundaryCondition):
 
     def __init__(
         self,
-        space,
+        space: FunctionSpace,
         coeff: ScalarOrFn | None = None,
         value: ScalarOrFn = 0.0,
         tag: str = "boundary",
@@ -1712,16 +1746,16 @@ class NitscheDirichletBC(BoundaryCondition):
 
     def __init__(
         self,
-        space,
+        space: FunctionSpace,
         value: ScalarOrFn | PointSourceLinearForm | None = 0.0,
         tag: str = "boundary",
         penalty: float = 20.0,
         quad_order: int | None = None,
         symmetric: bool = True,
-        kappa: ScalarOrFn | np.ndarray | None = None,
+        kappa: CoeffOrTensor | None = None,
         *,
-        points: np.ndarray | Sequence[float] | Sequence[Sequence[float]] | None = None,
-        weights: float | int | Sequence[float] | np.ndarray = 1.0,
+        points: ArrayLike | None = None,
+        weights: float | int | Sequence[float] | FloatArray = 1.0,
         tol: float = 1e-9,
         deriv_order: int | None = None,
         multi_index: Sequence[int] | None = None,
@@ -1736,7 +1770,7 @@ class NitscheDirichletBC(BoundaryCondition):
         self.quad_order = quad_order
         self.symmetric = bool(symmetric)
         self._kappa_explicit = kappa is not None
-        self.kappa: ScalarOrFn | np.ndarray = 1.0 if kappa is None else kappa
+        self.kappa: CoeffOrTensor = 1.0 if kappa is None else kappa
         g_use = _bc_smooth_arg(value, points)
         self._rhs_form = DirichletLinearForm(
             g_use,
@@ -1770,6 +1804,7 @@ class NitscheDirichletBC(BoundaryCondition):
 
         for batch in iter_boundary_facets(space, tag=self.tag, max_deriv=1, quad_order=self.quad_order):
             vb = batch.basis.values
+            assert batch.basis.grads is not None
             q_n, k_n = eval_normal_flux_and_kappa(self.kappa, batch.basis.grads, batch.normals, batch.geom.phys_pts)
             wm = batch.weights_dS
             pm_w = (self.penalty * (p_eff**2) / batch.h_facet)[:, None] * k_n * wm
@@ -1815,14 +1850,14 @@ class PenaltyDirichletBC(BoundaryCondition):
 
     def __init__(
         self,
-        space,
+        space: FunctionSpace,
         value: ScalarOrFn | PointSourceLinearForm | None = 0.0,
         tag: str = "boundary",
         penalty: float = 1e6,
         quad_order: int | None = None,
         *,
-        points: np.ndarray | Sequence[float] | Sequence[Sequence[float]] | None = None,
-        weights: float | int | Sequence[float] | np.ndarray = 1.0,
+        points: ArrayLike | None = None,
+        weights: float | int | Sequence[float] | FloatArray = 1.0,
         tol: float = 1e-9,
         deriv_order: int | None = None,
         multi_index: Sequence[int] | None = None,
@@ -1900,14 +1935,14 @@ class LagrangeMultiplierDirichletBC(BoundaryCondition):
 
     def __init__(
         self,
-        space,
+        space: FunctionSpace,
         value: ScalarOrFn | PointSourceLinearForm | None = 0.0,
         tag: str = "boundary",
         multiplier_order: int | None = None,
         quad_order: int | None = None,
         *,
-        points: np.ndarray | Sequence[float] | Sequence[Sequence[float]] | None = None,
-        weights: float | int | Sequence[float] | np.ndarray = 1.0,
+        points: ArrayLike | None = None,
+        weights: float | int | Sequence[float] | FloatArray = 1.0,
         tol: float = 1e-9,
         deriv_order: int | None = None,
         multi_index: Sequence[int] | None = None,
@@ -2044,13 +2079,13 @@ class NitscheNormalSlopeBC(BoundaryCondition):
 
     def __init__(
         self,
-        space,
+        space: FunctionSpace,
         value: ScalarOrFn = 0.0,
         tag: str = "boundary",
         nu: float = 0.0,
         penalty: float = 20.0,
         quad_order: int | None = None,
-        grad_val: Callable[..., tuple[np.ndarray, np.ndarray] | np.ndarray] | None = None,
+        grad_val: GradFn | None = None,
     ) -> None:
         if space.mesh.dim != 2:
             raise NotImplementedError("NitscheNormalSlopeBC supports 2D meshes only.")
@@ -2079,6 +2114,7 @@ class NitscheNormalSlopeBC(BoundaryCondition):
         b_s = np.zeros(space.n_dofs, dtype=np.float64)
 
         for batch in iter_boundary_facets(space, tag=self.tag, max_deriv=2, quad_order=self.quad_order):
+            assert batch.basis.grads is not None and batch.basis.hess is not None
             dnb = np.einsum("eqia,eqa->eqi", batch.basis.grads, batch.normals)
             u_nn = np.einsum("eqiab,eqa,eqb->eqi", batch.basis.hess, batch.normals, batch.normals, optimize=True)
             lap = batch.basis.hess[..., 0, 0] + batch.basis.hess[..., 1, 1]
@@ -2131,7 +2167,7 @@ class PlateRobinBC(BoundaryCondition):
 
     def __init__(
         self,
-        space,
+        space: FunctionSpace,
         k_w: ScalarOrFn = 0.0,
         k_theta: ScalarOrFn = 0.0,
         shear: ScalarOrFn = 0.0,
@@ -2161,6 +2197,7 @@ class PlateRobinBC(BoundaryCondition):
 
         for batch in iter_boundary_facets(space, tag=self.tag, max_deriv=1, quad_order=self.quad_order):
             vb = batch.basis.values
+            assert batch.basis.grads is not None
             dnb = np.einsum("eqia,eqa->eqi", batch.basis.grads, batch.normals)
             wm = batch.weights_dS
             kw_vals = eval_scalar_field(self.k_w, batch.geom.phys_pts)
@@ -2201,19 +2238,20 @@ class PeriodicBC(BoundaryCondition):
 
     def __init__(
         self,
-        space,
-        pairs: tuple[str, str] | list[tuple[str, str]],
-        shifts: list[np.ndarray | None] | None = None,
+        space: FunctionSpace,
+        pairs: tuple[str, str] | Sequence[tuple[str, str]],
+        shifts: Sequence[FloatArray | None] | None = None,
         tol: float = 1e-7,
     ) -> None:
         if space.element.dof_layout.discontinuous:
             raise ValueError(
                 "PeriodicBC cannot be applied to discontinuous spaces; periodic jumps require DG interface terms."
             )
-        if isinstance(pairs, tuple) and len(pairs) == 2 and isinstance(pairs[0], str):
-            norm_pairs = [pairs]
+        norm_pairs: list[tuple[str, str]]
+        if isinstance(pairs, tuple) and len(pairs) == 2 and isinstance(pairs[0], str) and isinstance(pairs[1], str):
+            norm_pairs = [(pairs[0], pairs[1])]
         else:
-            norm_pairs = [tuple(p) for p in pairs]
+            norm_pairs = [(str(p[0]), str(p[1])) for p in pairs]
         if len(norm_pairs) == 0:
             raise ValueError("PeriodicBC requires at least one (master_tag, slave_tag) pair.")
         if shifts is not None and len(shifts) != len(norm_pairs):
@@ -2221,18 +2259,18 @@ class PeriodicBC(BoundaryCondition):
 
         self.space = space
         self.pairs = norm_pairs
-        self.shifts = (
+        self.shifts: list[FloatArray | None] = (
             [None if s is None else np.asarray(s, dtype=np.float64) for s in shifts]
             if shifts is not None
             else [None] * len(norm_pairs)
         )
         self.tol = float(tol)
         self._P: csc_matrix | None = None
-        self._root_col: np.ndarray | None = None
-        self._root_sign: np.ndarray | None = None
+        self._root_col: IntArray | None = None
+        self._root_sign: FloatArray | None = None
 
     @staticmethod
-    def _dof_group_key(space, d: int) -> tuple[str, str]:
+    def _dof_group_key(space: FunctionSpace, d: int) -> tuple[str, str]:
         dtype = str(space.dof_types[d])
         kind = str(space.dof_entity_kind[d])
         if kind == "edge":
@@ -2246,9 +2284,10 @@ class PeriodicBC(BoundaryCondition):
             return (kind, "face_u_interior")
         return (kind, dtype)
 
-    def build_prolongation(self) -> tuple[csc_matrix, np.ndarray, np.ndarray]:
+    def build_prolongation(self) -> tuple[csc_matrix, IntArray, FloatArray]:
         """Build prolongation `P` (n_full, n_reduced) and `(root_col, root_sign)` mappings."""
         if self._P is not None:
+            assert self._root_col is not None and self._root_sign is not None
             return self._P, self._root_col, self._root_sign
 
         space = self.space
@@ -2344,7 +2383,7 @@ class PeriodicBC(BoundaryCondition):
 
         _, root_col = np.unique(roots, return_inverse=True)
         root_col = root_col.astype(np.int64)
-        n_red = int(root_col.max()) + 1 if n > 0 else 0
+        n_red = int(np.max(root_col)) + 1 if n > 0 else 0
         P = csc_matrix((signs, (np.arange(n, dtype=np.int64), root_col)), shape=(n, n_red), dtype=np.float64)
 
         self._P = P
@@ -2368,18 +2407,18 @@ class PeriodicBC(BoundaryCondition):
 class CompositeBC(BoundaryCondition):
     """Compose natural, weak, periodic, strong essential, and saddle-point BCs in one unified operator."""
 
-    def __init__(self, space, bcs: list | tuple) -> None:
+    def __init__(self, space: FunctionSpace, bcs: Sequence[BoundaryCondition]) -> None:
         self.space = space
-        self.weak_bcs: list = []
-        self.damping_bcs: list = []
+        self.weak_bcs: list[BoundaryCondition] = []
+        self.damping_bcs: list[AbsorbingBC] = []
         self.periodic_bcs: list[PeriodicBC] = []
-        self.strong_bcs: list = []
-        self.saddle_bcs: list = []
+        self.strong_bcs: list[BoundaryCondition] = []
+        self.saddle_bcs: list[LagrangeMultiplierDirichletBC | DirichletBC | SimplySupportedBC] = []
         self._P: csc_matrix | None = None
         self._Q: csc_matrix | None = None
         self._n_primal: int | None = None
 
-        def _ingest(item) -> None:
+        def _ingest(item: BoundaryCondition) -> None:
             if isinstance(item, CompositeBC):
                 if item.space is not space:
                     raise ValueError("All BCs in CompositeBC must share the same FunctionSpace.")
@@ -2417,27 +2456,27 @@ class CompositeBC(BoundaryCondition):
         for bc in bcs:
             _ingest(bc)
 
-    def build_boundary_terms(self) -> tuple[csc_matrix, np.ndarray]:
+    def build_boundary_terms(self) -> tuple[csc_matrix, FloatArray]:
         n = self.space.n_dofs
         A_w = csc_matrix((n, n), dtype=np.float64)
         b_w = np.zeros(n, dtype=np.float64)
         for wbc in self.weak_bcs:
-            Ai, bi = wbc.build_boundary_terms()
+            Ai, bi = cast("_WeakBCProtocol", wbc).build_boundary_terms()
             A_w = (A_w + Ai).tocsc()
             b_w = b_w + bi
         return A_w, b_w
 
-    def build_boundary_rhs(self) -> np.ndarray:
+    def build_boundary_rhs(self) -> FloatArray:
         b_w = np.zeros(self.space.n_dofs, dtype=np.float64)
         for wbc in self.weak_bcs:
             if hasattr(wbc, "build_boundary_rhs"):
-                b_w = b_w + wbc.build_boundary_rhs()
+                b_w = b_w + cast("_WeakBCProtocol", wbc).build_boundary_rhs()
             else:
-                _, bi = wbc.build_boundary_terms()
+                _, bi = cast("_WeakBCProtocol", wbc).build_boundary_terms()
                 b_w = b_w + bi
         return b_w
 
-    def build_damping_terms(self) -> tuple[csc_matrix, np.ndarray]:
+    def build_damping_terms(self) -> tuple[csc_matrix, FloatArray]:
         n = self.space.n_dofs
         C_w = csc_matrix((n, n), dtype=np.float64)
         b_d = np.zeros(n, dtype=np.float64)
@@ -2447,7 +2486,7 @@ class CompositeBC(BoundaryCondition):
             b_d = b_d + bi
         return C_w, b_d
 
-    def build_damping_rhs(self) -> np.ndarray:
+    def build_damping_rhs(self) -> FloatArray:
         b_d = np.zeros(self.space.n_dofs, dtype=np.float64)
         for dbc in self.damping_bcs:
             b_d = b_d + dbc.build_damping_rhs()
@@ -2464,20 +2503,22 @@ class CompositeBC(BoundaryCondition):
         A_w, _ = self.build_boundary_terms()
         return (A + A_w).tocsc()
 
-    def build_prolongation(self) -> tuple[csc_matrix | None, np.ndarray | None, np.ndarray | None]:
+    def build_prolongation(self) -> tuple[csc_matrix | None, IntArray | None, FloatArray | None]:
         if not self.periodic_bcs:
             self._P = None
             return None, None, None
         # The periodic identification depends only on the (shared) PeriodicBC objects, so cache it on the first one
         # (survives `copy.copy` of this CompositeBC used by time-dependent solvers, avoiding per-step KD-tree rebuilds).
         key = tuple(id(p) for p in self.periodic_bcs)
-        cache = self.periodic_bcs[0].__dict__.setdefault("_merged_prolongation_cache", {})
+        cache: dict[tuple[int, ...], tuple[csc_matrix, IntArray, FloatArray]] = self.periodic_bcs[
+            0
+        ].__dict__.setdefault("_merged_prolongation_cache", {})
         hit = cache.get(key)
         if hit is not None:
             self._P = hit[0]
             return hit
         all_pairs: list[tuple[str, str]] = []
-        all_shifts: list[np.ndarray | None] = []
+        all_shifts: list[FloatArray | None] = []
         tol = min(pbc.tol for pbc in self.periodic_bcs)
         for pbc in self.periodic_bcs:
             all_pairs.extend(pbc.pairs)
@@ -2488,14 +2529,14 @@ class CompositeBC(BoundaryCondition):
         cache[key] = (P, inv, signs)
         return P, inv, signs
 
-    def build_constraint_transform(self) -> tuple[csc_matrix | None, np.ndarray, np.ndarray]:
+    def build_constraint_transform(self) -> tuple[csc_matrix | None, IntArray, FloatArray]:
         P, inv, signs = self.build_prolongation()
         n_cur = P.shape[1] if P is not None else self.space.n_dofs
 
         merged_scalars: dict[int, float] = {}
-        merged_blocks: dict[tuple[int, ...], list[tuple[np.ndarray, float]]] = {}
+        merged_blocks: dict[tuple[int, ...], list[tuple[FloatArray, float]]] = {}
         for sbc in self.strong_bcs:
-            sc, blk = sbc.collect_block_constraints()
+            sc, blk = cast("_StrongBCProtocol", sbc).collect_block_constraints()
             if inv is not None and signs is not None:
                 for d, val in sc.items():
                     merged_scalars[int(inv[d])] = float(val * signs[d])

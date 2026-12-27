@@ -3,17 +3,28 @@
 from __future__ import annotations
 
 import math
-from typing import Callable, Sequence
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
 
-from fem.forms.linear import LinearForm, ScalarOrFn, eval_scalar_field
+from fem.forms.linear import LinearForm, eval_scalar_field
 from fem.reference.quadrature import gauss_legendre_1d, validate_quad_order
 from fem.transforms.curves import BoundaryCurve, CircleBoundary, EllipseBoundary, ParametricBoundary
 from fem.transforms.geometry import AffineMap, FVSDiagonalMap, quad_diagonal_intersections
 
+if TYPE_CHECKING:
+    from collections.abc import Callable, Sequence
+    from typing import TypeAlias
 
-def _eval_curve_fn(fn: Callable, t_arr: np.ndarray) -> np.ndarray:
+    from fem.elements.base import FiniteElement, PhysicalBasis
+    from fem.mesh.mesh import Mesh
+    from fem.space.function_space import FunctionSpace
+    from fem.typing import ArrayLike, FloatArray, ScalarOrFn
+
+    ParametricCurveFn: TypeAlias = Callable[..., tuple[FloatArray, ...] | ArrayLike]
+
+
+def _eval_curve_fn(fn: ParametricCurveFn, t_arr: FloatArray) -> FloatArray:
     """Evaluate a parametric curve or derivative callable at 1D array `t_arr`, returning `(N, dim)`."""
     t1d = np.asarray(t_arr, dtype=np.float64).ravel()
     n = len(t1d)
@@ -40,7 +51,7 @@ def _eval_curve_fn(fn: Callable, t_arr: np.ndarray) -> np.ndarray:
     return out
 
 
-def _fd_curve_prime(gamma: Callable, t_arr: np.ndarray, t0: float, t1: float) -> np.ndarray:
+def _fd_curve_prime(gamma: ParametricCurveFn, t_arr: FloatArray, t0: float, t1: float) -> FloatArray:
     """4th-order finite-difference curve derivative `gamma'(t)` staying strictly within `[t0, t1]`."""
     t1d = np.asarray(t_arr, dtype=np.float64).ravel()
     span = float(t1 - t0)
@@ -83,7 +94,7 @@ def _fd_curve_prime(gamma: Callable, t_arr: np.ndarray, t0: float, t1: float) ->
 class _BatchPointLocator:
     """Precomputed bounding-box and affine/Newton batch point locator for a FunctionSpace."""
 
-    def __init__(self, space, tol: float = 1e-9) -> None:
+    def __init__(self, space: FunctionSpace, tol: float = 1e-9) -> None:
         self.space = space
         self.mesh = space.mesh
         self.tol = float(tol)
@@ -112,9 +123,9 @@ class _BatchPointLocator:
         elif mesh.cell_type == "quad" and isinstance(gmap, FVSDiagonalMap):
             self._mode = "quad_fvs"
             X = mesh.points[mesh.cells]
-            O, _, _ = quad_diagonal_intersections(mesh.points, mesh.cells)
+            centers, _, _ = quad_diagonal_intersections(mesh.points, mesh.cells)
             self._X = X
-            self._O = O
+            self._O = centers
             self._bb_min = X.min(axis=1)
             self._bb_max = X.max(axis=1)
             self._pad = np.maximum(1e-7, 10.0 * self.tol)
@@ -140,12 +151,12 @@ class _BatchPointLocator:
             diag = np.linalg.norm(self._bb_max - self._bb_min, axis=1)
             self._pad = np.maximum(max(1e-4, 10.0 * self.tol), 0.15 * diag)
 
-    def locate_many(self, pts: np.ndarray) -> list[list[tuple[int, np.ndarray]]]:
+    def locate_many(self, pts: FloatArray) -> list[list[tuple[int, FloatArray]]]:
         """Locate all points `(Q, dim)` returning a list of `[(cell_id, ref_pt), ...]` per point."""
         pts_arr = np.asarray(pts, dtype=np.float64)
         n_q = pts_arr.shape[0]
         tol = self.tol
-        results: list[list[tuple[int, np.ndarray]]] = [[] for _ in range(n_q)]
+        results: list[list[tuple[int, FloatArray]]] = [[] for _ in range(n_q)]
         if n_q == 0:
             return results
 
@@ -257,7 +268,7 @@ class _BatchPointLocator:
                 x_pt = p_blk[q_loc]
                 c_arr = np.array([int(cid)], dtype=np.int64)
                 ref = ref_init.copy()
-                ok = True
+                converged = True
                 for _ in range(15):
                     geom = gmap.evaluate(mesh, ref[None, :], c_arr)
                     res = x_pt - geom.phys_pts[0, 0]
@@ -266,13 +277,13 @@ class _BatchPointLocator:
                     try:
                         step = np.linalg.solve(geom.J[0, 0], res)
                     except np.linalg.LinAlgError:
-                        ok = False
+                        converged = False
                         break
                     ref = ref + step
                     if not np.all(np.isfinite(ref)) or float(np.linalg.norm(ref)) > 10.0:
-                        ok = False
+                        converged = False
                         break
-                if not ok:
+                if not converged:
                     continue
                 geom = gmap.evaluate(mesh, ref[None, :], c_arr)
                 if float(np.linalg.norm(x_pt - geom.phys_pts[0, 0])) > phys_tol:
@@ -288,7 +299,7 @@ class _BatchPointLocator:
         return results
 
 
-def _macro_internal_segments_2d(mesh, el) -> tuple[np.ndarray, np.ndarray]:
+def _macro_internal_segments_2d(mesh: Mesh, el: FiniteElement) -> tuple[FloatArray, FloatArray]:
     """Return internal macro sub-cell split segments `(seg_a, seg_b)` on straight 2D meshes."""
     mode = getattr(el, "macro_mode", None)
     if not el.is_macro or mode is None:
@@ -325,7 +336,7 @@ def _macro_internal_segments_2d(mesh, el) -> tuple[np.ndarray, np.ndarray]:
     return np.concatenate(a_list, axis=0), np.concatenate(b_list, axis=0)
 
 
-def _split_segment_2d_exact(p0: np.ndarray, p1: np.ndarray, seg_e0: np.ndarray, seg_e1: np.ndarray) -> np.ndarray:
+def _split_segment_2d_exact(p0: FloatArray, p1: FloatArray, seg_e0: FloatArray, seg_e1: FloatArray) -> FloatArray:
     """Return sorted unique split parameters `t in [0, 1]` where straight segment `(p0, p1)` crosses edges."""
     d = p1 - p0
     d_len = float(np.linalg.norm(d))
@@ -379,8 +390,8 @@ def _split_segment_2d_exact(p0: np.ndarray, p1: np.ndarray, seg_e0: np.ndarray, 
 
 
 def _bisect_cell_crossings(
-    gamma: Callable, t_knots: np.ndarray, locator: _BatchPointLocator, max_iters: int = 38
-) -> np.ndarray:
+    gamma: ParametricCurveFn, t_knots: FloatArray, locator: _BatchPointLocator, max_iters: int = 38
+) -> FloatArray:
     """Refine parameter knots `t_knots` by batched bisection at every mesh cell crossing."""
     t_span = float(t_knots[-1] - t_knots[0])
     if t_span <= 0.0 or len(t_knots) < 2:
@@ -442,7 +453,7 @@ def _bisect_cell_crossings(
 
 def _curve_to_parametric(
     curve: BoundaryCurve, t_span: tuple[float, float] | None
-) -> tuple[Callable, Callable, tuple[float, float]]:
+) -> tuple[ParametricCurveFn, ParametricCurveFn, tuple[float, float]]:
     """Extract `(gamma, gamma_prime, (t0, t1))` from a `BoundaryCurve` descriptor."""
     if isinstance(curve, CircleBoundary):
         c = curve.center
@@ -450,11 +461,11 @@ def _curve_to_parametric(
         span = (0.0, 2.0 * math.pi) if t_span is None else (float(t_span[0]), float(t_span[1]))
         sgn = -1.0 if curve.inward else 1.0
 
-        def _gamma_c(t: np.ndarray) -> np.ndarray:
+        def _gamma_c(t: FloatArray) -> FloatArray:
             ang = sgn * t
             return np.column_stack([c[0] + r * np.cos(ang), c[1] + r * np.sin(ang)])
 
-        def _dgamma_c(t: np.ndarray) -> np.ndarray:
+        def _dgamma_c(t: FloatArray) -> FloatArray:
             ang = sgn * t
             return np.column_stack([-sgn * r * np.sin(ang), sgn * r * np.cos(ang)])
 
@@ -466,11 +477,11 @@ def _curve_to_parametric(
         span = (0.0, 2.0 * math.pi) if t_span is None else (float(t_span[0]), float(t_span[1]))
         sgn = -1.0 if curve.inward else 1.0
 
-        def _gamma_e(t: np.ndarray) -> np.ndarray:
+        def _gamma_e(t: FloatArray) -> FloatArray:
             ang = sgn * t
             return np.column_stack([c[0] + rx * np.cos(ang), c[1] + ry * np.sin(ang)])
 
-        def _dgamma_e(t: np.ndarray) -> np.ndarray:
+        def _dgamma_e(t: FloatArray) -> FloatArray:
             ang = sgn * t
             return np.column_stack([-sgn * rx * np.sin(ang), sgn * ry * np.cos(ang)])
 
@@ -480,7 +491,8 @@ def _curve_to_parametric(
         if t_span is None:
             if curve.period is None:
                 raise ValueError(
-                    "ParametricBoundary without `period` requires specifying `t_span=(t0, t1)` in CurveSourceLinearForm."
+                    "ParametricBoundary without `period` requires specifying `t_span=(t0, t1)` "
+                    "in CurveSourceLinearForm."
                 )
             span = (0.0, float(curve.period))
         else:
@@ -499,7 +511,7 @@ def _resolve_curve_deriv_spec(
     multi_index: Sequence[int] | None,
     direction: Sequence[float] | str | None,
     normalize_direction: bool,
-) -> tuple[str, int, tuple[int, ...] | None, np.ndarray | None]:
+) -> tuple[str, int, tuple[int, ...] | None, FloatArray | None]:
     """Resolve curve distributional derivative specification.
 
     Returns ``(kind, order, multi_index, fixed_d_vec)`` where ``kind`` is one of
@@ -535,7 +547,9 @@ def _resolve_curve_deriv_spec(
     )
 
 
-def _eval_directional_from_basis(basis, kind: str, order: int, mi, d_vecs: np.ndarray | None) -> np.ndarray:
+def _eval_directional_from_basis(
+    basis: PhysicalBasis, kind: str, order: int, mi: tuple[int, ...] | None, d_vecs: FloatArray | None
+) -> FloatArray:
     """Evaluate `L(phi_i)(x_q)` from a single-cell `PhysicalBasis` (`basis.values` shape `(1, Q, N_loc)`)."""
     if kind == "value" or order == 0:
         return basis.values[0]
@@ -545,18 +559,24 @@ def _eval_directional_from_basis(basis, kind: str, order: int, mi, d_vecs: np.nd
         for ax, cnt in enumerate(mi):
             axes.extend([ax] * cnt)
         if order == 1:
+            assert basis.grads is not None
             return basis.grads[0, :, :, axes[0]]
         if order == 2:
+            assert basis.hess is not None
             return basis.hess[0, :, :, axes[0], axes[1]]
         if order == 3:
+            assert basis.d3 is not None
             return basis.d3[0, :, :, axes[0], axes[1], axes[2]]
         raise ValueError(f"Unexpected order {order} for fast basis evaluator.")
     assert d_vecs is not None
     if order == 1:
+        assert basis.grads is not None
         return np.einsum("qia,qa->qi", basis.grads[0], d_vecs)
     if order == 2:
+        assert basis.hess is not None
         return np.einsum("qiab,qa,qb->qi", basis.hess[0], d_vecs, d_vecs)
     if order == 3:
+        assert basis.d3 is not None
         return np.einsum("qiabc,qa,qb,qc->qi", basis.d3[0], d_vecs, d_vecs, d_vecs)
     raise ValueError(f"Unexpected order {order} for fast basis evaluator.")
 
@@ -577,9 +597,9 @@ class CurveSourceLinearForm(LinearForm):
         self,
         g: ScalarOrFn = 1.0,
         *,
-        vertices: np.ndarray | Sequence[Sequence[float]] | None = None,
-        gamma: Callable | None = None,
-        gamma_prime: Callable | None = None,
+        vertices: ArrayLike | None = None,
+        gamma: ParametricCurveFn | None = None,
+        gamma_prime: ParametricCurveFn | None = None,
         t_span: tuple[float, float] | None = None,
         curve: BoundaryCurve | None = None,
         tag: str | None = None,
@@ -619,9 +639,9 @@ class CurveSourceLinearForm(LinearForm):
         self.normalize_direction = bool(normalize_direction)
         self.allow_outside = bool(allow_outside)
 
-        self.vertices: np.ndarray | None = None
-        self.gamma: Callable | None = None
-        self.gamma_prime: Callable | None = None
+        self.vertices: FloatArray | None = None
+        self.gamma: ParametricCurveFn | None = None
+        self.gamma_prime: ParametricCurveFn | None = None
         self.t_span: tuple[float, float] | None = None
         self.tag: str | None = None
 
@@ -665,7 +685,7 @@ class CurveSourceLinearForm(LinearForm):
 
     @classmethod
     def from_segment(
-        cls, p0: Sequence[float] | np.ndarray, p1: Sequence[float] | np.ndarray, g: ScalarOrFn = 1.0, **kwargs
+        cls, p0: Sequence[float] | FloatArray, p1: Sequence[float] | FloatArray, g: ScalarOrFn = 1.0, **kwargs: Any
     ) -> CurveSourceLinearForm:
         """Create a line-segment curve delta load from `p0` to `p1`."""
         return cls(
@@ -673,44 +693,51 @@ class CurveSourceLinearForm(LinearForm):
         )
 
     @classmethod
-    def from_polyline(
-        cls, vertices: np.ndarray | Sequence[Sequence[float]], g: ScalarOrFn = 1.0, **kwargs
-    ) -> CurveSourceLinearForm:
+    def from_polyline(cls, vertices: ArrayLike, g: ScalarOrFn = 1.0, **kwargs: Any) -> CurveSourceLinearForm:
         """Create a polyline curve delta load through `vertices` of shape `(M, dim)`."""
         return cls(g=g, vertices=vertices, **kwargs)
 
     @classmethod
     def from_parametric(
         cls,
-        gamma: Callable,
-        gamma_prime: Callable | None = None,
+        gamma: ParametricCurveFn,
+        gamma_prime: ParametricCurveFn | None = None,
         t_span: tuple[float, float] = (0.0, 1.0),
         g: ScalarOrFn = 1.0,
-        **kwargs,
+        **kwargs: Any,
     ) -> CurveSourceLinearForm:
         """Create a parametric curve delta load along `gamma(t)` for `t in t_span`."""
         return cls(g=g, gamma=gamma, gamma_prime=gamma_prime, t_span=t_span, **kwargs)
 
     @classmethod
     def from_curve(
-        cls, curve: BoundaryCurve, g: ScalarOrFn = 1.0, t_span: tuple[float, float] | None = None, **kwargs
+        cls, curve: BoundaryCurve, g: ScalarOrFn = 1.0, t_span: tuple[float, float] | None = None, **kwargs: Any
     ) -> CurveSourceLinearForm:
         """Create a curve delta load from a `CircleBoundary`, `EllipseBoundary`, or `ParametricBoundary`."""
         return cls(g=g, curve=curve, t_span=t_span, **kwargs)
 
     @classmethod
-    def from_tag(cls, tag: str, g: ScalarOrFn = 1.0, **kwargs) -> CurveSourceLinearForm:
+    def from_tag(cls, tag: str, g: ScalarOrFn = 1.0, **kwargs: Any) -> CurveSourceLinearForm:
         """Create a curve delta load along all 2D mesh edges carrying `mesh.facet_tags[tag]` (interior or boundary)."""
         return cls(g=g, tag=tag, **kwargs)
 
-    def _effective_quad_order(self, space, quad_order: int | None) -> int:
+    def _effective_quad_order(self, space: FunctionSpace, quad_order: int | None) -> int:
         if quad_order is not None:
             return validate_quad_order(quad_order, min_order=1, context="CurveSourceLinearForm")
         if self.quad_order is not None:
             return self.quad_order
         return max(2 * space.element.degree + 2, 8)
 
-    def _assemble_tag(self, space, b: np.ndarray, q_order: int, kind: str, order: int, mi, d_vec) -> None:
+    def _assemble_tag(
+        self,
+        space: FunctionSpace,
+        b: FloatArray,
+        q_order: int,
+        kind: str,
+        order: int,
+        mi: tuple[int, ...] | None,
+        d_vec: FloatArray | None,
+    ) -> None:
         mesh = space.mesh
         if mesh.dim != 2:
             raise ValueError(
@@ -844,10 +871,13 @@ class CurveSourceLinearForm(LinearForm):
                         for ax, cnt in enumerate(mi):
                             axes.extend([ax] * cnt)
                         if order == 1:
+                            assert basis.grads is not None
                             L_vals = basis.grads[..., axes[0]]
                         elif order == 2:
+                            assert basis.hess is not None
                             L_vals = basis.hess[..., axes[0], axes[1]]
                         else:
+                            assert basis.d3 is not None
                             L_vals = basis.d3[..., axes[0], axes[1], axes[2]]
                     else:
                         if kind == "curve_normal":
@@ -855,12 +885,16 @@ class CurveSourceLinearForm(LinearForm):
                         elif kind == "curve_tangent":
                             dv = t_hat
                         else:
+                            assert d_vec is not None
                             dv = np.broadcast_to(d_vec[None, None, :], (len(c_sub), len(s), 2))
                         if order == 1:
+                            assert basis.grads is not None
                             L_vals = np.einsum("cqia,cqa->cqi", basis.grads, dv)
                         elif order == 2:
+                            assert basis.hess is not None
                             L_vals = np.einsum("cqiab,cqa,cqb->cqi", basis.hess, dv, dv)
                         else:
+                            assert basis.d3 is not None
                             L_vals = np.einsum("cqiabc,cqa,cqb,cqc->cqi", basis.d3, dv, dv, dv)
                     local_vecs = sign * np.einsum("cq,cqi->ci", w_eff, L_vals)
                     np.add.at(b, grp.cell_dofs[loc_sub].ravel(), local_vecs.ravel())
@@ -884,8 +918,8 @@ class CurveSourceLinearForm(LinearForm):
                             np.add.at(b, dofs_q, float(w_eff[ci_loc, qi]) * vals_q)
 
     def _build_quadrature_points(
-        self, space, locator: _BatchPointLocator, q_order: int
-    ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        self, space: FunctionSpace, locator: _BatchPointLocator, q_order: int
+    ) -> tuple[FloatArray, FloatArray, FloatArray]:
         """Return `(pts, w_ds, tangents)` for polyline or parametric curve modes."""
         mesh = space.mesh
         q1d = gauss_legendre_1d(q_order)
@@ -997,7 +1031,7 @@ class CurveSourceLinearForm(LinearForm):
         w_ds = w_t * speed
         return pts, w_ds, tangents
 
-    def assemble(self, space, b: np.ndarray, quad_order: int | None = None) -> None:
+    def assemble(self, space: FunctionSpace, b: FloatArray, quad_order: int | None = None) -> None:
         mesh = space.mesh
         q_order = self._effective_quad_order(space, quad_order)
         kind, order, mi, d_vec = _resolve_curve_deriv_spec(

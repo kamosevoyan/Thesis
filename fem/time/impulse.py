@@ -3,15 +3,21 @@
 from __future__ import annotations
 
 from bisect import bisect_left
-from typing import Sequence
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
 
-from fem.forms.linear import LinearForm, PointSourceLinearForm, ScalarOrFn, SourceLinearForm
+from fem.forms.linear import LinearForm, PointSourceLinearForm, SourceLinearForm
 from fem.time.result import bind_space_time_field, classify_time_callable
 
+if TYPE_CHECKING:
+    from collections.abc import Callable, Sequence
 
-def _contains_bool(obj) -> bool:
+    from fem.space.function_space import FunctionSpace
+    from fem.typing import ArrayLike, BoolArray, FloatArray, ScalarOrFn, TimeSourceSpec
+
+
+def _contains_bool(obj: object) -> bool:
     """Return True if scalar or nested sequence/array contains a Python/NumPy boolean."""
     if isinstance(obj, (bool, np.bool_)):
         return True
@@ -23,8 +29,8 @@ def _contains_bool(obj) -> bool:
 
 
 def _normalize_times_and_weights(
-    times: float | int | Sequence[float] | np.ndarray, weights: float | int | Sequence[float] | np.ndarray = 1.0
-) -> tuple[np.ndarray, np.ndarray]:
+    times: float | int | Sequence[float] | FloatArray, weights: float | int | Sequence[float] | FloatArray = 1.0
+) -> tuple[FloatArray, FloatArray]:
     """Validate and normalize firing times `(K,)` and matching temporal weights `(K,)`."""
     if _contains_bool(times):
         raise TypeError("TemporalPointSource `times` must be numeric floats, not bool.")
@@ -86,12 +92,12 @@ class TemporalPointSource:
 
     def __init__(
         self,
-        times: float | int | Sequence[float] | np.ndarray,
+        times: float | int | Sequence[float] | FloatArray,
         spatial: ScalarOrFn | LinearForm | Sequence[LinearForm] | None = None,
         *,
-        weights: float | int | Sequence[float] | np.ndarray = 1.0,
-        points: np.ndarray | Sequence[float] | Sequence[Sequence[float]] | None = None,
-        point_weights: float | int | Sequence[float] | np.ndarray = 1.0,
+        weights: float | int | Sequence[float] | FloatArray = 1.0,
+        points: ArrayLike | None = None,
+        point_weights: float | int | Sequence[float] | FloatArray = 1.0,
         tol: float = 1e-9,
         deriv_order: int | None = None,
         multi_index: Sequence[int] | None = None,
@@ -154,12 +160,12 @@ class TemporalPointSource:
         self._events = [(float(tk), eff_spatial, float(wk)) for tk, wk in zip(t_arr, w_arr)]
 
     @property
-    def times(self) -> np.ndarray:
+    def times(self) -> FloatArray:
         """1D float64 array of firing times for all impulse events."""
         return np.array([ev[0] for ev in self._events], dtype=np.float64)
 
     @property
-    def weights(self) -> np.ndarray:
+    def weights(self) -> FloatArray:
         """1D float64 array of temporal impulse weights for all impulse events."""
         return np.array([ev[2] for ev in self._events], dtype=np.float64)
 
@@ -177,7 +183,9 @@ class TemporalPointSource:
         return f"TemporalPointSource(n_events={len(self._events)}, times={self.times.tolist()})"
 
 
-def _partition_source_spec(source_spec, dim: int) -> tuple[list[LinearForm], object, list[tuple[float, object, float]]]:
+def _partition_source_spec(
+    source_spec: TimeSourceSpec, dim: int
+) -> tuple[list[LinearForm], Any, list[tuple[float, object, float]]]:
     """Split `source_spec` into `(static_forms, dynamic_source_spec, impulse_events)`."""
     if source_spec is None:
         return [], None, []
@@ -187,7 +195,7 @@ def _partition_source_spec(source_spec, dim: int) -> tuple[list[LinearForm], obj
         return [], source_spec, []
 
     static_forms: list[LinearForm] = []
-    dyn_items: list[tuple[str, object]] = []
+    dyn_items: list[tuple[str, Callable[..., Any]]] = []
     impulse_events: list[tuple[float, object, float]] = []
 
     for item in source_spec:
@@ -226,10 +234,10 @@ def _partition_source_spec(source_spec, dim: int) -> tuple[list[LinearForm], obj
         return static_forms, dyn_items[0][1], impulse_events
 
     if all(kind == "space_time" for kind, _ in dyn_items) and dim in (2, 3):
-        fns = [fn for _, fn in dyn_items]
+        fns: list[Callable[..., Any]] = [fn for _, fn in dyn_items]
         if dim == 2:
 
-            def _sum_st_2d(x, y, t, _fns=fns):
+            def _sum_st_2d(x: FloatArray, y: FloatArray, t: float, _fns: list[Callable[..., Any]] = fns) -> FloatArray:
                 out = np.asarray(_fns[0](x, y, t), dtype=np.float64)
                 for fn in _fns[1:]:
                     out = out + np.asarray(fn(x, y, t), dtype=np.float64)
@@ -237,7 +245,9 @@ def _partition_source_spec(source_spec, dim: int) -> tuple[list[LinearForm], obj
 
             return static_forms, _sum_st_2d, impulse_events
 
-        def _sum_st_3d(x, y, z, t, _fns=fns):
+        def _sum_st_3d(
+            x: FloatArray, y: FloatArray, z: FloatArray, t: float, _fns: list[Callable[..., Any]] = fns
+        ) -> FloatArray:
             out = np.asarray(_fns[0](x, y, z, t), dtype=np.float64)
             for fn in _fns[1:]:
                 out = out + np.asarray(fn(x, y, z, t), dtype=np.float64)
@@ -245,9 +255,9 @@ def _partition_source_spec(source_spec, dim: int) -> tuple[list[LinearForm], obj
 
         return static_forms, _sum_st_3d, impulse_events
 
-    items_copy = list(dyn_items)
+    items_copy: list[tuple[str, Callable[..., Any]]] = list(dyn_items)
 
-    def _sum_factory(t: float, _items=items_copy):
+    def _sum_factory(t: float, _items: list[tuple[str, Callable[..., Any]]] = items_copy) -> list[LinearForm] | None:
         t_f = float(t)
         forms: list[LinearForm] = []
         for kind, fn in _items:
@@ -278,8 +288,8 @@ def _partition_source_spec(source_spec, dim: int) -> tuple[list[LinearForm], obj
 
 
 def _schedule_impulses_on_grid(
-    times_grid: np.ndarray, impulse_events: Sequence[tuple[float, object, float]]
-) -> tuple[np.ndarray, np.ndarray, dict[int, list[tuple[object, float]]], np.ndarray]:
+    times_grid: FloatArray, impulse_events: Sequence[tuple[float, object, float]]
+) -> tuple[FloatArray, FloatArray, dict[int, list[tuple[object, float]]], BoolArray]:
     """Align impulse times onto `times_grid`, splitting only off-grid intervals containing active impulses."""
     if not impulse_events:
         return times_grid, np.diff(times_grid), {}, np.zeros(len(times_grid), dtype=bool)
@@ -336,7 +346,7 @@ def _schedule_impulses_on_grid(
     return new_times_grid, new_dts, schedule, inserted_mask
 
 
-def _assemble_single_spatial_load(space, spec, quad_order: int | None) -> np.ndarray:
+def _assemble_single_spatial_load(space: FunctionSpace, spec: Any, quad_order: int | None) -> FloatArray:
     """Assemble one bound spatial load specification (`None`, `LinearForm`, sequence, scalar, or callable)."""
     b = np.zeros(space.n_dofs, dtype=np.float64)
     if spec is None:
@@ -363,12 +373,12 @@ def _assemble_single_spatial_load(space, spec, quad_order: int | None) -> np.nda
 
 
 def _assemble_impulse_vector(
-    space,
+    space: FunctionSpace,
     node_events: Sequence[tuple[object, float]],
     t_node: float,
     quad_order: int | None,
-    static_cache: dict[int, np.ndarray],
-) -> np.ndarray:
+    static_cache: dict[int, FloatArray],
+) -> FloatArray:
     """Assemble summed spatial load vector for all impulse events firing at `t_node`."""
     total = np.zeros(space.n_dofs, dtype=np.float64)
     dim = space.mesh.dim

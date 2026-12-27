@@ -4,17 +4,35 @@ from __future__ import annotations
 
 import colorsys
 import math
-from typing import TYPE_CHECKING, Iterable
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
 
 from fem.postprocess.evaluate import evaluate_solution
 
 if TYPE_CHECKING:
+    from collections.abc import Iterable, Mapping
+
+    import plotly.graph_objects as go
+    from matplotlib.axes import Axes
+    from matplotlib.figure import Figure
+
     from fem.elements.base import FiniteElement
+    from fem.mesh.mesh import Mesh
+    from fem.space.function_space import CellGroup, FunctionSpace
+    from fem.time.result import TimeDependentResult
+    from fem.typing import (
+        ArrayLike,
+        ConvergenceStudyResult,
+        FloatArray,
+        IntArray,
+        PlotKind,
+        ProjectionMode,
+        SolutionComponent,
+    )
 
 
-def _subdivide_triangle_grid(subdivisions: int) -> tuple[np.ndarray, np.ndarray]:
+def _subdivide_triangle_grid(subdivisions: int) -> tuple[FloatArray, IntArray]:
     """Generate uniform barycentric points and sub-triangle connectivity on the reference triangle."""
     s = max(1, int(subdivisions))
     pts = []
@@ -39,7 +57,7 @@ def _subdivide_triangle_grid(subdivisions: int) -> tuple[np.ndarray, np.ndarray]
     return np.asarray(pts, dtype=np.float64), np.asarray(tris, dtype=np.int64)
 
 
-def _macro_subcell_polygons(cell_type: str, macro_mode: str | None) -> list[np.ndarray]:
+def _macro_subcell_polygons(cell_type: str, macro_mode: str | None) -> list[FloatArray]:
     """Return reference vertex polygons for each subcell of a 2D macro element."""
     if cell_type == "triangle":
         if macro_mode == "tri_ps12":
@@ -76,7 +94,7 @@ def _macro_subcell_polygons(cell_type: str, macro_mode: str | None) -> list[np.n
     raise ValueError(f"Unsupported macro cell layout ({cell_type!r}, {macro_mode!r}).")
 
 
-def _subdivide_ref_subtriangles(subtris: list[np.ndarray], s_sub: int) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+def _subdivide_ref_subtriangles(subtris: list[FloatArray], s_sub: int) -> tuple[FloatArray, IntArray, IntArray]:
     """Tile a reference triangle grid independently across each macro subtriangle."""
     base_pts, base_tris = _subdivide_triangle_grid(s_sub)
     u = base_pts[:, 0:1]
@@ -92,7 +110,7 @@ def _subdivide_ref_subtriangles(subtris: list[np.ndarray], s_sub: int) -> tuple[
     return (np.concatenate(all_pts, axis=0), np.concatenate(all_tris, axis=0), np.concatenate(all_ids, axis=0))
 
 
-def _closed_polygon_ref_samples(verts: np.ndarray, subdivisions: int) -> np.ndarray:
+def _closed_polygon_ref_samples(verts: FloatArray, subdivisions: int) -> FloatArray:
     """Sample a closed reference polygon boundary for 3D edge overlay."""
     s_edge = np.linspace(0.0, 1.0, max(2, int(subdivisions) + 1))
     n_v = len(verts)
@@ -107,7 +125,7 @@ def _closed_polygon_ref_samples(verts: np.ndarray, subdivisions: int) -> np.ndar
 
 def _subdivide_ref_cell(
     cell_type: str, subdivisions: int, macro: bool = False, macro_mode: str | None = None
-) -> tuple[np.ndarray, np.ndarray, np.ndarray | None]:
+) -> tuple[FloatArray, IntArray, IntArray | None]:
     """Build sub-triangulated visualization sampling points and local triangle indices."""
     s = max(1, int(subdivisions))
     if cell_type == "triangle":
@@ -158,23 +176,23 @@ def _subdivide_ref_cell(
         gx, gy = np.meshgrid(t, t, indexing="ij")
         pts = np.stack([gx.ravel(), gy.ravel()], axis=1)
         stride = s + 1
-        tris = []
+        quad_tris: list[tuple[int, int, int]] = []
         for i in range(s):
             for j in range(s):
                 v00 = i * stride + j
                 v10 = (i + 1) * stride + j
                 v11 = (i + 1) * stride + j + 1
                 v01 = i * stride + j + 1
-                tris.append((v00, v10, v11))
-                tris.append((v00, v11, v01))
-        return pts.astype(np.float64), np.asarray(tris, dtype=np.int64), None
+                quad_tris.append((v00, v10, v11))
+                quad_tris.append((v00, v11, v01))
+        return pts.astype(np.float64), np.asarray(quad_tris, dtype=np.int64), None
 
     raise ValueError(f"2D visualization unsupported for cell_type '{cell_type}'.")
 
 
 def _weld_surface_mesh(
-    px: np.ndarray, py: np.ndarray, tris: np.ndarray, values: np.ndarray
-) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    px: FloatArray, py: FloatArray, tris: IntArray, values: FloatArray
+) -> tuple[FloatArray, FloatArray, IntArray, FloatArray]:
     """Weld coincident 2D vertices via cKDTree so continuous FEM/macro surfaces share smooth vertex normals."""
     from scipy.spatial import cKDTree
 
@@ -237,8 +255,12 @@ _SOLUTION_COMPONENT_LABELS: dict[str, tuple[int, str]] = {
 
 
 def _extract_component_array(
-    component: str, values: np.ndarray, grads: np.ndarray | None, hess: np.ndarray | None, d3: np.ndarray | None
-) -> np.ndarray:
+    component: SolutionComponent | str,
+    values: FloatArray,
+    grads: FloatArray | None,
+    hess: FloatArray | None,
+    d3: FloatArray | None,
+) -> FloatArray:
     """Slice requested scalar/derivative component from leading-dims `(..., )` fields."""
     if component == "value":
         return values
@@ -281,8 +303,12 @@ def _extract_component_array(
 
 
 def _extract_solution_component(
-    space, u_h: np.ndarray, ref_pts: np.ndarray, subcell_ids: np.ndarray | None, component: str
-) -> tuple[np.ndarray, np.ndarray, str]:
+    space: FunctionSpace,
+    u_h: ArrayLike,
+    ref_pts: FloatArray,
+    subcell_ids: IntArray | None,
+    component: SolutionComponent | str,
+) -> tuple[FloatArray, FloatArray, str]:
     """Evaluate `u_h` or a requested derivative component on all cells."""
     if component not in _SOLUTION_COMPONENT_LABELS:
         raise ValueError(f"Unknown component '{component}'. Expected one of {tuple(_SOLUTION_COMPONENT_LABELS)}.")
@@ -298,8 +324,12 @@ def _extract_solution_component(
 
 
 def _triangulate_solution(
-    space, u_h: np.ndarray, subdivisions: int, weld: bool | None = None, component: str = "value"
-) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    space: FunctionSpace,
+    u_h: ArrayLike,
+    subdivisions: int,
+    weld: bool | None = None,
+    component: SolutionComponent | str = "value",
+) -> tuple[FloatArray, FloatArray, FloatArray, IntArray]:
     """Evaluate u_h (or derivative component) on per-cell sub-triangulation."""
     if space.mesh.dim != 2:
         raise ValueError("Solution surface visualization only supports 2D meshes.")
@@ -364,14 +394,14 @@ def _distinct_element_colors(n_cells: int, element_colors: Iterable[str] | None 
         phi = 0.6180339887498949
         for i in range(len(colors), n_cells):
             h = (0.13 + i * phi) % 1.0
-            l = 0.52 if (i % 2 == 0) else 0.40
+            lightness = 0.52 if (i % 2 == 0) else 0.40
             s = 0.72
-            r, g, b = colorsys.hls_to_rgb(h, l, s)
+            r, g, b = colorsys.hls_to_rgb(h, lightness, s)
             colors.append(f"#{int(round(r * 255)):02x}{int(round(g * 255)):02x}{int(round(b * 255)):02x}")
     return colors
 
 
-def _local_dof_labels(el: "FiniteElement") -> list[str]:
+def _local_dof_labels(el: FiniteElement) -> list[str]:
     """Return human-readable local DOF labels in canonical element order."""
     layout = el.dof_layout
     if layout.discontinuous:
@@ -388,7 +418,7 @@ def _local_dof_labels(el: "FiniteElement") -> list[str]:
     return labels
 
 
-def _resolve_element(element: "str | FiniteElement") -> "FiniteElement":
+def _resolve_element(element: str | FiniteElement) -> FiniteElement:
     if isinstance(element, str):
         from fem.elements.registry import create_element
 
@@ -396,7 +426,9 @@ def _resolve_element(element: "str | FiniteElement") -> "FiniteElement":
     return element
 
 
-def _cell_wireframe_coords(space, cell_index: int, samples_per_edge: int = 16) -> tuple[np.ndarray, np.ndarray]:
+def _cell_wireframe_coords(
+    space: FunctionSpace, cell_index: int, samples_per_edge: int = 16
+) -> tuple[FloatArray, FloatArray]:
     """Return physical closed boundary polyline (x, y) of cell_index."""
     mesh = space.mesh
     ref_cell = mesh.ref_cell
@@ -418,8 +450,13 @@ def _cell_wireframe_coords(space, cell_index: int, samples_per_edge: int = 16) -
 
 
 def _eval_cell_basis_component(
-    space, grp, cell_index: int, ref_pts: np.ndarray, subcell_ids: np.ndarray | None, component: str
-) -> tuple[np.ndarray, np.ndarray]:
+    space: FunctionSpace,
+    grp: CellGroup,
+    cell_index: int,
+    ref_pts: FloatArray,
+    subcell_ids: IntArray | None,
+    component: SolutionComponent | str,
+) -> tuple[FloatArray, FloatArray]:
     """Evaluate physical coords `(N_q, 2)` and basis component array `(N_q, N_dofs)` on one cell."""
     el_c = grp.element
     max_deriv = _SOLUTION_COMPONENT_LABELS[component][0]
@@ -448,14 +485,14 @@ def _eval_cell_basis_component(
 
 
 def _build_basis_plot_data(
-    element: "str | FiniteElement",
+    element: str | FiniteElement,
     basis_indices: Iterable[int] | None,
     subdivisions: int,
-    mesh,
+    mesh: Mesh | None,
     cell_index: int,
-    component: str,
+    component: SolutionComponent | str,
     weld: bool | None = None,
-):
+) -> dict[str, Any]:
     from fem.mesh.mesh import Mesh
     from fem.space.function_space import FunctionSpace
 
@@ -546,8 +583,8 @@ def _build_basis_plot_data(
 
 
 def plot_solution_plotly(
-    space,
-    u_h: np.ndarray,
+    space: FunctionSpace,
+    u_h: ArrayLike,
     subdivisions: int = 8,
     title: str = "FEM Solution",
     colorscale: str = "Viridis",
@@ -557,10 +594,10 @@ def plot_solution_plotly(
     element_shrink: float = 0.0,
     subtriangle_shrink: float = 0.0,
     show_element_edges: bool = False,
-    component: str = "value",
+    component: SolutionComponent = "value",
     aspect: str | dict[str, float] = "auto",
-    projection: str = "orthographic",
-):
+    projection: ProjectionMode = "orthographic",
+) -> go.Figure:
     """Create an interactive Plotly 3D Mesh3d surface using exact per-cell sub-triangulation.
 
     Parameters
@@ -653,16 +690,17 @@ def plot_solution_plotly(
         phys_pts, vals, comp_label = _extract_solution_component(space, u_h, ref_pts, subcell_ids, component)
 
         split_subcells = bool(eff_sep_sub and subcell_ids is not None)
+        patch_specs: list[tuple[int | None, np.ndarray | slice, IntArray]]
         if split_subcells:
             assert subcell_ids is not None
-            n_sub = int(subcell_ids.max()) + 1
+            n_sub = int(np.max(subcell_ids)) + 1
             patch_specs = []
-            for sid in range(n_sub):
-                pt_mask = subcell_ids == sid
-                tri_mask = subcell_ids[local_tris[:, 0]] == sid
+            for sid_i in range(n_sub):
+                pt_mask = subcell_ids == sid_i
+                tri_mask = subcell_ids[local_tris[:, 0]] == sid_i
                 old_to_new = np.cumsum(pt_mask) - 1
                 tris_sub = old_to_new[local_tris[tri_mask]]
-                patch_specs.append((sid, pt_mask, tris_sub))
+                patch_specs.append((sid_i, pt_mask, tris_sub))
         else:
             patch_specs = [(None, slice(None), local_tris)]
 
@@ -674,7 +712,9 @@ def plot_solution_plotly(
         sub_centroids: dict[tuple[int, int | None], tuple[float, float]] = {}
         eff_sub_shrink = subtriangle_shrink if split_subcells else 0.0
 
-        def _shrink_xy(x_arr: np.ndarray, y_arr: np.ndarray, cid: int, sid: int | None):
+        def _shrink_xy(
+            x_arr: FloatArray, y_arr: FloatArray, cid: int, sid: int | None
+        ) -> tuple[FloatArray, FloatArray]:
             sx, sy = x_arr.copy(), y_arr.copy()
             if eff_sub_shrink > 0.0:
                 scx, scy = sub_centroids[(cid, sid)]
@@ -718,6 +758,7 @@ def plot_solution_plotly(
                 patch_idx += 1
 
         if show_element_edges:
+            border_specs: list[tuple[int | None, FloatArray]]
             if split_subcells:
                 sub_polys = _macro_subcell_polygons(mesh.cell_type, el.macro_mode)
                 border_specs = [
@@ -727,7 +768,9 @@ def plot_solution_plotly(
             else:
                 border_specs = [(None, _closed_polygon_ref_samples(mesh.ref_cell.vertices, subdivisions))]
 
-            ex_all, ey_all, ez_all = [], [], []
+            ex_all: list[float | None] = []
+            ey_all: list[float | None] = []
+            ez_all: list[float | None] = []
             for sid, border_ref in border_specs:
                 sub_arg = np.full(len(border_ref), sid, dtype=np.int64) if sid is not None else None
                 edge_phys, edge_vals, _ = _extract_solution_component(space, u_h, border_ref, sub_arg, component)
@@ -777,16 +820,16 @@ def plot_solution_plotly(
 
 
 def plot_solution_matplotlib(
-    space,
-    u_h: np.ndarray,
+    space: FunctionSpace,
+    u_h: ArrayLike,
     subdivisions: int = 6,
     title: str = "FEM Solution",
-    kind: str = "3d",
+    kind: PlotKind = "3d",
     cmap: str = "viridis",
     show_mesh: bool = False,
-    component: str = "value",
-    ax=None,
-):
+    component: SolutionComponent = "value",
+    ax: Axes | None = None,
+) -> Figure:
     """Create a Matplotlib 3D trisurf or 2D tripcolor plot using exact per-cell sub-triangulation."""
     import matplotlib.pyplot as plt
     from matplotlib.collections import LineCollection
@@ -800,28 +843,32 @@ def plot_solution_matplotlib(
     comp_label = _SOLUTION_COMPONENT_LABELS[component][1]
 
     created_fig = ax is None
-    if created_fig:
+    ax_eff: Any
+    if ax is None:
         fig = plt.figure(figsize=(6.8, 5.4))
-        ax = fig.add_subplot(111, projection="3d" if kind == "3d" else None)
+        ax_eff = fig.add_subplot(111, projection="3d" if kind == "3d" else None)
     else:
-        fig = ax.get_figure()
+        ax_eff = ax
+        fig_raw: Any = ax.get_figure()
+        fig = fig_raw
 
     if kind == "3d":
-        surf = ax.plot_trisurf(px, py, pz, triangles=tris, cmap=cmap, edgecolor="none", antialiased=True)
-        ax.set_xlabel("x")
-        ax.set_ylabel("y")
-        ax.set_zlabel(comp_label)
+        surf = ax_eff.plot_trisurf(px, py, pz, triangles=tris, cmap=cmap, edgecolor="none", antialiased=True)
+        ax_eff.set_xlabel("x")
+        ax_eff.set_ylabel("y")
+        ax_eff.set_zlabel(comp_label)
         if created_fig:
-            fig.colorbar(surf, ax=ax, shrink=0.65, pad=0.1)
+            fig.colorbar(surf, ax=ax_eff, shrink=0.65, pad=0.1)
     else:
-        tpc = ax.tripcolor(px, py, pz, triangles=tris, shading="gouraud", cmap=cmap)
+        tpc = ax_eff.tripcolor(px, py, pz, triangles=tris, shading="gouraud", cmap=cmap)
         if show_mesh:
+            segs: Any
             if space.geometry_map.is_affine:
                 segs = space.mesh.points[space.mesh.edges]
             else:
                 mesh = space.mesh
                 int_e = np.where(~mesh.is_boundary_edge)[0]
-                segs = [mesh.points[mesh.edges[int_e]]]
+                seg_parts: list[FloatArray] = [mesh.points[mesh.edges[int_e]]]
                 s_sample = np.linspace(0.0, 1.0, 14)
                 bnd_e = np.where(mesh.is_boundary_edge)[0]
                 cp = mesh.edge_to_cells[bnd_e, 0]
@@ -832,31 +879,31 @@ def plot_solution_matplotlib(
                         continue
                     pts_b = space.geometry_map.evaluate(mesh, mesh.ref_cell.edge_map(le, s_sample), cp[m]).phys_pts
                     for row in pts_b:
-                        segs.append(np.stack([row[:-1], row[1:]], axis=1))
-                segs = np.concatenate(segs, axis=0)
-            ax.add_collection(LineCollection(segs, colors="k", linewidths=0.45, alpha=0.45))
-        ax.set_aspect("equal")
-        ax.set_xlabel("x")
-        ax.set_ylabel("y")
-        fig.colorbar(tpc, ax=ax, shrink=0.82)
+                        seg_parts.append(np.stack([row[:-1], row[1:]], axis=1))
+                segs = np.concatenate(seg_parts, axis=0)
+            ax_eff.add_collection(LineCollection(segs, colors="k", linewidths=0.45, alpha=0.45))
+        ax_eff.set_aspect("equal")
+        ax_eff.set_xlabel("x")
+        ax_eff.set_ylabel("y")
+        fig.colorbar(tpc, ax=ax_eff, shrink=0.82)
 
-    ax.set_title(title)
+    ax_eff.set_title(title)
     if created_fig:
         fig.tight_layout()
     return fig
 
 
 def plot_basis_matplotlib(
-    element: "str | FiniteElement",
+    element: str | FiniteElement,
     basis_indices: Iterable[int] | None = None,
     subdivisions: int = 12,
     cols: int = 3,
-    mesh=None,
+    mesh: Mesh | None = None,
     cell_index: int = 0,
-    component: str = "value",
+    component: SolutionComponent = "value",
     cmap: str = "coolwarm",
     title: str | None = None,
-):
+) -> Figure:
     """Plot finite element basis functions in a 3D Matplotlib grid."""
     import matplotlib.pyplot as plt
 
@@ -890,19 +937,19 @@ def plot_basis_matplotlib(
 
 
 def plot_basis_plotly(
-    element: "str | FiniteElement",
+    element: str | FiniteElement,
     basis_indices: Iterable[int] | None = None,
     subdivisions: int = 12,
-    mesh=None,
+    mesh: Mesh | None = None,
     cell_index: int = 0,
-    component: str = "value",
+    component: SolutionComponent = "value",
     colorscale: str = "RdBu",
     title: str | None = None,
     separate_subtriangles: bool = False,
     subtriangle_shrink: float = 0.0,
     element_colors: Iterable[str] | None = None,
     show_element_edges: bool = False,
-):
+) -> go.Figure:
     """Plot an interactive 3D Plotly viewer with dropdown & slider for finite element basis functions.
 
     Parameters
@@ -1035,6 +1082,7 @@ def plot_basis_plotly(
     edge_z_by_k: dict[int, list[float | None]] = {}
     if show_element_edges:
         use_macro_borders = bool(el_c.is_macro)
+        border_specs: list[tuple[int | None, FloatArray]]
         if use_macro_borders:
             sub_polys = _macro_subcell_polygons(space.mesh.cell_type, el_c.macro_mode)
             border_specs = [
@@ -1046,14 +1094,14 @@ def plot_basis_plotly(
 
         ex_all: list[float | None] = []
         ey_all: list[float | None] = []
-        edge_segments_fields: list[np.ndarray] = []
-        for sid, border_ref in border_specs:
-            sub_arg = np.full(len(border_ref), sid, dtype=np.int64) if sid is not None else None
+        edge_segments_fields: list[FloatArray] = []
+        for sid_b, border_ref in border_specs:
+            sub_arg = np.full(len(border_ref), sid_b, dtype=np.int64) if sid_b is not None else None
             edge_phys, edge_fields = _eval_cell_basis_component(space, grp, eff_cell, border_ref, sub_arg, component)
             ex = edge_phys[:, 0]
             ey = edge_phys[:, 1]
-            if eff_sub_shrink > 0.0 and sid in sub_centroids:
-                scx, scy = sub_centroids[sid]
+            if eff_sub_shrink > 0.0 and sid_b in sub_centroids:
+                scx, scy = sub_centroids[sid_b]
                 ex = scx + (1.0 - eff_sub_shrink) * (ex - scx)
                 ey = scy + (1.0 - eff_sub_shrink) * (ey - scy)
             ex_all.extend(ex.tolist())
@@ -1157,37 +1205,48 @@ def plot_basis_plotly(
     return fig
 
 
-def plot_convergence_matplotlib(studies: dict[str, dict], norm: str = "L2", title: str = "Convergence Study", ax=None):
+def plot_convergence_matplotlib(
+    studies: Mapping[str, ConvergenceStudyResult | Mapping[str, Any]],
+    norm: str = "L2",
+    title: str = "Convergence Study",
+    ax: Axes | None = None,
+) -> Figure:
     """Plot log-log error vs mesh size h across multiple convergence_study dictionaries."""
     import matplotlib.pyplot as plt
 
     created_fig = ax is None
-    if created_fig:
-        fig, ax = plt.subplots(figsize=(6.8, 4.8))
+    if ax is None:
+        fig, ax_use = plt.subplots(figsize=(6.8, 4.8))
     else:
-        fig = ax.get_figure()
+        ax_use = ax
+        fig_raw: Any = ax.get_figure()
+        fig = fig_raw
 
     for label, study in studies.items():
         h = np.asarray(study["h"], dtype=np.float64)
         errs = np.asarray(study["errors"][norm], dtype=np.float64)
         rates = study["rates"].get(norm, [])
         rate_str = f" (rate={rates[-1]:.2f})" if rates else ""
-        ax.loglog(h, errs, marker="o", linewidth=1.8, label=f"{label}{rate_str}")
+        ax_use.loglog(h, errs, marker="o", linewidth=1.8, label=f"{label}{rate_str}")
 
-    ax.invert_xaxis()
-    ax.grid(True, which="both", linestyle="--", alpha=0.4)
-    ax.set_xlabel("Mesh size h")
-    ax.set_ylabel(f"{norm} error")
-    ax.set_title(title)
-    ax.legend(fontsize=9)
+    ax_use.invert_xaxis()
+    ax_use.grid(True, which="both", linestyle="--", alpha=0.4)
+    ax_use.set_xlabel("Mesh size h")
+    ax_use.set_ylabel(f"{norm} error")
+    ax_use.set_title(title)
+    ax_use.legend(fontsize=9)
     if created_fig:
         fig.tight_layout()
     return fig
 
 
 def _triangulate_time_series(
-    result, frame_indices: np.ndarray, subdivisions: int, component: str = "value", weld: bool | None = None
-) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, str]:
+    result: TimeDependentResult,
+    frame_indices: IntArray,
+    subdivisions: int,
+    component: SolutionComponent | str = "value",
+    weld: bool | None = None,
+) -> tuple[FloatArray, FloatArray, FloatArray, IntArray, str]:
     """Evaluate selected snapshots of a 2D `TimeDependentResult` once onto a shared surface triangulation.
 
     Returns `(px, py, pz_frames, tris, comp_label)` where `pz_frames` has shape `(n_verts, n_frames)`.
@@ -1260,18 +1319,18 @@ def _triangulate_time_series(
 
 
 def plot_time_series_plotly(
-    result,
+    result: TimeDependentResult,
     subdivisions: int = 6,
     title: str = "Time-Dependent FEM Solution",
     colorscale: str = "Inferno",
-    component: str = "value",
+    component: SolutionComponent = "value",
     max_frames: int = 60,
     frame_duration_ms: int = 80,
     fixed_range: bool = True,
     z_range: tuple[float, float] | None = None,
     aspect: str | dict[str, float] = "xy",
-    projection: str = "orthographic",
-):
+    projection: ProjectionMode = "orthographic",
+) -> go.Figure:
     """Create an interactive Plotly 3D Mesh3d animation with Play/Pause buttons and a time slider.
 
     Parameters
@@ -1457,18 +1516,18 @@ def plot_time_series_plotly(
 
 
 def plot_time_series_matplotlib(
-    result,
+    result: TimeDependentResult,
     n_snapshots: int = 4,
     *,
     times: Iterable[float] | None = None,
     subdivisions: int = 6,
-    component: str = "value",
+    component: SolutionComponent = "value",
     cmap: str = "inferno",
     levels: int = 30,
     show_mesh: bool = False,
     fixed_range: bool = True,
     figsize: tuple[float, float] | None = None,
-):
+) -> Figure:
     """Plot a row of 2D Matplotlib filled-contour snapshots from a `TimeDependentResult`."""
     import matplotlib.pyplot as plt
     import matplotlib.tri as mtri

@@ -3,17 +3,26 @@
 from __future__ import annotations
 
 import os
-from typing import Callable
+from collections.abc import Sequence
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
 from scipy.linalg import eigh, lu_factor, lu_solve
 from scipy.sparse import csc_matrix, diags
 from scipy.sparse.linalg import eigsh, splu, spsolve
 
+if TYPE_CHECKING:
+    from collections.abc import Callable
+    from types import TracebackType
+
+    from fem.bc.conditions import BoundaryCondition
+    from fem.space.function_space import FunctionSpace
+    from fem.typing import FloatArray, IntArray, PreconditionerKind, RefineStepsSpec, SolverBackend
+
 _VALID_PRECONDITIONERS = (None, "jacobi", "ruiz", "block_cholesky", "block_jacobi", "auto")
 
 
-def _create_pardiso_solver(mtype: int = 11):
+def _create_pardiso_solver(mtype: int = 11) -> Any:
     """Instantiate `PyPardisoSolver` and cache resolved `PYPARDISO_MKL_RT` path to avoid repeated glob scans."""
     import pypardiso
 
@@ -25,7 +34,7 @@ def _create_pardiso_solver(mtype: int = 11):
     return solver
 
 
-def _detect_supernode_blocks(A_csc: csc_matrix, max_block: int = 128) -> list[np.ndarray]:
+def _detect_supernode_blocks(A_csc: csc_matrix, max_block: int = 128) -> list[IntArray]:
     """Group columns with identical sparsity patterns (exact vertex/edge/cell supernodes) in O(nnz)."""
     A_sorted = A_csc if A_csc.has_sorted_indices else A_csc.sorted_indices()
     n = A_sorted.shape[0]
@@ -35,14 +44,14 @@ def _detect_supernode_blocks(A_csc: csc_matrix, max_block: int = 128) -> list[np
     for j in range(n):
         pat = indices[indptr[j] : indptr[j + 1]].tobytes()
         pattern_map.setdefault(pat, []).append(j)
-    blocks: list[np.ndarray] = []
+    blocks: list[IntArray] = []
     for cols in pattern_map.values():
         for start in range(0, len(cols), max_block):
             blocks.append(np.asarray(cols[start : start + max_block], dtype=np.int64))
     return blocks
 
 
-def _entity_blocks_from_space(space, n_dofs: int) -> list[np.ndarray]:
+def _entity_blocks_from_space(space: FunctionSpace, n_dofs: int) -> list[IntArray]:
     """Build exact `(entity_kind, entity_id)` DOF blocks from a FunctionSpace."""
     groups: dict[tuple[str, int], list[int]] = {}
     n_sp = min(n_dofs, space.n_dofs)
@@ -69,7 +78,7 @@ def _is_nearly_symmetric(A_csc: csc_matrix, tol: float = 1e-10) -> bool:
 
 def _ruiz_equilibrate_ops(
     A_csc: csc_matrix, max_iter: int = 15, tol: float = 1e-6
-) -> tuple[csc_matrix, Callable[[np.ndarray], np.ndarray], Callable[[np.ndarray], np.ndarray]]:
+) -> tuple[csc_matrix, Callable[[FloatArray], FloatArray], Callable[[FloatArray], FloatArray]]:
     """Iterative Ruiz l_inf equilibration returning `(A_pre, scale_rhs_fn, recover_fn)`."""
     n = A_csc.shape[0]
     sym = _is_nearly_symmetric(A_csc)
@@ -96,18 +105,24 @@ def _ruiz_equilibrate_ops(
         if err < tol:
             break
 
-    return M, (lambda b, dr=d_r: dr * b), (lambda y, dc=d_c: dc * y)
+    def _scale_rhs(b: FloatArray) -> FloatArray:
+        return d_r * b
+
+    def _recover(y: FloatArray) -> FloatArray:
+        return d_c * y
+
+    return M, _scale_rhs, _recover
 
 
 def _ruiz_equilibrate(
-    A_csc: csc_matrix, b64: np.ndarray, max_iter: int = 15, tol: float = 1e-6
-) -> tuple[csc_matrix, np.ndarray, Callable[[np.ndarray], np.ndarray]]:
+    A_csc: csc_matrix, b64: FloatArray, max_iter: int = 15, tol: float = 1e-6
+) -> tuple[csc_matrix, FloatArray, Callable[[FloatArray], FloatArray]]:
     """Iterative Ruiz l_inf equilibration: scales rows/cols so every row and column max-norm approaches 1."""
     M, scale_rhs, recover = _ruiz_equilibrate_ops(A_csc, max_iter=max_iter, tol=tol)
     return M, scale_rhs(b64), recover
 
 
-def _extract_diagonal_blocks_csc(A_csc: csc_matrix, size_groups: list[tuple[int, np.ndarray]]) -> list[np.ndarray]:
+def _extract_diagonal_blocks_csc(A_csc: csc_matrix, size_groups: list[tuple[int, IntArray]]) -> list[FloatArray]:
     """Extract dense `(k_m, m, m)` diagonal blocks for grouped multi-DOF blocks in a single O(nnz) pass."""
     n = A_csc.shape[0]
     block_of = np.full(n, -1, dtype=np.int32)
@@ -274,8 +289,8 @@ def _invert_nonsym_block_batch(B: np.ndarray) -> np.ndarray:
 
 
 def _block_cholesky_precondition_ops(
-    A_csc: csc_matrix, blocks: list[np.ndarray]
-) -> tuple[csc_matrix, Callable[[np.ndarray], np.ndarray], Callable[[np.ndarray], np.ndarray]]:
+    A_csc: csc_matrix, blocks: list[IntArray]
+) -> tuple[csc_matrix, Callable[[FloatArray], FloatArray], Callable[[FloatArray], FloatArray]]:
     """Build block-Cholesky congruence (symmetric) or block-Jacobi left inverse (unsymmetric) operators."""
     if not A_csc.has_canonical_format:
         A_csc = A_csc.copy()
@@ -298,7 +313,7 @@ def _block_cholesky_precondition_ops(
             i = int(idx_arr[0])
             single_list.append(i + n if i < 0 else i)
         else:
-            if int(idx_arr.min()) < 0:
+            if int(np.min(idx_arr)) < 0:
                 idx_arr = np.where(idx_arr < 0, idx_arr + n, idx_arr)
             groups_map.setdefault(m, []).append(idx_arr)
 
@@ -357,22 +372,39 @@ def _block_cholesky_precondition_ops(
     if sym:
         P_t = P_mat.T
         A_work = (P_mat @ A_csc @ P_t.tocsc()).tocsc()
-        return A_work, (lambda b, Pm=P_mat: Pm @ b), (lambda y, Pt=P_t: Pt @ y)
+
+        def _scale_sym(b: FloatArray) -> FloatArray:
+            return P_mat @ b
+
+        def _recover_sym(y: FloatArray) -> FloatArray:
+            return P_t @ y
+
+        return A_work, _scale_sym, _recover_sym
     A_work = (P_mat @ A_csc).tocsc()
-    return A_work, (lambda b, Pm=P_mat: Pm @ b), (lambda y: y)
+
+    def _scale_nonsym(b: FloatArray) -> FloatArray:
+        return P_mat @ b
+
+    def _recover_id(y: FloatArray) -> FloatArray:
+        return y
+
+    return A_work, _scale_nonsym, _recover_id
 
 
 def _block_cholesky_precondition(
-    A_csc: csc_matrix, b64: np.ndarray, blocks: list[np.ndarray]
-) -> tuple[csc_matrix, np.ndarray, Callable[[np.ndarray], np.ndarray]]:
+    A_csc: csc_matrix, b64: FloatArray, blocks: list[IntArray]
+) -> tuple[csc_matrix, FloatArray, Callable[[FloatArray], FloatArray]]:
     """Apply block-Cholesky congruence (symmetric) or block-Jacobi left inverse (unsymmetric)."""
     A_work, scale_rhs, recover = _block_cholesky_precondition_ops(A_csc, blocks)
     return A_work, scale_rhs(b64), recover
 
 
 def _build_preconditioner_ops(
-    A_csc: csc_matrix, preconditioner: str | None = "block_cholesky", *, space=None
-) -> tuple[csc_matrix, Callable[[np.ndarray], np.ndarray], Callable[[np.ndarray], np.ndarray]]:
+    A_csc: csc_matrix,
+    preconditioner: PreconditionerKind | str | None = "block_cholesky",
+    *,
+    space: FunctionSpace | None = None,
+) -> tuple[csc_matrix, Callable[[FloatArray], FloatArray], Callable[[FloatArray], FloatArray]]:
     """Build reusable preconditioning operators `(A_pre, scale_rhs_fn, recover_fn)` for `A_csc`."""
     if preconditioner not in _VALID_PRECONDITIONERS:
         raise ValueError(f"Unknown preconditioner '{preconditioner}'. Use one of {_VALID_PRECONDITIONERS}.")
@@ -386,7 +418,11 @@ def _build_preconditioner_ops(
         pos = diag > 0.0
         d_inv_sqrt[pos] = 1.0 / np.sqrt(diag[pos])
         D = diags(d_inv_sqrt, format="csc")
-        return (D @ A_csc @ D).tocsc(), (lambda b, d=d_inv_sqrt: d * b), (lambda y, d=d_inv_sqrt: d * y)
+
+        def _scale_jac(b: FloatArray) -> FloatArray:
+            return d_inv_sqrt * b
+
+        return (D @ A_csc @ D).tocsc(), _scale_jac, _scale_jac
 
     if preconditioner == "ruiz":
         return _ruiz_equilibrate_ops(A_csc)
@@ -404,8 +440,12 @@ def _build_preconditioner_ops(
 
 
 def precondition_system(
-    A: csc_matrix, b: np.ndarray, preconditioner: str | None = "block_cholesky", *, space=None
-) -> tuple[csc_matrix, np.ndarray, Callable[[np.ndarray], np.ndarray]]:
+    A: csc_matrix,
+    b: FloatArray,
+    preconditioner: PreconditionerKind | str | None = "block_cholesky",
+    *,
+    space: FunctionSpace | None = None,
+) -> tuple[csc_matrix, FloatArray, Callable[[FloatArray], FloatArray]]:
     """Precondition `(A, b)` returning `(A_pre, b_pre, recover_fn)` where `x = recover_fn(y)`.
 
     Supported preconditioners:
@@ -423,8 +463,8 @@ def precondition_system(
 
 
 def static_condense_system(
-    A: csc_matrix, b: np.ndarray, space
-) -> tuple[csc_matrix, np.ndarray, Callable[[np.ndarray], np.ndarray]]:
+    A: csc_matrix, b: FloatArray, space: FunctionSpace
+) -> tuple[csc_matrix, FloatArray, Callable[[FloatArray], FloatArray]]:
     """Eliminate strictly cell-interior DOFs via exact element-level Schur complement.
 
     Reduces `(A, b)` onto the skeleton DOFs (vertices, edges, faces) by inverting each
@@ -581,7 +621,9 @@ def static_condense_system(
     return A_cond, b_cond, _recover
 
 
-def _factor_and_solve(A_work: csc_matrix, b_work: np.ndarray, backend: str, max_refine: int) -> np.ndarray:
+def _factor_and_solve(
+    A_work: csc_matrix, b_work: FloatArray, backend: SolverBackend | str, max_refine: int
+) -> FloatArray:
     """Factorize `A_work`, solve `A_work y = b_work`, and optionally apply iterative refinement."""
     b_norm = float(np.linalg.norm(b_work))
     a_inf = float(np.max(np.abs(A_work.data))) if A_work.nnz > 0 else 0.0
@@ -672,14 +714,14 @@ def _factor_and_solve(A_work: csc_matrix, b_work: np.ndarray, backend: str, max_
 
 def solve_linear(
     A: csc_matrix,
-    b: np.ndarray,
-    backend: str = "auto",
-    preconditioner: str | None = None,
+    b: FloatArray,
+    backend: SolverBackend | str = "auto",
+    preconditioner: PreconditionerKind | str | None = None,
     *,
-    space=None,
+    space: FunctionSpace | None = None,
     static_condensation: bool = False,
-    refine_steps: int | str = "auto",
-) -> np.ndarray:
+    refine_steps: RefineStepsSpec = "auto",
+) -> FloatArray:
     """Solve linear system A x = b in float64.
 
     Parameters
@@ -739,7 +781,8 @@ def solve_linear(
 
     if not np.all(np.isfinite(sol)):
         raise np.linalg.LinAlgError(
-            "Linear solve produced non-finite values (NaN/Inf); matrix A may be singular or missing boundary conditions."
+            "Linear solve produced non-finite values (NaN/Inf); matrix A may be singular "
+            "or missing boundary conditions."
         )
     return sol
 
@@ -755,11 +798,11 @@ class FactorizedLinearSolver:
     def __init__(
         self,
         A: csc_matrix,
-        backend: str = "auto",
-        preconditioner: str | None = None,
+        backend: SolverBackend | str = "auto",
+        preconditioner: PreconditionerKind | str | None = None,
         *,
-        space=None,
-        refine_steps: int | str = "auto",
+        space: FunctionSpace | None = None,
+        refine_steps: RefineStepsSpec = "auto",
     ) -> None:
         A_csc = A.tocsc().astype(np.float64, copy=False)
         if A_csc.ndim != 2 or A_csc.shape[0] != A_csc.shape[1]:
@@ -786,17 +829,17 @@ class FactorizedLinearSolver:
         self._recover = recover
         self._a_inf = float(np.max(np.abs(A_work.data))) if A_work.nnz > 0 else 0.0
 
-        self._pardiso_solver = None
-        self._A_csr = None
+        self._pardiso_solver: Any = None
+        self._A_csr: Any = None
         self._pardiso_verified = False
-        self._splu = None
-        self._dense_lu = None
+        self._splu: Any = None
+        self._dense_lu: tuple[FloatArray, IntArray] | None = None
         self._active_backend: str = ""
         self._closed = False
 
         self._init_factorization(backend)
 
-    def _init_factorization(self, backend: str) -> None:
+    def _init_factorization(self, backend: SolverBackend | str) -> None:
         if backend in ("auto", "pardiso"):
             try:
                 self._A_csr = self._A_work.tocsr()
@@ -929,7 +972,9 @@ class FactorizedLinearSolver:
     def __enter__(self) -> FactorizedLinearSolver:
         return self
 
-    def __exit__(self, exc_type, exc, tb) -> None:
+    def __exit__(
+        self, exc_type: type[BaseException] | None, exc: BaseException | None, tb: TracebackType | None
+    ) -> None:
         self.close()
 
     def __del__(self) -> None:
@@ -940,20 +985,28 @@ class FactorizedLinearSolver:
 
 
 def solve_eigenproblem(
-    A: csc_matrix, M: csc_matrix, bc_dofs: np.ndarray | None = None, k: int = 6, sigma: float = 0.0, bc=None
-) -> tuple[np.ndarray, np.ndarray]:
+    A: csc_matrix,
+    M: csc_matrix,
+    bc_dofs: IntArray | None = None,
+    k: int = 6,
+    sigma: float = 0.0,
+    bc: BoundaryCondition | Sequence[BoundaryCondition] | None = None,
+) -> tuple[FloatArray, FloatArray]:
     """Solve generalized eigenproblem A u = lambda M u with general weak, periodic, and essential BCs.
 
     Supports any single BC object, `CompositeBC`, or list/tuple of BCs (weak Robin / Nitsche /
     PlateRobin terms, `PeriodicBC` prolongation `P`, and strong rotated/restricted constraints `Q`).
     """
-    if isinstance(bc, (list, tuple)):
+    eff_bc: BoundaryCondition | None
+    if isinstance(bc, Sequence):
         if len(bc) == 0:
-            bc = None
+            eff_bc = None
         else:
             from fem.bc.conditions import CompositeBC
 
-            bc = CompositeBC(bc[0].space, bc)
+            eff_bc = CompositeBC(bc[0].space, bc)
+    else:
+        eff_bc = bc
 
     A_work = A.tocsc()
     M_work = M.tocsc()
@@ -965,12 +1018,12 @@ def solve_eigenproblem(
         raise ValueError(f"solve_eigenproblem requires integer k >= 1, got {k!r}.")
     k = int(k)
 
-    if bc is not None and hasattr(bc, "apply_matrix"):
-        A_work = bc.apply_matrix(A_work)
+    if eff_bc is not None and hasattr(eff_bc, "apply_matrix"):
+        A_work = eff_bc.apply_matrix(A_work)
 
-    P = None
-    if bc is not None and hasattr(bc, "build_prolongation"):
-        P = bc.build_prolongation()[0]
+    P: csc_matrix | None = None
+    if eff_bc is not None and hasattr(eff_bc, "build_prolongation"):
+        P = getattr(eff_bc, "build_prolongation")()[0]
         if P is not None:
             if bc_dofs is not None and len(bc_dofs) > 0:
                 raise ValueError(
@@ -980,10 +1033,10 @@ def solve_eigenproblem(
             M_work = (P.T @ M_work @ P).tocsc()
 
     n_cur = A_work.shape[0]
-    Q = None
+    Q: csc_matrix | None = None
     bc_mask = np.zeros(n_cur, dtype=bool)
-    if bc is not None and hasattr(bc, "build_constraint_transform"):
-        Q, bc_from_obj, _ = bc.build_constraint_transform()
+    if eff_bc is not None and hasattr(eff_bc, "build_constraint_transform"):
+        Q, bc_from_obj, _ = getattr(eff_bc, "build_constraint_transform")()
         if len(bc_from_obj) > 0:
             bc_mask[np.asarray(bc_from_obj, dtype=np.int64)] = True
     if bc_dofs is not None and len(bc_dofs) > 0:
@@ -1004,8 +1057,8 @@ def solve_eigenproblem(
 
     # Extract optional homogeneous saddle constraints B u = 0 (e.g. LagrangeMultiplierDirichletBC)
     B_full: csc_matrix | None = None
-    if bc is not None:
-        saddle_bcs = getattr(bc, "saddle_bcs", None)
+    if eff_bc is not None:
+        saddle_bcs = getattr(eff_bc, "saddle_bcs", None)
         if saddle_bcs:
             from scipy.sparse import vstack
 
@@ -1016,8 +1069,8 @@ def solve_eigenproblem(
                     B_list.append(Bi)
             if B_list:
                 B_full = vstack(B_list, format="csc")
-        elif hasattr(bc, "build_constraint_system"):
-            Bi, _ = bc.build_constraint_system()
+        elif hasattr(eff_bc, "build_constraint_system"):
+            Bi, _ = getattr(eff_bc, "build_constraint_system")()
             if Bi.shape[0] > 0:
                 B_full = Bi.tocsc()
 

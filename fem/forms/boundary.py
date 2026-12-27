@@ -3,32 +3,40 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Iterator
+from typing import TYPE_CHECKING
 
 import numpy as np
 
-from fem.elements.base import PhysicalBasis
 from fem.reference.quadrature import gauss_legendre_1d, recommended_quad_order, triangle_quadrature, validate_quad_order
-from fem.transforms.geometry import AffineMap, GeometryData
+from fem.transforms.geometry import AffineMap
+
+if TYPE_CHECKING:
+    from collections.abc import Iterator
+
+    from fem.elements.base import PhysicalBasis
+    from fem.mesh.mesh import Mesh
+    from fem.space.function_space import FunctionSpace
+    from fem.transforms.geometry import GeometryData
+    from fem.typing import FloatArray, IntArray
 
 
 @dataclass
 class BoundaryFacetBatch:
     """Evaluated basis, geometry, outward normals, and weights on boundary facets sharing a local facet index."""
 
-    facet_ids: np.ndarray
-    cell_ids: np.ndarray
+    facet_ids: IntArray
+    cell_ids: IntArray
     local_facet: int
     basis: PhysicalBasis
     geom: GeometryData
-    weights_dS: np.ndarray
-    normals: np.ndarray
-    tangents: np.ndarray | None
-    h_facet: np.ndarray
-    cell_dofs: np.ndarray
+    weights_dS: FloatArray
+    normals: FloatArray
+    tangents: FloatArray | None
+    h_facet: FloatArray
+    cell_dofs: IntArray
 
 
-def validate_exterior_facet_tag(mesh, tag: str, context: str = "Boundary integral / weak BC") -> None:
+def validate_exterior_facet_tag(mesh: Mesh, tag: str, context: str = "Boundary integral / weak BC") -> None:
     """Validate that `tag` exists on `mesh` and is not an interior-only (non-boundary) facet tag."""
     if tag not in mesh.facet_tags:
         raise KeyError(f"Unknown boundary tag '{tag}'. Available: {list(mesh.facet_tags)}")
@@ -50,7 +58,7 @@ def validate_exterior_facet_tag(mesh, tag: str, context: str = "Boundary integra
 
 
 def iter_boundary_facets(
-    space, tag: str = "boundary", max_deriv: int = 0, quad_order: int | None = None
+    space: FunctionSpace, tag: str = "boundary", max_deriv: int = 0, quad_order: int | None = None
 ) -> Iterator[BoundaryFacetBatch]:
     """Yield vectorized BoundaryFacetBatch objects grouped by (CellGroup, local_facet) for `tag`."""
     mesh = space.mesh

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from functools import lru_cache
+from typing import TYPE_CHECKING
 
 import numpy as np
 
@@ -12,10 +13,15 @@ from fem.elements.c2_curved import _dubiner_derivs_mp, dubiner_derivs_batch
 from fem.reference.cells import REFERENCE_TRIANGLE
 from fem.transforms.dof_transform import bernadou_curved_M, kirby_heptic_M
 
+if TYPE_CHECKING:
+    from fem.mesh.mesh import Mesh
+    from fem.transforms.geometry import GeometryMap
+    from fem.typing import ArrayLike, FloatArray, IntArray
+
 
 def _invert_basic_ref_dubiner(
     degree: int, edge_specs: list[tuple[str, int, int]], interior_pts_frac: list[tuple[int, int, int]]
-) -> tuple[list[tuple[int, int]], np.ndarray]:
+) -> tuple[list[tuple[int, int]], FloatArray]:
     """Build and invert (N, N) reference Vandermonde matrix in Proriol-Dubiner basis at 65-digit precision."""
     import mpmath
 
@@ -68,7 +74,7 @@ def _invert_basic_ref_dubiner(
         return modes, C_dub
 
 
-def _eval_dubiner_basis_2d(degree: int, C_dub: np.ndarray, ref_pts: np.ndarray, max_deriv: int) -> Tabulation:
+def _eval_dubiner_basis_2d(degree: int, C_dub: FloatArray, ref_pts: ArrayLike, max_deriv: int) -> Tabulation:
     """Evaluate 2D triangular reference basis and derivatives up to `max_deriv` in Proriol-Dubiner basis."""
     pts = np.asarray(ref_pts, dtype=np.float64)
     dr = dubiner_derivs_batch(degree, pts, max_deriv=max_deriv)
@@ -108,13 +114,13 @@ _P9_INTERIOR_FRAC: list[tuple[int, int, int]] = [(i, j, 6) for i in range(1, 5) 
 
 
 @lru_cache(maxsize=1)
-def _basic_p7_data() -> tuple[list[tuple[int, int]], np.ndarray]:
+def _basic_p7_data() -> tuple[list[tuple[int, int]], FloatArray]:
     """Return cached (modes, C_dub) for 36-DOF Boisserie Full Heptic P7 reference element."""
     return _invert_basic_ref_dubiner(7, _P7_EDGE_SPECS, _P7_INTERIOR_FRAC)
 
 
 @lru_cache(maxsize=1)
-def _basic_p9_data() -> tuple[list[tuple[int, int]], np.ndarray]:
+def _basic_p9_data() -> tuple[list[tuple[int, int]], FloatArray]:
     """Return cached (modes, C_dub) for 55-DOF Bernadou P9 reference element."""
     return _invert_basic_ref_dubiner(9, _P9_EDGE_SPECS, _P9_INTERIOR_FRAC)
 
@@ -137,11 +143,13 @@ class FullHepticP7(FiniteElement):
         cell_dof_ref_coords=((0.25, 0.25), (0.5, 0.25), (0.25, 0.5)),
     )
 
-    def tabulate(self, ref_pts: np.ndarray, max_deriv: int = 1, subcell_ids: np.ndarray | None = None) -> Tabulation:
+    def tabulate(self, ref_pts: ArrayLike, max_deriv: int = 1, subcell_ids: IntArray | None = None) -> Tabulation:
         _, C_dub = _basic_p7_data()
         return _eval_dubiner_basis_2d(7, C_dub, ref_pts, max_deriv)
 
-    def transform_matrix(self, mesh, cell_indices: np.ndarray, geometry_map=None) -> np.ndarray:
+    def transform_matrix(
+        self, mesh: Mesh, cell_indices: IntArray, geometry_map: GeometryMap | None = None
+    ) -> FloatArray:
         return kirby_heptic_M(mesh, cell_indices)
 
 
@@ -155,14 +163,16 @@ class _BaseCurvedC1(FiniteElement):
     geo_degree: int
     family: str  # "argyris" or "bell"
 
-    def tabulate(self, ref_pts: np.ndarray, max_deriv: int = 1, subcell_ids: np.ndarray | None = None) -> Tabulation:
+    def tabulate(self, ref_pts: ArrayLike, max_deriv: int = 1, subcell_ids: IntArray | None = None) -> Tabulation:
         if self.geo_degree == 3:
             _, C_dub = _basic_p7_data()
             return _eval_dubiner_basis_2d(7, C_dub, ref_pts, max_deriv)
         _, C_dub = _basic_p9_data()
         return _eval_dubiner_basis_2d(9, C_dub, ref_pts, max_deriv)
 
-    def transform_matrix(self, mesh, cell_indices: np.ndarray, geometry_map=None) -> np.ndarray:
+    def transform_matrix(
+        self, mesh: Mesh, cell_indices: IntArray, geometry_map: GeometryMap | None = None
+    ) -> FloatArray:
         validate_curved_geometry_map(self, geometry_map, mesh=mesh, cell_indices=cell_indices)
         return bernadou_curved_M(mesh, cell_indices, geometry_map, degree=self.geo_degree, family=self.family)
 

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import math
 from functools import lru_cache
+from typing import TYPE_CHECKING
 
 import mpmath as mp
 import numpy as np
@@ -12,8 +13,13 @@ from fem.elements.base import DofLayout, FiniteElement, PhysicalBasis, Tabulatio
 from fem.elements.c2_elements import _C4_VERTEX_DOFS, _CT3_EDGE_DOFS, _CT3_EDGE_S, ZenisekP9
 from fem.reference.cells import REFERENCE_TRIANGLE
 
+if TYPE_CHECKING:
+    from fem.mesh.mesh import Mesh
+    from fem.transforms.geometry import GeometryData, GeometryMap
+    from fem.typing import ArrayLike, FloatArray, IntArray
 
-def _eval_jacobi_table_f64(n_max: int, alpha: int, beta: float, x: np.ndarray, deriv: int = 0) -> list[np.ndarray]:
+
+def _eval_jacobi_table_f64(n_max: int, alpha: int, beta: float, x: FloatArray, deriv: int = 0) -> list[FloatArray]:
     """Evaluate 1D Jacobi polynomials P_n^{(alpha, beta)}(x) and derivatives 0..deriv."""
     out = [np.zeros((n_max + 1, *x.shape), dtype=np.float64) for _ in range(deriv + 1)]
     out[0][0] = 1.0
@@ -34,7 +40,7 @@ def _eval_jacobi_table_f64(n_max: int, alpha: int, beta: float, x: np.ndarray, d
     return out
 
 
-def dubiner_derivs_batch(deg: int, ref_pts: np.ndarray, max_deriv: int = 3) -> dict[tuple[int, int], np.ndarray]:
+def dubiner_derivs_batch(deg: int, ref_pts: ArrayLike, max_deriv: int = 3) -> dict[tuple[int, int], FloatArray]:
     """Evaluate L2-orthonormal Proriol-Dubiner basis on REFERENCE_TRIANGLE up to derivative order `max_deriv`.
 
     Uses the division-free polynomial 3-term recurrence in `(u, v)` so evaluation near
@@ -164,7 +170,7 @@ def _dubiner_derivs_mp(deg: int, u: mp.mpf, v: mp.mpf, max_d: int) -> dict[tuple
         ]
         for i in range(deg + 1)
     }
-    res = {(a, b): [] for a in range(max_d + 1) for b in range(max_d + 1 - a)}
+    res: dict[tuple[int, int], list[mp.mpf]] = {(a, b): [] for a in range(max_d + 1) for b in range(max_d + 1 - a)}
     for k_tot in range(deg + 1):
         for i in range(k_tot + 1):
             j = k_tot - i
@@ -178,7 +184,7 @@ def _dubiner_derivs_mp(deg: int, u: mp.mpf, v: mp.mpf, max_d: int) -> dict[tuple
     return res
 
 
-def _dd_two_prod(a: np.ndarray, b: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+def _dd_two_prod(a: FloatArray, b: FloatArray) -> tuple[FloatArray, FloatArray]:
     split = 134217729.0  # 2^27 + 1 (Veltkamp split for IEEE 754 binary64)
     p = a * b
     ca = split * a
@@ -191,7 +197,7 @@ def _dd_two_prod(a: np.ndarray, b: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
     return p, err
 
 
-def _dd_two_sum(a: np.ndarray, b: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+def _dd_two_sum(a: FloatArray, b: FloatArray) -> tuple[FloatArray, FloatArray]:
     s = a + b
     v = s - a
     e = (a - (s - v)) + (b - v)
@@ -199,8 +205,8 @@ def _dd_two_sum(a: np.ndarray, b: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
 
 
 def _dd_matmul(
-    Ah: np.ndarray, Al: np.ndarray, Bh: np.ndarray, Bl: np.ndarray, block: int = 32
-) -> tuple[np.ndarray, np.ndarray]:
+    Ah: FloatArray, Al: FloatArray, Bh: FloatArray, Bl: FloatArray, block: int = 32
+) -> tuple[FloatArray, FloatArray]:
     """Compensated 106-bit matrix multiply A @ B using pairwise tree reduction."""
     m, k = Ah.shape
     _, n = Bh.shape
@@ -239,7 +245,7 @@ def _interior_coords_for_deg(ref_degree: int) -> tuple[tuple[float, float], ...]
 
 
 @lru_cache(maxsize=4)
-def _basic_dubiner_c2_data(ref_degree: int) -> np.ndarray:
+def _basic_dubiner_c2_data(ref_degree: int) -> FloatArray:
     """Build C2-nodal Dubiner expansion matrix `C_dub` (`V_dub @ C_dub = I`) to full float64 precision."""
     if ref_degree < 9:
         raise ValueError(f"C2 triangle reference degree must be >= 9, got {ref_degree}.")
@@ -312,7 +318,7 @@ def _basic_dubiner_c2_data(ref_degree: int) -> np.ndarray:
 
 
 @lru_cache(maxsize=4)
-def _exact_1d_hermite_c2_mats(ref_degree: int) -> dict[str, np.ndarray]:
+def _exact_1d_hermite_c2_mats(ref_degree: int) -> dict[str, FloatArray]:
     """High-precision 1D Hermite cardinal evaluators (P9, P8, P7) at Chebyshev edge nodes."""
     with mp.workdps(50):
 
@@ -321,7 +327,7 @@ def _exact_1d_hermite_c2_mats(ref_degree: int) -> dict[str, np.ndarray]:
 
         def _herm_eval(
             m_deg: int, v0: int, v1: int, pts_extra: list[mp.mpf], eval_s: list[mp.mpf], derivs: tuple[int, ...]
-        ) -> dict[int, np.ndarray]:
+        ) -> dict[int, FloatArray]:
             rows: list[list[mp.mpf]] = []
             fact = [mp.mpf(math.factorial(k)) for k in range(m_deg + 1)]
             for k in range(v0):
@@ -333,7 +339,7 @@ def _exact_1d_hermite_c2_mats(ref_degree: int) -> dict[str, np.ndarray]:
             for sv in pts_extra:
                 rows.append([sv**p for p in range(m_deg + 1)])
             C1d = mp.matrix(rows) ** -1
-            out: dict[int, np.ndarray] = {}
+            out: dict[int, FloatArray] = {}
             for d_ord in derivs:
                 mat = np.zeros((len(eval_s), m_deg + 1), dtype=np.float64)
                 for qi, sv in enumerate(eval_s):
@@ -383,7 +389,7 @@ class _BaseCurvedC2(FiniteElement):
     geo_degree: int
     ref_degree: int
 
-    def tabulate(self, ref_pts: np.ndarray, max_deriv: int = 1, subcell_ids: np.ndarray | None = None) -> Tabulation:
+    def tabulate(self, ref_pts: ArrayLike, max_deriv: int = 1, subcell_ids: IntArray | None = None) -> Tabulation:
         pts = np.asarray(ref_pts, dtype=np.float64)
         C_dub = _basic_dubiner_c2_data(self.ref_degree)
         dr = dubiner_derivs_batch(self.ref_degree, pts, max_deriv=max_deriv)
@@ -415,11 +421,17 @@ class _BaseCurvedC2(FiniteElement):
             d3[:, :, 0, 1, 1] = d3[:, :, 1, 0, 1] = d3[:, :, 1, 1, 0] = d_uvv
             d3[:, :, 1, 1, 1] = d_vvv
         tab = Tabulation(values=values, grads=grads, hess=hess, d3=d3)
-        tab._dubiner_dr = dr
+        setattr(tab, "_dubiner_dr", dr)
         return tab
 
     def pushforward(
-        self, tab: Tabulation, geom, mesh, cell_indices: np.ndarray, is_affine: bool = True, geometry_map=None
+        self,
+        tab: Tabulation,
+        geom: GeometryData,
+        mesh: Mesh,
+        cell_indices: IntArray,
+        is_affine: bool = True,
+        geometry_map: GeometryMap | None = None,
     ) -> PhysicalBasis:
         """Push forward curved C2 Dubiner basis by pre-contracting `M_K @ C_dub^T` before `dr` evaluation."""
         from fem.transforms.dof_transform import pushforward_d3, pushforward_scalar
@@ -479,7 +491,9 @@ class _BaseCurvedC2(FiniteElement):
         )
         return PhysicalBasis(values=val, grads=grad, hess=hess, d3=d3)
 
-    def transform_matrix(self, mesh, cell_indices: np.ndarray, geometry_map=None) -> np.ndarray:
+    def transform_matrix(
+        self, mesh: Mesh, cell_indices: IntArray, geometry_map: GeometryMap | None = None
+    ) -> FloatArray:
         from fem.transforms.dof_transform import bernadou_curved_c2_M
 
         validate_curved_geometry_map(self, geometry_map, mesh=mesh, cell_indices=cell_indices)

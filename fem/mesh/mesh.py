@@ -3,10 +3,15 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from typing import TYPE_CHECKING
 
 import numpy as np
 
 from fem.reference.cells import get_reference_cell
+
+if TYPE_CHECKING:
+    from fem.reference.cells import ReferenceCell
+    from fem.typing import BoolArray, CellType, FloatArray, IntArray
 
 
 @dataclass
@@ -29,12 +34,34 @@ class Mesh:
         Geometric polynomial order (1 for affine/bilinear, 2 or 3 for curved).
     """
 
-    points: np.ndarray
-    cells: np.ndarray
-    cell_type: str
-    boundary_facets: dict[str, np.ndarray] = field(default_factory=dict)
-    geo_cells: np.ndarray | None = None
+    points: FloatArray
+    cells: IntArray
+    cell_type: CellType | str
+    boundary_facets: dict[str, IntArray] = field(default_factory=dict)
+    geo_cells: IntArray | None = None
     geo_order: int = 1
+
+    dim: int = field(init=False, repr=False, compare=False)
+    ref_cell: ReferenceCell = field(init=False, repr=False, compare=False)
+    edges: IntArray = field(init=False, repr=False, compare=False)
+    cell_to_edges: IntArray = field(init=False, repr=False, compare=False)
+    cell_edge_signs: IntArray = field(init=False, repr=False, compare=False)
+    edge_lengths: FloatArray = field(init=False, repr=False, compare=False)
+    edge_tangents: FloatArray = field(init=False, repr=False, compare=False)
+    edge_normals: FloatArray = field(init=False, repr=False, compare=False)
+    edge_to_cells: IntArray = field(init=False, repr=False, compare=False)
+    edge_local_idx: IntArray = field(init=False, repr=False, compare=False)
+    is_boundary_edge: BoolArray = field(init=False, repr=False, compare=False)
+    faces: IntArray = field(init=False, repr=False, compare=False)
+    cell_to_faces: IntArray = field(init=False, repr=False, compare=False)
+    face_to_cells: IntArray = field(init=False, repr=False, compare=False)
+    face_local_idx: IntArray = field(init=False, repr=False, compare=False)
+    is_boundary_face: BoolArray = field(init=False, repr=False, compare=False)
+    face_areas: FloatArray = field(init=False, repr=False, compare=False)
+    is_boundary_vertex: BoolArray = field(init=False, repr=False, compare=False)
+    facet_outward_normals: FloatArray = field(init=False, repr=False, compare=False)
+    facet_tags: dict[str, BoolArray] = field(init=False, repr=False, compare=False)
+    cell_measures: FloatArray = field(init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         self.points = np.asarray(self.points, dtype=np.float64)
@@ -49,7 +76,8 @@ class Mesh:
             )
         if self.cells.shape[1] != self.ref_cell.n_vertices:
             raise ValueError(
-                f"Expected {self.ref_cell.n_vertices} primary vertices per '{self.cell_type}', got {self.cells.shape[1]}."
+                f"Expected {self.ref_cell.n_vertices} primary vertices per '{self.cell_type}', "
+                f"got {self.cells.shape[1]}."
             )
         if self.geo_cells is not None:
             self.geo_cells = np.asarray(self.geo_cells, dtype=np.int64)
@@ -128,9 +156,11 @@ class Mesh:
         unique_edges, inv = np.unique(sorted_edges, axis=0, return_inverse=True)
 
         self.edges = unique_edges
-        self.cell_to_edges = inv.reshape(self.n_cells, n_le)
+        self.cell_to_edges = inv.reshape(self.n_cells, n_le).astype(np.int64, copy=False)
         # +1 if local edge (a, b) matches global edge (min, max), else -1
-        self.cell_edge_signs = np.where(raw_edges[:, 0] < raw_edges[:, 1], 1, -1).reshape(self.n_cells, n_le)
+        self.cell_edge_signs = np.where(raw_edges[:, 0] < raw_edges[:, 1], np.int64(1), np.int64(-1)).reshape(
+            self.n_cells, n_le
+        )
 
         # Edge geometry
         ev0 = self.points[self.edges[:, 0]]
@@ -194,7 +224,7 @@ class Mesh:
         self.facet_outward_normals = out_sign[:, None] * self.edge_normals
 
         # Exact facet tags
-        self.facet_tags: dict[str, np.ndarray] = {"boundary": self.is_boundary_edge.copy()}
+        self.facet_tags = {"boundary": self.is_boundary_edge.copy()}
         self._match_boundary_facet_tags(self.edges, self.facet_tags)
 
     def _build_3d_facet_incidence(self) -> None:
@@ -205,7 +235,7 @@ class Mesh:
         unique_faces, inv = np.unique(sorted_faces, axis=0, return_inverse=True)
 
         self.faces = unique_faces
-        self.cell_to_faces = inv.reshape(self.n_cells, n_lf)
+        self.cell_to_faces = inv.reshape(self.n_cells, n_lf).astype(np.int64, copy=False)
         n_faces = unique_faces.shape[0]
 
         face_to_cells = np.full((n_faces, 2), -1, dtype=np.int64)
@@ -249,10 +279,10 @@ class Mesh:
         dot = np.sum((face_centroids - cell0_centroids) * unit_n, axis=1)
         self.facet_outward_normals = np.where(dot[:, None] >= 0.0, unit_n, -unit_n)
 
-        self.facet_tags: dict[str, np.ndarray] = {"boundary": self.is_boundary_face.copy()}
+        self.facet_tags = {"boundary": self.is_boundary_face.copy()}
         self._match_boundary_facet_tags(self.faces, self.facet_tags)
 
-    def _match_boundary_facet_tags(self, canonical_facets: np.ndarray, facet_tags: dict[str, np.ndarray]) -> None:
+    def _match_boundary_facet_tags(self, canonical_facets: IntArray, facet_tags: dict[str, BoolArray]) -> None:
         """Match user-supplied boundary facets strictly against canonical sorted facets."""
         if not self.boundary_facets:
             return
@@ -278,31 +308,31 @@ class Mesh:
                 mask[order[pos_clipped[matched]]] = True
             facet_tags[tag] = mask
 
-    def _compute_cell_measures(self) -> np.ndarray:
+    def _compute_cell_measures(self) -> FloatArray:
         pts = self.points[self.cells]
         if self.cell_type == "triangle":
             v1 = pts[:, 1] - pts[:, 0]
             v2 = pts[:, 2] - pts[:, 0]
-            return 0.5 * np.abs(v1[:, 0] * v2[:, 1] - v1[:, 1] * v2[:, 0])
+            return np.asarray(0.5 * np.abs(v1[:, 0] * v2[:, 1] - v1[:, 1] * v2[:, 0]), dtype=np.float64)
         if self.cell_type == "quad":
             d0 = pts[:, 2] - pts[:, 0]
             d1 = pts[:, 3] - pts[:, 1]
-            return 0.5 * np.abs(d0[:, 0] * d1[:, 1] - d0[:, 1] * d1[:, 0])
+            return np.asarray(0.5 * np.abs(d0[:, 0] * d1[:, 1] - d0[:, 1] * d1[:, 0]), dtype=np.float64)
         if self.cell_type == "tetra":
             d1 = pts[:, 1] - pts[:, 0]
             d2 = pts[:, 2] - pts[:, 0]
             d3 = pts[:, 3] - pts[:, 0]
-            return np.abs(np.linalg.det(np.stack([d1, d2, d3], axis=-1))) / 6.0
+            return np.asarray(np.abs(np.linalg.det(np.stack([d1, d2, d3], axis=-1))) / 6.0, dtype=np.float64)
         raise ValueError(f"Unsupported cell_type '{self.cell_type}'.")
 
-    def triangle_inradii(self) -> np.ndarray:
+    def triangle_inradii(self) -> FloatArray:
         """Exact triangle inradius r = Area / semiperimeter = 2 * Area / perimeter."""
         if self.cell_type != "triangle":
             raise ValueError("triangle_inradii() is only defined for triangular meshes.")
         perim = self.edge_lengths[self.cell_to_edges].sum(axis=1)
-        return 2.0 * self.cell_measures / perim
+        return np.asarray(2.0 * self.cell_measures / perim, dtype=np.float64)
 
-    def boundary_vertices(self, tag: str = "boundary") -> np.ndarray:
+    def boundary_vertices(self, tag: str = "boundary") -> IntArray:
         """Return sorted unique vertex indices belonging to facets with the given tag."""
         if tag not in self.facet_tags:
             raise KeyError(f"Unknown facet tag '{tag}'. Available: {list(self.facet_tags)}")
@@ -311,7 +341,7 @@ class Mesh:
 
     def corner_vertices(
         self, tag: str = "boundary", angle_tol_deg: float = 15.0
-    ) -> tuple[np.ndarray, dict[int, np.ndarray]]:
+    ) -> tuple[BoolArray, dict[int, FloatArray]]:
         """Detect corner vs smooth boundary vertices using normalized edge tangents (2D).
 
         Returns
@@ -332,7 +362,7 @@ class Mesh:
             vert_to_edges.setdefault(int(v), []).append(int(eidx))
 
         is_corner = np.zeros(self.n_points, dtype=bool)
-        smooth_tangents: dict[int, np.ndarray] = {}
+        smooth_tangents: dict[int, FloatArray] = {}
         for vidx, elist in vert_to_edges.items():
             if len(elist) != 2:
                 is_corner[vidx] = True
@@ -345,11 +375,11 @@ class Mesh:
             else:
                 # Orient t2 consistently with t1 before averaging
                 t_avg = t1 + (t2 if np.dot(t1, t2) >= 0.0 else -t2)
-                nrm = np.linalg.norm(t_avg)
-                smooth_tangents[vidx] = t_avg / nrm if nrm > 0 else t1
+                nrm = float(np.linalg.norm(t_avg))
+                smooth_tangents[vidx] = np.asarray(t_avg / nrm if nrm > 0 else t1, dtype=np.float64)
         return is_corner, smooth_tangents
 
-    def to_quads(self) -> "Mesh":
+    def to_quads(self) -> Mesh:
         """Transform a 2D mesh into a conforming quadrilateral mesh.
 
         - If already ``cell_type == "quad"``, returns a copy of the mesh.
@@ -411,7 +441,7 @@ class Mesh:
         q2 = np.stack([v2, m1, c, m0], axis=1)
         new_cells = np.concatenate([q0, q1, q2], axis=0)
 
-        new_bnd: dict[str, np.ndarray] = {}
+        new_bnd: dict[str, IntArray] = {}
         for tag in self.boundary_facets:
             e_ids = np.where(self.facet_tags[tag])[0]
             if len(e_ids) == 0:

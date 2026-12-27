@@ -3,22 +3,25 @@
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
-from typing import Callable
+from typing import TYPE_CHECKING
 
 import numpy as np
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
+
+    from fem.typing import ArrayLike, FloatArray, Point2DLike
 
 
 class BoundaryCurve(ABC):
     """Smooth C2 boundary curve descriptor providing exact Hermite arc and curvature data."""
 
     @abstractmethod
-    def edge_hermite_data(
-        self, p1: np.ndarray, p2: np.ndarray
-    ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    def edge_hermite_data(self, p1: ArrayLike, p2: ArrayLike) -> tuple[FloatArray, FloatArray, FloatArray, FloatArray]:
         """Return `(psi'(0), psi'(1), psi''(0), psi''(1))` for arc psi: [0, 1] -> R^2 from p1 to p2."""
 
     @abstractmethod
-    def vertex_geometry(self, pt: np.ndarray) -> tuple[np.ndarray, np.ndarray, float]:
+    def vertex_geometry(self, pt: ArrayLike) -> tuple[FloatArray, FloatArray, float]:
         """Return `(unit_tangent, unit_outward_normal, signed_curvature)` at boundary point `pt`.
 
         Uses the sign convention `d(tau)/ds = -kappa * n`, so `kappa > 0` for a convex
@@ -26,8 +29,8 @@ class BoundaryCurve(ABC):
         """
 
     def edge_hermite_c2_data(
-        self, p1: np.ndarray, p2: np.ndarray
-    ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+        self, p1: ArrayLike, p2: ArrayLike
+    ) -> tuple[FloatArray, FloatArray, FloatArray, FloatArray, FloatArray, FloatArray]:
         """Return `(psi'(0), psi'(1), psi''(0), psi''(1), psi'''(0), psi'''(1))` for arc psi: [0, 1] -> R^2."""
         dp1, dp2, ddp1, ddp2 = self.edge_hermite_data(p1, p2)
         _, n1, k1 = self.vertex_geometry(p1)
@@ -42,7 +45,7 @@ class BoundaryCurve(ABC):
         dddp2 = (s2**3) * (-kp_avg * n2 - (k2 * k2) * t2)
         return dp1, dp2, ddp1, ddp2, dddp1, dddp2
 
-    def vertex_c2_geometry(self, pt: np.ndarray) -> tuple[np.ndarray, np.ndarray, float, float, float]:
+    def vertex_c2_geometry(self, pt: ArrayLike) -> tuple[FloatArray, FloatArray, float, float, float]:
         """Return `(tau, n, kappa, dkappa_ds, d2kappa_ds2)` wrt arc length at boundary point `pt`."""
         tau, n, kappa = self.vertex_geometry(pt)
         return tau, n, kappa, 0.0, 0.0
@@ -51,20 +54,18 @@ class BoundaryCurve(ABC):
 class CircleBoundary(BoundaryCurve):
     """Exact circular boundary arc of given radius and center."""
 
-    def __init__(self, radius: float = 1.0, center: tuple[float, float] = (0.0, 0.0), inward: bool = False) -> None:
+    def __init__(self, radius: float = 1.0, center: Point2DLike = (0.0, 0.0), inward: bool = False) -> None:
         if radius <= 0.0:
             raise ValueError(f"Circle radius must be positive, got {radius}.")
         self.radius = float(radius)
-        self.center = np.asarray(center, dtype=np.float64)
+        self.center: FloatArray = np.asarray(center, dtype=np.float64)
         self.inward = bool(inward)
 
-    def _angles(self, p: np.ndarray) -> float:
+    def _angles(self, p: ArrayLike) -> float:
         d = np.asarray(p, dtype=np.float64) - self.center
         return float(np.arctan2(d[1], d[0]))
 
-    def edge_hermite_data(
-        self, p1: np.ndarray, p2: np.ndarray
-    ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    def edge_hermite_data(self, p1: ArrayLike, p2: ArrayLike) -> tuple[FloatArray, FloatArray, FloatArray, FloatArray]:
         t1 = self._angles(p1)
         t2 = self._angles(p2)
         dt = float((t2 - t1 + np.pi) % (2.0 * np.pi) - np.pi)
@@ -76,8 +77,8 @@ class CircleBoundary(BoundaryCurve):
         return dp1, dp2, ddp1, ddp2
 
     def edge_hermite_c2_data(
-        self, p1: np.ndarray, p2: np.ndarray
-    ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+        self, p1: ArrayLike, p2: ArrayLike
+    ) -> tuple[FloatArray, FloatArray, FloatArray, FloatArray, FloatArray, FloatArray]:
         t1 = self._angles(p1)
         t2 = self._angles(p2)
         dt = float((t2 - t1 + np.pi) % (2.0 * np.pi) - np.pi)
@@ -91,7 +92,7 @@ class CircleBoundary(BoundaryCurve):
         dddp2 = dt3 * r * np.array([np.sin(t2), -np.cos(t2)], dtype=np.float64)
         return dp1, dp2, ddp1, ddp2, dddp1, dddp2
 
-    def vertex_geometry(self, pt: np.ndarray) -> tuple[np.ndarray, np.ndarray, float]:
+    def vertex_geometry(self, pt: ArrayLike) -> tuple[FloatArray, FloatArray, float]:
         d = np.asarray(pt, dtype=np.float64) - self.center
         r_hat = d / float(np.linalg.norm(d))
         if self.inward:
@@ -108,21 +109,19 @@ class CircleBoundary(BoundaryCurve):
 class EllipseBoundary(BoundaryCurve):
     """Exact elliptical boundary `(x - cx)^2 / rx^2 + (y - cy)^2 / ry^2 = 1`."""
 
-    def __init__(self, rx: float, ry: float, center: tuple[float, float] = (0.0, 0.0), inward: bool = False) -> None:
+    def __init__(self, rx: float, ry: float, center: Point2DLike = (0.0, 0.0), inward: bool = False) -> None:
         if rx <= 0.0 or ry <= 0.0:
             raise ValueError(f"Ellipse semi-axes must be positive, got ({rx}, {ry}).")
         self.rx = float(rx)
         self.ry = float(ry)
-        self.center = np.asarray(center, dtype=np.float64)
+        self.center: FloatArray = np.asarray(center, dtype=np.float64)
         self.inward = bool(inward)
 
-    def _angle(self, p: np.ndarray) -> float:
+    def _angle(self, p: ArrayLike) -> float:
         d = np.asarray(p, dtype=np.float64) - self.center
         return float(np.arctan2(d[1] / self.ry, d[0] / self.rx))
 
-    def edge_hermite_data(
-        self, p1: np.ndarray, p2: np.ndarray
-    ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    def edge_hermite_data(self, p1: ArrayLike, p2: ArrayLike) -> tuple[FloatArray, FloatArray, FloatArray, FloatArray]:
         t1 = self._angle(p1)
         t2 = self._angle(p2)
         dt = float((t2 - t1 + np.pi) % (2.0 * np.pi) - np.pi)
@@ -133,8 +132,8 @@ class EllipseBoundary(BoundaryCurve):
         return dp1, dp2, ddp1, ddp2
 
     def edge_hermite_c2_data(
-        self, p1: np.ndarray, p2: np.ndarray
-    ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+        self, p1: ArrayLike, p2: ArrayLike
+    ) -> tuple[FloatArray, FloatArray, FloatArray, FloatArray, FloatArray, FloatArray]:
         t1 = self._angle(p1)
         t2 = self._angle(p2)
         dt = float((t2 - t1 + np.pi) % (2.0 * np.pi) - np.pi)
@@ -147,7 +146,7 @@ class EllipseBoundary(BoundaryCurve):
         dddp2 = dt3 * np.array([self.rx * np.sin(t2), -self.ry * np.cos(t2)], dtype=np.float64)
         return dp1, dp2, ddp1, ddp2, dddp1, dddp2
 
-    def vertex_geometry(self, pt: np.ndarray) -> tuple[np.ndarray, np.ndarray, float]:
+    def vertex_geometry(self, pt: ArrayLike) -> tuple[FloatArray, FloatArray, float]:
         t = self._angle(pt)
         d = np.asarray(pt, dtype=np.float64) - self.center
         tangent_raw = np.array([-self.rx * np.sin(t), self.ry * np.cos(t)], dtype=np.float64)
@@ -163,7 +162,7 @@ class EllipseBoundary(BoundaryCurve):
         kappa = -kappa_mag if self.inward else kappa_mag
         return tau, n, kappa
 
-    def vertex_c2_geometry(self, pt: np.ndarray) -> tuple[np.ndarray, np.ndarray, float, float, float]:
+    def vertex_c2_geometry(self, pt: ArrayLike) -> tuple[FloatArray, FloatArray, float, float, float]:
         tau, n, kappa = self.vertex_geometry(pt)
         t = self._angle(pt)
         w = (self.rx * np.sin(t)) ** 2 + (self.ry * np.cos(t)) ** 2
@@ -180,13 +179,13 @@ class ParametricBoundary(BoundaryCurve):
 
     def __init__(
         self,
-        chi: Callable[[float], np.ndarray],
-        dchi: Callable[[float], np.ndarray],
-        ddchi: Callable[[float], np.ndarray],
-        invert: Callable[[np.ndarray], float],
+        chi: Callable[[float], ArrayLike],
+        dchi: Callable[[float], ArrayLike],
+        ddchi: Callable[[float], ArrayLike],
+        invert: Callable[[FloatArray], float],
         period: float | None = None,
         outward_sign: float = 1.0,
-        dddchi: Callable[[float], np.ndarray] | None = None,
+        dddchi: Callable[[float], ArrayLike] | None = None,
     ) -> None:
         self.chi = chi
         self.dchi = dchi
@@ -203,9 +202,7 @@ class ParametricBoundary(BoundaryCurve):
             ds = float((ds + half) % self.period - half)
         return ds
 
-    def edge_hermite_data(
-        self, p1: np.ndarray, p2: np.ndarray
-    ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    def edge_hermite_data(self, p1: ArrayLike, p2: ArrayLike) -> tuple[FloatArray, FloatArray, FloatArray, FloatArray]:
         s1 = float(self.invert(np.asarray(p1, dtype=np.float64)))
         s2 = float(self.invert(np.asarray(p2, dtype=np.float64)))
         ds = self._param_diff(s1, s2)
@@ -215,7 +212,7 @@ class ParametricBoundary(BoundaryCurve):
         c2pp = np.asarray(self.ddchi(s2), dtype=np.float64)
         return ds * c1p, ds * c2p, (ds * ds) * c1pp, (ds * ds) * c2pp
 
-    def _eval_dddchi(self, s: float) -> np.ndarray:
+    def _eval_dddchi(self, s: float) -> FloatArray:
         if self.dddchi is not None:
             return np.asarray(self.dddchi(s), dtype=np.float64)
         h = 1e-4
@@ -226,8 +223,8 @@ class ParametricBoundary(BoundaryCurve):
         return (f_m2 - 8.0 * f_m1 + 8.0 * f_p1 - f_p2) / (12.0 * h)
 
     def edge_hermite_c2_data(
-        self, p1: np.ndarray, p2: np.ndarray
-    ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+        self, p1: ArrayLike, p2: ArrayLike
+    ) -> tuple[FloatArray, FloatArray, FloatArray, FloatArray, FloatArray, FloatArray]:
         s1 = float(self.invert(np.asarray(p1, dtype=np.float64)))
         s2 = float(self.invert(np.asarray(p2, dtype=np.float64)))
         ds = self._param_diff(s1, s2)
@@ -241,7 +238,7 @@ class ParametricBoundary(BoundaryCurve):
         ds3 = ds2 * ds
         return ds * c1p, ds * c2p, ds2 * c1pp, ds2 * c2pp, ds3 * c1ppp, ds3 * c2ppp
 
-    def vertex_c2_geometry(self, pt: np.ndarray) -> tuple[np.ndarray, np.ndarray, float, float, float]:
+    def vertex_c2_geometry(self, pt: ArrayLike) -> tuple[FloatArray, FloatArray, float, float, float]:
         s0 = float(self.invert(np.asarray(pt, dtype=np.float64)))
         tau, n, kappa = self.vertex_geometry(pt)
 
@@ -267,7 +264,7 @@ class ParametricBoundary(BoundaryCurve):
         d2k_arc = (d2k_ds_param - dv_ds_param * dk_arc) / (v0 * v0)
         return tau, n, kappa, float(dk_arc), float(d2k_arc)
 
-    def vertex_geometry(self, pt: np.ndarray) -> tuple[np.ndarray, np.ndarray, float]:
+    def vertex_geometry(self, pt: ArrayLike) -> tuple[FloatArray, FloatArray, float]:
         s = float(self.invert(np.asarray(pt, dtype=np.float64)))
         cp = np.asarray(self.dchi(s), dtype=np.float64)
         cpp = np.asarray(self.ddchi(s), dtype=np.float64)
@@ -286,8 +283,8 @@ class ImplicitBoundary(BoundaryCurve):
     def __init__(
         self,
         phi: Callable[[float, float], float],
-        grad_phi: Callable[[float, float], np.ndarray | tuple[float, float]],
-        hess_phi: Callable[[float, float], np.ndarray | tuple[float, float, float]],
+        grad_phi: Callable[[float, float], ArrayLike],
+        hess_phi: Callable[[float, float], ArrayLike],
         outward_sign: float = 1.0,
     ) -> None:
         self.phi = phi
@@ -295,8 +292,9 @@ class ImplicitBoundary(BoundaryCurve):
         self.hess_phi = hess_phi
         self.outward_sign = float(outward_sign)
 
-    def vertex_geometry(self, pt: np.ndarray) -> tuple[np.ndarray, np.ndarray, float]:
-        x, y = float(pt[0]), float(pt[1])
+    def vertex_geometry(self, pt: ArrayLike) -> tuple[FloatArray, FloatArray, float]:
+        p = np.asarray(pt, dtype=np.float64)
+        x, y = float(p[0]), float(p[1])
         g = self.outward_sign * np.asarray(self.grad_phi(x, y), dtype=np.float64).ravel()
         h_raw = self.hess_phi(x, y)
         if isinstance(h_raw, tuple) and len(h_raw) == 3:
@@ -310,15 +308,13 @@ class ImplicitBoundary(BoundaryCurve):
         kappa = float(tau @ H @ tau) / gnorm
         return tau, n, kappa
 
-    def edge_hermite_data(
-        self, p1: np.ndarray, p2: np.ndarray
-    ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-        p1 = np.asarray(p1, dtype=np.float64)
-        p2 = np.asarray(p2, dtype=np.float64)
-        chord = p2 - p1
+    def edge_hermite_data(self, p1: ArrayLike, p2: ArrayLike) -> tuple[FloatArray, FloatArray, FloatArray, FloatArray]:
+        p1_arr = np.asarray(p1, dtype=np.float64)
+        p2_arr = np.asarray(p2, dtype=np.float64)
+        chord = p2_arr - p1_arr
         L = float(np.linalg.norm(chord))
-        tau1, n1, k1 = self.vertex_geometry(p1)
-        tau2, n2, k2 = self.vertex_geometry(p2)
+        tau1, n1, k1 = self.vertex_geometry(p1_arr)
+        tau2, n2, k2 = self.vertex_geometry(p2_arr)
         if float(np.dot(tau1, chord)) < 0.0:
             tau1 = -tau1
         if float(np.dot(tau2, chord)) < 0.0:
@@ -336,7 +332,7 @@ class ImplicitBoundary(BoundaryCurve):
         ddp2 = (L_arc * L_arc) * (-k2 * n2)
         return dp1, dp2, ddp1, ddp2
 
-    def _project_to_level_set(self, p_init: np.ndarray) -> np.ndarray:
+    def _project_to_level_set(self, p_init: ArrayLike) -> FloatArray:
         p = np.asarray(p_init, dtype=np.float64).copy()
         for _ in range(5):
             val = float(self.phi(float(p[0]), float(p[1])))
@@ -347,7 +343,7 @@ class ImplicitBoundary(BoundaryCurve):
             p -= (val / gn2) * g
         return p
 
-    def vertex_c2_geometry(self, pt: np.ndarray) -> tuple[np.ndarray, np.ndarray, float, float, float]:
+    def vertex_c2_geometry(self, pt: ArrayLike) -> tuple[FloatArray, FloatArray, float, float, float]:
         tau0, n0, k0 = self.vertex_geometry(pt)
         p0 = np.asarray(pt, dtype=np.float64)
         step = 2e-3
@@ -377,14 +373,14 @@ class ImplicitBoundary(BoundaryCurve):
         return tau0, n0, k0, float(c_poly[1]), float(2.0 * c_poly[2])
 
     def edge_hermite_c2_data(
-        self, p1: np.ndarray, p2: np.ndarray
-    ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-        p1 = np.asarray(p1, dtype=np.float64)
-        p2 = np.asarray(p2, dtype=np.float64)
-        chord = p2 - p1
+        self, p1: ArrayLike, p2: ArrayLike
+    ) -> tuple[FloatArray, FloatArray, FloatArray, FloatArray, FloatArray, FloatArray]:
+        p1_arr = np.asarray(p1, dtype=np.float64)
+        p2_arr = np.asarray(p2, dtype=np.float64)
+        chord = p2_arr - p1_arr
         L = float(np.linalg.norm(chord))
-        tau1, n1, k1, kp1, _ = self.vertex_c2_geometry(p1)
-        tau2, n2, k2, kp2, _ = self.vertex_c2_geometry(p2)
+        tau1, n1, k1, kp1, _ = self.vertex_c2_geometry(p1_arr)
+        tau2, n2, k2, kp2, _ = self.vertex_c2_geometry(p2_arr)
         if float(np.dot(tau1, chord)) < 0.0:
             tau1 = -tau1
             kp1 = -kp1

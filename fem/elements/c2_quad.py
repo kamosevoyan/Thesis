@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import math
 from functools import lru_cache
+from typing import TYPE_CHECKING
 
 import mpmath as mp
 import numpy as np
@@ -42,7 +43,17 @@ from fem.elements.c2_elements import (
 )
 from fem.reference.cells import REFERENCE_QUAD
 from fem.transforms.dof_transform import pushforward_d3, pushforward_scalar
-from fem.transforms.geometry import FVSDiagonalMap, classify_quad_diag_subtriangles, quad_diagonal_intersections
+from fem.transforms.geometry import (
+    BernadouCurvedMap,
+    FVSDiagonalMap,
+    classify_quad_diag_subtriangles,
+    quad_diagonal_intersections,
+)
+
+if TYPE_CHECKING:
+    from fem.mesh.mesh import Mesh
+    from fem.transforms.geometry import GeometryData, GeometryMap
+    from fem.typing import ArrayLike, BoolArray, FloatArray, IntArray
 
 _BIQUINTIC_VERTEX_DOFS: tuple[str, ...] = ("u", "ux", "uy", "uxx", "uxy", "uyy", "uxxy", "uxyy", "uxxyy")
 _BIQUINTIC_DERIV_PAIRS: tuple[tuple[int, int], ...] = (
@@ -65,19 +76,19 @@ _QUAD_CORNER_IXY: tuple[tuple[int, int], ...] = ((0, 0), (1, 0), (1, 1), (0, 1))
 
 
 def _eval_1d_bernstein_d3(
-    t: np.ndarray, degree: int, max_deriv: int
-) -> tuple[np.ndarray, np.ndarray | None, np.ndarray | None, np.ndarray | None]:
+    t: ArrayLike, degree: int, max_deriv: int
+) -> tuple[FloatArray, FloatArray | None, FloatArray | None, FloatArray | None]:
     """Evaluate degree-`degree` 1D Bernstein polynomials and derivatives up to order 3 on [0, 1]."""
-    t = np.asarray(t, dtype=np.float64)
-    n_q = len(t)
-    om = 1.0 - t
+    t_arr = np.asarray(t, dtype=np.float64)
+    n_q = len(t_arr)
+    om = 1.0 - t_arr
 
-    def _bern_vals(d: int) -> np.ndarray:
+    def _bern_vals(d: int) -> FloatArray:
         if d < 0:
             return np.zeros((n_q, 0), dtype=np.float64)
         out = np.empty((n_q, d + 1), dtype=np.float64)
         for i in range(d + 1):
-            out[:, i] = math.comb(d, i) * (t**i) * (om ** (d - i))
+            out[:, i] = math.comb(d, i) * (t_arr**i) * (om ** (d - i))
         return out
 
     b0 = _bern_vals(degree)
@@ -111,14 +122,14 @@ def _eval_1d_bernstein_d3(
 
 
 def _tensor_product_from_1d_d3(
-    b1_0: np.ndarray,
-    b1_1: np.ndarray | None,
-    b1_2: np.ndarray | None,
-    b1_3: np.ndarray | None,
-    b2_0: np.ndarray,
-    b2_1: np.ndarray | None,
-    b2_2: np.ndarray | None,
-    b2_3: np.ndarray | None,
+    b1_0: FloatArray,
+    b1_1: FloatArray | None,
+    b1_2: FloatArray | None,
+    b1_3: FloatArray | None,
+    b2_0: FloatArray,
+    b2_1: FloatArray | None,
+    b2_2: FloatArray | None,
+    b2_3: FloatArray | None,
     max_deriv: int,
 ) -> Tabulation:
     """Assemble 2D tensor-product Tabulation up to `max_deriv=3` in flattened (i * n2 + j) order."""
@@ -165,7 +176,7 @@ def _tensor_product_from_1d_d3(
 
 
 @lru_cache(maxsize=16)
-def _bernstein_elev_matrix(d_from: int, d_to: int) -> np.ndarray:
+def _bernstein_elev_matrix(d_from: int, d_to: int) -> FloatArray:
     """Return `(d_from + 1, d_to + 1)` matrix elevating degree-`d_from` Bernstein coeffs to `d_to`."""
     if d_to < d_from:
         raise ValueError(f"Cannot elevate Bernstein degree from {d_from} to {d_to}.")
@@ -179,7 +190,7 @@ def _bernstein_elev_matrix(d_from: int, d_to: int) -> np.ndarray:
 
 
 @lru_cache(maxsize=16)
-def _bernstein_deriv_matrix(degree: int) -> np.ndarray:
+def _bernstein_deriv_matrix(degree: int) -> FloatArray:
     """Return `(degree + 1, degree)` matrix differentiating degree-`degree` Bernstein coeffs."""
     D = np.zeros((degree + 1, degree), dtype=np.float64)
     for k in range(degree):
@@ -189,7 +200,7 @@ def _bernstein_deriv_matrix(degree: int) -> np.ndarray:
 
 
 @lru_cache(maxsize=16)
-def _bernstein_mul_tensor(d1: int, d2: int) -> np.ndarray:
+def _bernstein_mul_tensor(d1: int, d2: int) -> FloatArray:
     """Return `(d1 + 1, d2 + 1, d1 + d2 + 1)` Bernstein polynomial multiplication tensor."""
     d_out = d1 + d2
     T = np.zeros((d1 + 1, d2 + 1, d_out + 1), dtype=np.float64)
@@ -219,7 +230,7 @@ def _eval_1d_bernstein_mp(t: mp.mpf, degree: int, deriv: int) -> list[mp.mpf]:
 @lru_cache(maxsize=16)
 def _hermite_1d_bernstein(
     degree: int, n_left: int, n_right: int, interior_fracs: tuple[tuple[int, int], ...] = ()
-) -> np.ndarray:
+) -> FloatArray:
     """Return `(n, n)` matrix whose rows are degree-`degree` Bernstein coeffs of 1D Hermite basis.
 
     DOF order:
@@ -249,7 +260,7 @@ def _hermite_1d_bernstein(
 # ---------------------------------------------------------------------------
 
 
-def _validate_axis_aligned_rect(mesh, cell_indices: np.ndarray, cls_name: str) -> tuple[np.ndarray, np.ndarray]:
+def _validate_axis_aligned_rect(mesh: Mesh, cell_indices: IntArray, cls_name: str) -> tuple[FloatArray, FloatArray]:
     """Validate axis-aligned rectangular elements and return `(hx, hy)` of shape `(N_c,)`."""
     X = mesh.points[mesh.cells[cell_indices]]  # (N_c, 4, 2)
     off1 = np.max(np.abs(X[:, 1, 1] - X[:, 0, 1]))
@@ -265,7 +276,7 @@ def _validate_axis_aligned_rect(mesh, cell_indices: np.ndarray, cls_name: str) -
     return hx, hy
 
 
-def _biquintic_hermite_M(mesh, cell_indices: np.ndarray) -> np.ndarray:
+def _biquintic_hermite_M(mesh: Mesh, cell_indices: IntArray) -> FloatArray:
     """Return `(N_c, 36, 36)` transformation matrix mapping Q5 Bernstein basis to physical biquintic DOFs."""
     hx, hy = _validate_axis_aligned_rect(mesh, cell_indices, "BiquinticHermiteQuad")
     n_c = len(hx)
@@ -279,7 +290,7 @@ def _biquintic_hermite_M(mesh, cell_indices: np.ndarray) -> np.ndarray:
     return M
 
 
-def _ferreira_bittencourt_q6_M(mesh, cell_indices: np.ndarray) -> np.ndarray:
+def _ferreira_bittencourt_q6_M(mesh: Mesh, cell_indices: IntArray) -> FloatArray:
     """Return `(N_c, 49, 49)` transformation matrix mapping Q6 Bernstein basis to physical FBQ6 DOFs."""
     hx, hy = _validate_axis_aligned_rect(mesh, cell_indices, "FerreiraBittencourtQ6")
     n_c = len(hx)
@@ -330,14 +341,20 @@ class _BaseTensorRectC2Quad(FiniteElement):
     requires_cartesian_rect = True
     ref_deg: int
 
-    def tabulate(self, ref_pts: np.ndarray, max_deriv: int = 1, subcell_ids: np.ndarray | None = None) -> Tabulation:
+    def tabulate(self, ref_pts: ArrayLike, max_deriv: int = 1, subcell_ids: IntArray | None = None) -> Tabulation:
         pts = np.asarray(ref_pts, dtype=np.float64)
         b1_0, b1_1, b1_2, b1_3 = _eval_1d_bernstein_d3(pts[:, 0], self.ref_deg, max_deriv)
         b2_0, b2_1, b2_2, b2_3 = _eval_1d_bernstein_d3(pts[:, 1], self.ref_deg, max_deriv)
         return _tensor_product_from_1d_d3(b1_0, b1_1, b1_2, b1_3, b2_0, b2_1, b2_2, b2_3, max_deriv)
 
     def pushforward(
-        self, tab: Tabulation, geom, mesh, cell_indices: np.ndarray, is_affine: bool = True, geometry_map=None
+        self,
+        tab: Tabulation,
+        geom: GeometryData,
+        mesh: Mesh,
+        cell_indices: IntArray,
+        is_affine: bool = True,
+        geometry_map: GeometryMap | None = None,
     ) -> PhysicalBasis:
         # On Cartesian rectangles, Q1 map is strictly affine (D^2 F == 0, D^3 F == 0).
         M = self.transform_matrix(mesh, cell_indices, geometry_map=geometry_map)
@@ -357,7 +374,9 @@ class BiquinticHermiteQuad(_BaseTensorRectC2Quad):
     default_quad_order = 10
     dof_layout = DofLayout(vertex_dofs=_BIQUINTIC_VERTEX_DOFS)
 
-    def transform_matrix(self, mesh, cell_indices: np.ndarray, geometry_map=None) -> np.ndarray:
+    def transform_matrix(
+        self, mesh: Mesh, cell_indices: IntArray, geometry_map: GeometryMap | None = None
+    ) -> FloatArray:
         validate_curved_geometry_map(self, geometry_map, mesh=mesh, cell_indices=cell_indices)
         return _biquintic_hermite_M(mesh, cell_indices)
 
@@ -378,7 +397,9 @@ class FerreiraBittencourtQ6(_BaseTensorRectC2Quad):
         cell_dof_ref_coords=((0.5, 0.5),),
     )
 
-    def transform_matrix(self, mesh, cell_indices: np.ndarray, geometry_map=None) -> np.ndarray:
+    def transform_matrix(
+        self, mesh: Mesh, cell_indices: IntArray, geometry_map: GeometryMap | None = None
+    ) -> FloatArray:
         validate_curved_geometry_map(self, geometry_map, mesh=mesh, cell_indices=cell_indices)
         return _ferreira_bittencourt_q6_M(mesh, cell_indices)
 
@@ -388,7 +409,7 @@ class FerreiraBittencourtQ6(_BaseTensorRectC2Quad):
 # ---------------------------------------------------------------------------
 
 
-def _directional_jet_weights(u: np.ndarray, v: np.ndarray, p: int, q: int) -> np.ndarray:
+def _directional_jet_weights(u: FloatArray, v: FloatArray, p: int, q: int) -> FloatArray:
     """Compute weights for `(u . grad)^p (v . grad)^q` acting on degree-(p+q) partial derivatives.
 
     Parameters
@@ -426,7 +447,7 @@ def _kv_q9_interior_ref_coords() -> tuple[tuple[float, float], ...]:
 
 
 @lru_cache(maxsize=1)
-def _kv_q9_interior_nodalization() -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+def _kv_q9_interior_nodalization() -> tuple[FloatArray, IntArray, FloatArray]:
     """Return `(B_all, bub_indices, W_bub)` nodalizing the 16 C2-vanishing Q9 Bernstein bubbles."""
     pts = np.asarray(_kv_q9_interior_ref_coords(), dtype=np.float64)  # (16, 2)
     b1 = _eval_1d_bernstein_d3(pts[:, 0], 9, 0)[0]  # (16, 10)
@@ -440,8 +461,8 @@ def _kv_q9_interior_nodalization() -> tuple[np.ndarray, np.ndarray, np.ndarray]:
 
 
 def _coons_gordon_c2_corner_matrix(
-    f_bot: np.ndarray, g_bot: np.ndarray, h_bot: np.ndarray, f_top: np.ndarray, g_top: np.ndarray, h_top: np.ndarray
-) -> np.ndarray:
+    f_bot: FloatArray, g_bot: FloatArray, h_bot: FloatArray, f_top: FloatArray, g_top: FloatArray, h_top: FloatArray
+) -> FloatArray:
     """Extract `(N_c, N_phys, 6, 6)` corner tensor `[d_xi^a d_eta^b u_hat]` from B9 edge traces."""
     n_c, n_phys, n1d = f_bot.shape
     d = n1d - 1  # 9
@@ -461,8 +482,8 @@ def _coons_gordon_c2_corner_matrix(
 
 
 def _c2_quad_bilinear_M(
-    mesh, cell_indices: np.ndarray, with_edge_dofs: bool, with_interior_bubbles: bool
-) -> np.ndarray:
+    mesh: Mesh, cell_indices: IntArray, with_edge_dofs: bool, with_interior_bubbles: bool
+) -> FloatArray:
     """Build exact `(N_c, N_phys, 100)` Bernstein-Q9 transform matrix for C2Q60 / C2Q72 / KVQ9.
 
     Along every edge of an arbitrary convex bilinear quad, the physical traces
@@ -514,7 +535,7 @@ def _c2_quad_bilinear_M(
         ("left", 0, 3, 3, False, v1 - v0, v2 - v3),
     )
 
-    traces: dict[str, tuple[np.ndarray, np.ndarray, np.ndarray]] = {}
+    traces: dict[str, tuple[FloatArray, FloatArray, FloatArray]] = {}
     for side_name, va, vb, le, same_dir, d_nu_0, d_nu_1 in side_specs:
         edge_vec = X[:, vb] - X[:, va]  # (N_c, 2) = L_e * tau_loc
         L_e = np.linalg.norm(edge_vec, axis=-1)  # (N_c,)
@@ -636,25 +657,33 @@ class _BaseBilinearC2Quad(FiniteElement):
     reference_cell = REFERENCE_QUAD
     max_supported_deriv = 3
     continuity_order = 2
-    supported_curved_degrees = ()
+    supported_curved_degrees: tuple[int, ...] | None = ()
     ref_deg: int = 9
     with_edge_dofs: bool
     with_interior_bubbles: bool
 
-    def tabulate(self, ref_pts: np.ndarray, max_deriv: int = 1, subcell_ids: np.ndarray | None = None) -> Tabulation:
+    def tabulate(self, ref_pts: ArrayLike, max_deriv: int = 1, subcell_ids: IntArray | None = None) -> Tabulation:
         pts = np.asarray(ref_pts, dtype=np.float64)
         b1_0, b1_1, b1_2, b1_3 = _eval_1d_bernstein_d3(pts[:, 0], self.ref_deg, max_deriv)
         b2_0, b2_1, b2_2, b2_3 = _eval_1d_bernstein_d3(pts[:, 1], self.ref_deg, max_deriv)
         return _tensor_product_from_1d_d3(b1_0, b1_1, b1_2, b1_3, b2_0, b2_1, b2_2, b2_3, max_deriv)
 
-    def transform_matrix(self, mesh, cell_indices: np.ndarray, geometry_map=None) -> np.ndarray:
+    def transform_matrix(
+        self, mesh: Mesh, cell_indices: IntArray, geometry_map: GeometryMap | None = None
+    ) -> FloatArray:
         validate_curved_geometry_map(self, geometry_map, mesh=mesh, cell_indices=cell_indices)
         return _c2_quad_bilinear_M(
             mesh, cell_indices, with_edge_dofs=self.with_edge_dofs, with_interior_bubbles=self.with_interior_bubbles
         )
 
     def pushforward(
-        self, tab: Tabulation, geom, mesh, cell_indices: np.ndarray, is_affine: bool = False, geometry_map=None
+        self,
+        tab: Tabulation,
+        geom: GeometryData,
+        mesh: Mesh,
+        cell_indices: IntArray,
+        is_affine: bool = False,
+        geometry_map: GeometryMap | None = None,
     ) -> PhysicalBasis:
         M = self.transform_matrix(mesh, cell_indices, geometry_map=geometry_map)
         g_use = (
@@ -731,7 +760,7 @@ _C4_EXP_TO_IDX: dict[tuple[int, int], int] = {e: i for i, e in enumerate(_C4_EXP
 
 
 @lru_cache(maxsize=8)
-def _monomial_to_bernstein_1d(degree: int) -> np.ndarray:
+def _monomial_to_bernstein_1d(degree: int) -> FloatArray:
     """Return `(degree + 1, degree + 1)` matrix converting monomial coeffs `[1..t^d]` to Bernstein `B_d`."""
     T = np.zeros((degree + 1, degree + 1), dtype=np.float64)
     for m in range(degree + 1):
@@ -741,7 +770,7 @@ def _monomial_to_bernstein_1d(degree: int) -> np.ndarray:
     return T
 
 
-def _poly2d_deg4_mul(a: np.ndarray, b: np.ndarray) -> np.ndarray:
+def _poly2d_deg4_mul(a: FloatArray, b: FloatArray) -> FloatArray:
     """Multiply two batched 2D truncated degree-4 polynomials of shape `(N_c, 15)`."""
     out = np.zeros_like(a)
     for i, (r1, s1) in enumerate(_C4_EXPS_2D):
@@ -751,7 +780,7 @@ def _poly2d_deg4_mul(a: np.ndarray, b: np.ndarray) -> np.ndarray:
     return out
 
 
-def _quad_curved_c4_corner_pullback(X: np.ndarray, qd: np.ndarray) -> np.ndarray:
+def _quad_curved_c4_corner_pullback(X: FloatArray, qd: FloatArray) -> FloatArray:
     """Return exact `(N_c, 4, 15, 15)` 4-jet pullback matrices at the 4 quad corners.
 
     ``V_ref_v[c, v, row_ref, col_phys]`` maps physical `_C4_VERTEX_DOFS` at corner `v`
@@ -777,7 +806,7 @@ def _quad_curved_c4_corner_pullback(X: np.ndarray, qd: np.ndarray) -> np.ndarray
         dx = np.zeros((n_c, 15), dtype=np.float64)
         dy = np.zeros((n_c, 15), dtype=np.float64)
 
-        def _add_term(r: int, s: int, vec: np.ndarray) -> None:
+        def _add_term(r: int, s: int, vec: FloatArray) -> None:
             if r + s <= 4 and (r > 0 or s > 0):
                 idx = _C4_EXP_TO_IDX[(r, s)]
                 dx[:, idx] += vec[:, 0]
@@ -837,16 +866,17 @@ def _quad_curved_c4_corner_pullback(X: np.ndarray, qd: np.ndarray) -> np.ndarray
 
 
 def _quad_curved_c2_geom_terms(
-    mesh, cell_indices: np.ndarray, geometry_map, X: np.ndarray
-) -> tuple[bool, np.ndarray | None, np.ndarray, np.ndarray, np.ndarray | None]:
+    mesh: Mesh, cell_indices: IntArray, geometry_map: GeometryMap | None, X: FloatArray
+) -> tuple[bool, BoolArray | None, FloatArray, FloatArray, FloatArray | None]:
     """Compute exact degree-5 transverse dF/dnu, degree-1 d^2F/dnu^2, and degree-4 corner pullback for curved quads."""
     n_c = X.shape[0]
     c2e = mesh.cell_to_edges[cell_indices]
-    curved_edge_mask = getattr(geometry_map, "curved_edge_mask", None)
+    curved_edge_mask = geometry_map.curved_edge_mask if isinstance(geometry_map, BernadouCurvedMap) else None
     has_curved = curved_edge_mask is not None and bool(np.any(curved_edge_mask[c2e]))
     if not has_curved:
         return False, None, np.zeros((4, n_c, 6, 2)), np.zeros((4, n_c, 2, 2)), None
 
+    assert isinstance(geometry_map, BernadouCurvedMap)
     qd = geometry_map._quad_delta[cell_indices]  # (N_c, 4, 2, 6)
     T_m2b_5 = _monomial_to_bernstein_1d(5)
     qd_b5 = np.einsum("csam,mk->cska", qd, T_m2b_5)
@@ -860,7 +890,7 @@ def _quad_curved_c2_geom_terms(
     E_1_5 = _bernstein_elev_matrix(1, 5)
     v0, v1, v2, v3 = X[:, 0], X[:, 1], X[:, 2], X[:, 3]
 
-    def _lin_to_b5(a0: np.ndarray, a1: np.ndarray) -> np.ndarray:
+    def _lin_to_b5(a0: FloatArray, a1: FloatArray) -> FloatArray:
         return np.einsum("cia,ik->cka", np.stack([a0, a1], axis=1), E_1_5)
 
     d_nu_b5 = np.stack(
@@ -886,8 +916,12 @@ def _quad_curved_c2_geom_terms(
 
 
 def _c2_quad_curved_M(
-    mesh, cell_indices: np.ndarray, geometry_map, with_edge_dofs: bool, with_interior_bubbles: bool
-) -> np.ndarray:
+    mesh: Mesh,
+    cell_indices: IntArray,
+    geometry_map: GeometryMap | None,
+    with_edge_dofs: bool,
+    with_interior_bubbles: bool,
+) -> FloatArray:
     """Build exact `(N_c, N_phys, 324)` Bernstein-Q17 transform matrix for CurvedC2Q60/72/KVQ9."""
     X = mesh.points[mesh.cells[cell_indices]]  # (N_c, 4, 2)
     n_c = X.shape[0]
@@ -896,10 +930,10 @@ def _c2_quad_curved_M(
     n_bnd_dofs = 72 if with_edge_dofs else 60
     n_phys = (n_bnd_dofs + 16) if with_interior_bubbles else n_bnd_dofs
 
-    curved_edge_mask = getattr(geometry_map, "curved_edge_mask", None)
+    curved_edge_mask = geometry_map.curved_edge_mask if isinstance(geometry_map, BernadouCurvedMap) else None
     qd = (
         geometry_map._quad_delta[cell_indices]
-        if (geometry_map is not None and hasattr(geometry_map, "_quad_delta"))
+        if (isinstance(geometry_map, BernadouCurvedMap) and hasattr(geometry_map, "_quad_delta"))
         else np.zeros((n_c, 4, 2, 6), dtype=np.float64)
     )
     T_m2b_5 = _monomial_to_bernstein_1d(5)
@@ -953,7 +987,7 @@ def _c2_quad_curved_M(
     d_nu_sides = []
     d_nu2_sides = []
 
-    def _lin_to_b5(a0: np.ndarray, a1: np.ndarray) -> np.ndarray:
+    def _lin_to_b5(a0: FloatArray, a1: FloatArray) -> FloatArray:
         return np.einsum("cia,ik->cka", np.stack([a0, a1], axis=1), E_1_5)
 
     # Side 0 (bot): dF/deta(xi, 0), d^2F/deta^2(xi, 0)
@@ -976,7 +1010,7 @@ def _c2_quad_curved_M(
         ("left", 3, 0, 3, 3, False, False),
     )
 
-    traces: dict[str, tuple[np.ndarray, np.ndarray, np.ndarray]] = {}
+    traces: dict[str, tuple[FloatArray, FloatArray, FloatArray]] = {}
     for side_name, s_idx, va, vb, le, same_dir, is_horiz in side_specs:
         is_cv = curved_edge_mask[c2e[:, le]] if curved_edge_mask is not None else np.zeros(n_c, dtype=bool)
         st_pos = np.where(~is_cv)[0]
@@ -1082,6 +1116,7 @@ def _c2_quad_curved_M(
             fpp_cv_b7 = np.einsum("cpm,mk->cpk", f_cv_b9, D9_2)  # (n_cv, n_bnd, 8)
 
             if with_edge_dofs:
+                assert geometry_map is not None
                 e_base = 60 + 3 * le
                 # Reference points along va -> vb at s = 0.5, 1/3, 2/3
                 va_ref = mesh.ref_cell.vertices[va]
@@ -1113,6 +1148,7 @@ def _c2_quad_curved_M(
             g_cv_bg = np.einsum("cpr,rm->cpm", g_d_cv, C_g)  # (n_cv, n_bnd, deg_g + 1)
 
             if with_edge_dofs:
+                assert geom_q.H_F is not None
                 gp_cv_bgm1 = np.einsum("cpm,mk->cpk", g_cv_bg, Dg1)  # (n_cv, n_bnd, deg_g)
                 s_tri = np.array([1.0 / 3.0, 2.0 / 3.0], dtype=np.float64)
                 b8_tri = _eval_1d_bernstein_d3(s_tri, 8, 0)[0]  # (2, 9)
@@ -1222,7 +1258,9 @@ class _BaseCurvedC2Quad(_BaseBilinearC2Quad):
     supported_curved_degrees = (5,)
     default_quad_order = 26
 
-    def transform_matrix(self, mesh, cell_indices: np.ndarray, geometry_map=None) -> np.ndarray:
+    def transform_matrix(
+        self, mesh: Mesh, cell_indices: IntArray, geometry_map: GeometryMap | None = None
+    ) -> FloatArray:
         validate_curved_geometry_map(self, geometry_map, mesh=mesh, cell_indices=cell_indices)
         return _c2_quad_curved_M(
             mesh,
@@ -1315,7 +1353,7 @@ _C2FVS_INTERIOR_REF_COORDS: tuple[tuple[float, float], ...] = (
 
 
 @lru_cache(maxsize=8)
-def _bernstein_tri_tables(deg: int) -> tuple[np.ndarray, np.ndarray]:
+def _bernstein_tri_tables(deg: int) -> tuple[IntArray, FloatArray]:
     """Return cached `(n_b, 3)` index array and `(n_b,)` trinomial multipliers for triangle Bernstein basis."""
     triples = [(i, deg - k - i, k) for k in range(deg + 1) for i in range(deg - k, -1, -1)]
     fact_d = math.factorial(deg)
@@ -1326,8 +1364,8 @@ def _bernstein_tri_tables(deg: int) -> tuple[np.ndarray, np.ndarray]:
 
 
 def _eval_septic_bernstein_subtri(
-    l0: np.ndarray, l1: np.ndarray, l2: np.ndarray, dl_dxi: np.ndarray, max_deriv: int
-) -> tuple[np.ndarray, np.ndarray | None, np.ndarray | None, np.ndarray | None]:
+    l0: FloatArray, l1: FloatArray, l2: FloatArray, dl_dxi: FloatArray, max_deriv: int
+) -> tuple[FloatArray, FloatArray | None, FloatArray | None, FloatArray | None]:
     """Evaluate all 36 degree-7 Bernstein polynomials and (xi, eta) derivatives up to order 3."""
     n_q = l0.shape[0]
     D = _C2FVS_DEG
@@ -1406,8 +1444,8 @@ def _eval_septic_bernstein_subtri(
 
 
 def _eval_septic_bernstein_pt_phys(
-    l0: float, l1: float, l2: float, dl_dx: np.ndarray, max_ord: int
-) -> tuple[np.ndarray, np.ndarray | None, np.ndarray | None, np.ndarray | None]:
+    l0: float, l1: float, l2: float, dl_dx: FloatArray, max_ord: int
+) -> tuple[FloatArray, FloatArray | None, FloatArray | None, FloatArray | None]:
     """Evaluate single-point degree-7 Bernstein values and physical (x, y) derivatives up to `max_ord`."""
     v, g, h, d3 = _eval_septic_bernstein_subtri(
         np.array([l0], dtype=np.float64),
@@ -1419,7 +1457,7 @@ def _eval_septic_bernstein_pt_phys(
     return (v[0], None if g is None else g[0], None if h is None else h[0], None if d3 is None else d3[0])
 
 
-def _c2fvs_quad_M(mesh, cell_indices: np.ndarray) -> np.ndarray:
+def _c2fvs_quad_M(mesh: Mesh, cell_indices: IntArray) -> FloatArray:
     """Build exact `(N_c, 65, 144)` Bernstein-Bezier transform matrix for Lai-Schumaker C2FVS septic macro-quad.
 
     Each strictly convex quadrilateral is split by its two diagonals intersecting at
@@ -1431,7 +1469,7 @@ def _c2fvs_quad_M(mesh, cell_indices: np.ndarray) -> np.ndarray:
     """
     cells = mesh.cells[cell_indices]
     X = mesh.points[cells]  # (N_c, 4, 2)
-    O, alpha_all, beta_all = quad_diagonal_intersections(mesh.points, cells)
+    diag_o, alpha_all, beta_all = quad_diagonal_intersections(mesh.points, cells)
     n_c = X.shape[0]
     c2e = mesh.cell_to_edges[cell_indices]  # (N_c, 4)
     n_glob_all = mesh.edge_normals[c2e]  # (N_c, 4, 2)
@@ -1442,7 +1480,7 @@ def _c2fvs_quad_M(mesh, cell_indices: np.ndarray) -> np.ndarray:
 
     for c in range(n_c):
         Vc = X[c]  # (4, 2)
-        Oc = O[c]  # (2,)
+        Oc = diag_o[c]  # (2,)
         alpha = float(alpha_all[c])
         beta = float(beta_all[c])
         d02 = Vc[2] - Vc[0]
@@ -1593,19 +1631,17 @@ class C2FVSQuad(FiniteElement):
         cell_dof_ref_coords=_C2FVS_INTERIOR_REF_COORDS,
     )
 
-    def tabulate(self, ref_pts: np.ndarray, max_deriv: int = 1, subcell_ids: np.ndarray | None = None) -> Tabulation:
-        ref_pts = np.asarray(ref_pts, dtype=np.float64)
-        sids = (
-            classify_quad_diag_subtriangles(ref_pts) if subcell_ids is None else np.asarray(subcell_ids, dtype=np.int64)
-        )
-        n_q = ref_pts.shape[0]
+    def tabulate(self, ref_pts: ArrayLike, max_deriv: int = 1, subcell_ids: IntArray | None = None) -> Tabulation:
+        pts = np.asarray(ref_pts, dtype=np.float64)
+        sids = classify_quad_diag_subtriangles(pts) if subcell_ids is None else np.asarray(subcell_ids, dtype=np.int64)
+        n_q = pts.shape[0]
         vals = np.zeros((n_q, 144), dtype=np.float64)
         grads = np.zeros((n_q, 144, 2), dtype=np.float64) if max_deriv >= 1 else None
         hess = np.zeros((n_q, 144, 2, 2), dtype=np.float64) if max_deriv >= 2 else None
         d3 = np.zeros((n_q, 144, 2, 2, 2), dtype=np.float64) if max_deriv >= 3 else None
 
-        xi = ref_pts[:, 0]
-        eta = ref_pts[:, 1]
+        xi = pts[:, 0]
+        eta = pts[:, 1]
         for m in range(4):
             mask = sids == m
             if not np.any(mask):
@@ -1633,12 +1669,20 @@ class C2FVSQuad(FiniteElement):
 
         return Tabulation(values=vals, grads=grads, hess=hess, d3=d3)
 
-    def transform_matrix(self, mesh, cell_indices: np.ndarray, geometry_map=None) -> np.ndarray:
+    def transform_matrix(
+        self, mesh: Mesh, cell_indices: IntArray, geometry_map: GeometryMap | None = None
+    ) -> FloatArray:
         validate_curved_geometry_map(self, geometry_map, mesh=mesh, cell_indices=cell_indices)
         return _c2fvs_quad_M(mesh, cell_indices)
 
     def pushforward(
-        self, tab: Tabulation, geom, mesh, cell_indices: np.ndarray, is_affine: bool = False, geometry_map=None
+        self,
+        tab: Tabulation,
+        geom: GeometryData,
+        mesh: Mesh,
+        cell_indices: IntArray,
+        is_affine: bool = False,
+        geometry_map: GeometryMap | None = None,
     ) -> PhysicalBasis:
         """Push forward C2FVS sub-triangle septics using exact per-subtriangle affine Jacobians (H_F = D3_F = 0)."""
         M = self.transform_matrix(mesh, cell_indices)  # (N_c, 65, 144)
@@ -1685,8 +1729,8 @@ class C2FVSQuad(FiniteElement):
 
 
 @lru_cache(maxsize=16)
-def _de_casteljau_half_split(deg: int) -> np.ndarray:
-    """Return `(2, deg+1, deg+1)` exact de Casteljau matrices splitting degree-`deg` Bernstein on [0,1] into [0,1/2] and [1/2,1]."""
+def _de_casteljau_half_split(deg: int) -> FloatArray:
+    """Return `(2, deg+1, deg+1)` de Casteljau matrices splitting degree-`deg` Bernstein on [0, 1] at 1/2."""
     n = deg + 1
     S = np.zeros((2, n, n), dtype=np.float64)
     # Using exact mpmath for machine-precision binomial splits:
@@ -1708,7 +1752,7 @@ def _de_casteljau_half_split(deg: int) -> np.ndarray:
 @lru_cache(maxsize=8)
 def _spline_2seg_hermite_bernstein(
     p: int, r: int, n_left: int, n_right: int, interior_pts: tuple[tuple[int, int], ...] = ()
-) -> np.ndarray:
+) -> FloatArray:
     """Return exact `(n_dofs, 2, p+1)` 2-segment Bernstein coeffs of S_p^r([0, 1/2, 1]) Hermite+interior basis.
 
     Segment 0 covers t in [0, 1/2] with u = 2*t; segment 1 covers t in [1/2, 1] with u = 2*t - 1.
@@ -1772,7 +1816,7 @@ def _kvq7_interior_ref_coords() -> tuple[tuple[float, float], ...]:
 
 
 @lru_cache(maxsize=4)
-def _kvq7_1d_nodal_bubbles(target_deg: int) -> np.ndarray:
+def _kvq7_1d_nodal_bubbles(target_deg: int) -> FloatArray:
     """Return `(7, 2, target_deg+1)` 1D nodal C2-vanishing bubbles in S_7^2([0, 1/2, 1]) elevated to `target_deg`."""
     # Exact 7 bubbles in S_7^2([0, 1/2, 1]) vanishing to order 2 at t=0 and t=1,
     # nodalized at t = 1/8, 2/8, ..., 7/8 (cond = 14.0).
@@ -1819,8 +1863,8 @@ def _kvq7_1d_nodal_bubbles(target_deg: int) -> np.ndarray:
 
 
 def _coons_gordon_c2_corner_matrix_2seg(
-    f_bot: np.ndarray, g_bot: np.ndarray, h_bot: np.ndarray, f_top: np.ndarray, g_top: np.ndarray, h_top: np.ndarray
-) -> np.ndarray:
+    f_bot: FloatArray, g_bot: FloatArray, h_bot: FloatArray, f_top: FloatArray, g_top: FloatArray, h_top: FloatArray
+) -> FloatArray:
     """Extract `(N_c, N_phys, 6, 6)` corner tensor `[d_xi^a d_eta^b u_hat]` from 2-segment Bernstein edge traces."""
     _, n_c, n_phys, n1d = f_bot.shape
     d = n1d - 1
@@ -1839,7 +1883,7 @@ def _coons_gordon_c2_corner_matrix_2seg(
     return C
 
 
-def _kvq7_nodalize_2x2_bubbles(W_sub: np.ndarray, ref_deg: int) -> np.ndarray:
+def _kvq7_nodalize_2x2_bubbles(W_sub: FloatArray, ref_deg: int) -> FloatArray:
     """Attach the 49 nodalized 2x2 C2 interior bubbles to boundary Coons-Gordon tensor `W_sub`."""
     n_c, _, n_bnd, n1d, _ = W_sub.shape
     n_phys = n_bnd + 49
@@ -1872,7 +1916,7 @@ def _kvq7_nodalize_2x2_bubbles(W_sub: np.ndarray, ref_deg: int) -> np.ndarray:
     return W_full.transpose(0, 2, 1, 3, 4).reshape(n_c, n_phys, 4 * n1d * n1d)
 
 
-def _kvq7_bilinear_M(mesh, cell_indices: np.ndarray) -> np.ndarray:
+def _kvq7_bilinear_M(mesh: Mesh, cell_indices: IntArray) -> FloatArray:
     """Build exact `(N_c, 133, 256)` 2x2 piecewise-Bernstein Q7 transform matrix for KaplVitrihQ7 (`KVQ7`)."""
     X = mesh.points[mesh.cells[cell_indices]]  # (N_c, 4, 2)
     n_c = X.shape[0]
@@ -1906,7 +1950,7 @@ def _kvq7_bilinear_M(mesh, cell_indices: np.ndarray) -> np.ndarray:
         ("left", 0, 3, 3, False, v1 - v0, v2 - v3),
     )
 
-    traces: dict[str, tuple[np.ndarray, np.ndarray, np.ndarray]] = {}
+    traces: dict[str, tuple[FloatArray, FloatArray, FloatArray]] = {}
     for side_name, va, vb, le, same_dir, d_nu_0, d_nu_1 in side_specs:
         edge_vec = X[:, vb] - X[:, va]
         L_e = np.linalg.norm(edge_vec, axis=-1)
@@ -2006,7 +2050,7 @@ def _kvq7_bilinear_M(mesh, cell_indices: np.ndarray) -> np.ndarray:
     return _kvq7_nodalize_2x2_bubbles(W_sub, ref_deg=7)
 
 
-def _kvq7_curved_M(mesh, cell_indices: np.ndarray, geometry_map=None) -> np.ndarray:
+def _kvq7_curved_M(mesh: Mesh, cell_indices: IntArray, geometry_map: GeometryMap | None = None) -> FloatArray:
     """Build exact `(N_c, 133, 1024)` 2x2 piecewise-Bernstein Q15 transform matrix for CurvedKVQ7."""
     X = mesh.points[mesh.cells[cell_indices]]
     n_c = X.shape[0]
@@ -2021,7 +2065,7 @@ def _kvq7_curved_M(mesh, cell_indices: np.ndarray, geometry_map=None) -> np.ndar
         E_7_15 = _bernstein_elev_matrix(7, 15)
         return np.einsum("cpsij,im,jn->cpsmn", M_q7, E_7_15, E_7_15, optimize=True).reshape(n_c, 133, 4 * 256)
 
-    assert curved_edge_mask is not None and V_ref_v is not None
+    assert geometry_map is not None and curved_edge_mask is not None and V_ref_v is not None
 
     C_f = _spline_2seg_hermite_bernstein(7, 4, 5, 5, ((1, 2),))  # (11, 2, 8)
     C_g = _spline_2seg_hermite_bernstein(6, 3, 4, 4, ((1, 4), (3, 4)))  # (10, 2, 7)
@@ -2060,7 +2104,7 @@ def _kvq7_curved_M(mesh, cell_indices: np.ndarray, geometry_map=None) -> np.ndar
         ("left", 3, 0, 3, 3, False, False),
     )
 
-    traces: dict[str, tuple[np.ndarray, np.ndarray, np.ndarray]] = {}
+    traces: dict[str, tuple[FloatArray, FloatArray, FloatArray]] = {}
     for side_name, s_idx, va, vb, le, same_dir, is_horiz in side_specs:
         is_cv = curved_edge_mask[c2e[:, le]]
         st_pos = np.where(~is_cv)[0]
@@ -2205,6 +2249,7 @@ def _kvq7_curved_M(mesh, cell_indices: np.ndarray, geometry_map=None) -> np.ndar
             gp_cv_seg = 2.0 * np.einsum("scpm,mk->scpk", g_cv_seg, D6)  # deg 5
 
             # 2. Lift d2n_1/4 (q_idx=0), d2n_1/2 (q_idx=1), d2n_3/4 (q_idx=2)
+            assert geom_q.H_F is not None
             for q_idx, seg_q, b6_w, b5_w, h_slot, slot_local in (
                 (0, 0, b6_half, b5_half, 6, 0 if same_dir else 5),
                 (1, 0, b6_one, b5_one, 7, 3),
@@ -2293,7 +2338,7 @@ class _BaseMacroBsplineC2Quad(FiniteElement):
     degree = 7
     max_supported_deriv = 3
     continuity_order = 2
-    supported_curved_degrees = ()
+    supported_curved_degrees: tuple[int, ...] | None = ()
     is_macro = True
     macro_mode = "quad_grid_2"
     n_segs: int = 2
@@ -2307,7 +2352,7 @@ class _BaseMacroBsplineC2Quad(FiniteElement):
         cell_dof_ref_coords=_kvq7_interior_ref_coords(),
     )
 
-    def tabulate(self, ref_pts: np.ndarray, max_deriv: int = 1, subcell_ids: np.ndarray | None = None) -> Tabulation:
+    def tabulate(self, ref_pts: ArrayLike, max_deriv: int = 1, subcell_ids: IntArray | None = None) -> Tabulation:
         pts = np.asarray(ref_pts, dtype=np.float64)
         n_segs = self.n_segs
         if subcell_ids is None:
@@ -2353,7 +2398,13 @@ class _BaseMacroBsplineC2Quad(FiniteElement):
         return Tabulation(values=vals, grads=grads, hess=hess, d3=d3)
 
     def pushforward(
-        self, tab: Tabulation, geom, mesh, cell_indices: np.ndarray, is_affine: bool = False, geometry_map=None
+        self,
+        tab: Tabulation,
+        geom: GeometryData,
+        mesh: Mesh,
+        cell_indices: IntArray,
+        is_affine: bool = False,
+        geometry_map: GeometryMap | None = None,
     ) -> PhysicalBasis:
         M = self.transform_matrix(mesh, cell_indices, geometry_map=geometry_map)
         g_use = (
@@ -2373,7 +2424,9 @@ class KaplVitrihQ7(_BaseMacroBsplineC2Quad):
     ref_deg = 7
     default_quad_order = 14
 
-    def transform_matrix(self, mesh, cell_indices: np.ndarray, geometry_map=None) -> np.ndarray:
+    def transform_matrix(
+        self, mesh: Mesh, cell_indices: IntArray, geometry_map: GeometryMap | None = None
+    ) -> FloatArray:
         validate_curved_geometry_map(self, geometry_map, mesh=mesh, cell_indices=cell_indices)
         return _kvq7_bilinear_M(mesh, cell_indices)
 
@@ -2389,6 +2442,8 @@ class CurvedKaplVitrihQ7(_BaseMacroBsplineC2Quad):
     ref_deg = 15
     default_quad_order = 20
 
-    def transform_matrix(self, mesh, cell_indices: np.ndarray, geometry_map=None) -> np.ndarray:
+    def transform_matrix(
+        self, mesh: Mesh, cell_indices: IntArray, geometry_map: GeometryMap | None = None
+    ) -> FloatArray:
         validate_curved_geometry_map(self, geometry_map, mesh=mesh, cell_indices=cell_indices)
         return _kvq7_curved_M(mesh, cell_indices, geometry_map=geometry_map)

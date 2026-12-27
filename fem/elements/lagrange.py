@@ -4,12 +4,25 @@ from __future__ import annotations
 
 import math
 from functools import lru_cache
+from typing import TYPE_CHECKING, Any, cast, overload
 
 import mpmath as mp
 import numpy as np
 
-from fem.elements.base import DofLayout, FiniteElement, Tabulation, monomial_exponents_2d, monomial_exponents_3d
+from fem.elements.base import (
+    DofLayout,
+    FiniteElement,
+    PhysicalBasis,
+    Tabulation,
+    monomial_exponents_2d,
+    monomial_exponents_3d,
+)
 from fem.reference.cells import REFERENCE_QUAD, REFERENCE_TETRAHEDRON, REFERENCE_TRIANGLE
+
+if TYPE_CHECKING:
+    from fem.mesh.mesh import Mesh
+    from fem.transforms.geometry import GeometryData, GeometryMap
+    from fem.typing import ArrayLike, FloatArray, IntArray
 
 # ---------------------------------------------------------------------------
 # Canonical equispaced lattice nodes & orientation flip permutations
@@ -119,28 +132,28 @@ def lagrange_tetra_lattice(degree: int) -> tuple[tuple[int, int, int, int], ...]
 
 
 @lru_cache(maxsize=64)
-def lagrange_reference_nodes(cell_type: str, degree: int) -> np.ndarray:
+def lagrange_reference_nodes(cell_type: str, degree: int) -> FloatArray:
     """Return canonical reference node coordinates `(N_nodes, dim)` for `(cell_type, degree)`."""
     if cell_type == "triangle":
         if degree == 0:
             return np.array([[1.0 / 3.0, 1.0 / 3.0]], dtype=np.float64)
-        lat = lagrange_triangle_lattice(degree)
-        return np.array([[i1 / degree, i2 / degree] for _, i1, i2 in lat], dtype=np.float64)
+        lat_tri = lagrange_triangle_lattice(degree)
+        return np.array([[i1 / degree, i2 / degree] for _, i1, i2 in lat_tri], dtype=np.float64)
     if cell_type == "quad":
         if degree == 0:
             return np.array([[0.5, 0.5]], dtype=np.float64)
-        lat = lagrange_quad_lattice(degree)
-        return np.array([[i / degree, j / degree] for i, j in lat], dtype=np.float64)
+        lat_quad = lagrange_quad_lattice(degree)
+        return np.array([[i / degree, j / degree] for i, j in lat_quad], dtype=np.float64)
     if cell_type == "tetra":
         if degree == 0:
             return np.array([[0.25, 0.25, 0.25]], dtype=np.float64)
-        lat = lagrange_tetra_lattice(degree)
-        return np.array([[i1 / degree, i2 / degree, i3 / degree] for _, i1, i2, i3 in lat], dtype=np.float64)
+        lat_tet = lagrange_tetra_lattice(degree)
+        return np.array([[i1 / degree, i2 / degree, i3 / degree] for _, i1, i2, i3 in lat_tet], dtype=np.float64)
     raise ValueError(f"Unsupported cell_type '{cell_type}' for Lagrange nodes.")
 
 
 @lru_cache(maxsize=64)
-def lagrange_orientation_flip_perm(cell_type: str, degree: int) -> np.ndarray:
+def lagrange_orientation_flip_perm(cell_type: str, degree: int) -> IntArray:
     """Return exact node permutation corresponding to positive-orientation flip on `(cell_type, degree)`.
 
     - ``triangle``: swaps v1 <-> v2, i.e. ``(i0, i1, i2) -> (i0, i2, i1)``
@@ -150,17 +163,17 @@ def lagrange_orientation_flip_perm(cell_type: str, degree: int) -> np.ndarray:
     if degree < 1:
         return np.array([0], dtype=np.int64)
     if cell_type == "triangle":
-        lat = lagrange_triangle_lattice(degree)
-        idx = {node: pos for pos, node in enumerate(lat)}
-        return np.array([idx[(i0, i2, i1)] for i0, i1, i2 in lat], dtype=np.int64)
+        lat_tri = lagrange_triangle_lattice(degree)
+        idx_tri = {node: pos for pos, node in enumerate(lat_tri)}
+        return np.array([idx_tri[(i0, i2, i1)] for i0, i1, i2 in lat_tri], dtype=np.int64)
     if cell_type == "quad":
-        lat = lagrange_quad_lattice(degree)
-        idx = {node: pos for pos, node in enumerate(lat)}
-        return np.array([idx[(j, i)] for i, j in lat], dtype=np.int64)
+        lat_quad = lagrange_quad_lattice(degree)
+        idx_quad = {node: pos for pos, node in enumerate(lat_quad)}
+        return np.array([idx_quad[(j, i)] for i, j in lat_quad], dtype=np.int64)
     if cell_type == "tetra":
-        lat = lagrange_tetra_lattice(degree)
-        idx = {node: pos for pos, node in enumerate(lat)}
-        return np.array([idx[(i0, i1, i3, i2)] for i0, i1, i2, i3 in lat], dtype=np.int64)
+        lat_tet = lagrange_tetra_lattice(degree)
+        idx_tet = {node: pos for pos, node in enumerate(lat_tet)}
+        return np.array([idx_tet[(i0, i1, i3, i2)] for i0, i1, i2, i3 in lat_tet], dtype=np.int64)
     raise ValueError(f"Unsupported cell_type '{cell_type}'.")
 
 
@@ -176,7 +189,7 @@ def lagrange_tri_face_lattice(degree: int) -> tuple[tuple[int, int, int], ...]:
 # ---------------------------------------------------------------------------
 
 
-def _eval_falling_factorial_table(p: int, z: np.ndarray, max_deriv: int) -> np.ndarray:
+def _eval_falling_factorial_table(p: int, z: FloatArray, max_deriv: int) -> FloatArray:
     """Evaluate `R_m^{(d)}(z)` for `m = 0..p`, `d = 0..max_deriv`, shape `(p + 1, max_deriv + 1, N_q)`.
 
     Here `R_m(z) = (1 / m!) * prod_{r=0}^{m-1} (z - r)`.
@@ -212,7 +225,7 @@ def _eval_falling_factorial_table(p: int, z: np.ndarray, max_deriv: int) -> np.n
     return out
 
 
-def _eval_1d_equispaced_lagrange(p: int, x: np.ndarray, max_deriv: int) -> np.ndarray:
+def _eval_1d_equispaced_lagrange(p: int, x: FloatArray, max_deriv: int) -> FloatArray:
     """Evaluate 1D equispaced Lagrange basis `L_k^{(d)}(x)` on `[0, 1]` for `k = 0..p`, `d = 0..max_deriv`.
 
     Returns shape `(p + 1, max_deriv + 1, N_q)`.
@@ -270,7 +283,7 @@ def _mp_poly_mul_1d(a: list[mp.mpf], b: list[mp.mpf]) -> list[mp.mpf]:
 
 
 @lru_cache(maxsize=32)
-def _mp_1d_lagrange_monomials(p: int) -> np.ndarray:
+def _mp_1d_lagrange_monomials(p: int) -> FloatArray:
     """Return `(p + 1, p + 1)` float64 monomial coefficients of 1D equispaced Lagrange basis on `[0, 1]`."""
     if p == 0:
         return np.ones((1, 1), dtype=np.float64)
@@ -290,7 +303,7 @@ def _mp_1d_lagrange_monomials(p: int) -> np.ndarray:
 
 
 @lru_cache(maxsize=32)
-def _lagrange_triangle_monomial_coeffs(p: int) -> tuple[list[tuple[int, int]], np.ndarray]:
+def _lagrange_triangle_monomial_coeffs(p: int) -> tuple[list[tuple[int, int]], FloatArray]:
     """Return `(exps, C)` monomial expansion of `LagrangeTriangle(p)` in 50-digit mpmath arithmetic."""
     exps = monomial_exponents_2d(p)
     if p == 0:
@@ -346,7 +359,7 @@ def _lagrange_triangle_monomial_coeffs(p: int) -> tuple[list[tuple[int, int]], n
 
 
 @lru_cache(maxsize=32)
-def _lagrange_quad_monomial_coeffs(p: int) -> tuple[list[tuple[int, int]], np.ndarray]:
+def _lagrange_quad_monomial_coeffs(p: int) -> tuple[list[tuple[int, int]], FloatArray]:
     """Return `(exps, C)` tensor-product monomial expansion of `LagrangeQuad(p)`."""
     exps = [(a, b) for a in range(p + 1) for b in range(p + 1)]
     if p == 0:
@@ -360,7 +373,7 @@ def _lagrange_quad_monomial_coeffs(p: int) -> tuple[list[tuple[int, int]], np.nd
 
 
 @lru_cache(maxsize=32)
-def _lagrange_tetra_monomial_coeffs(p: int) -> tuple[list[tuple[int, int, int]], np.ndarray]:
+def _lagrange_tetra_monomial_coeffs(p: int) -> tuple[list[tuple[int, int, int]], FloatArray]:
     """Return `(exps, C)` monomial expansion of `LagrangeTetra(p)` in 50-digit mpmath arithmetic."""
     exps = monomial_exponents_3d(p)
     if p == 0:
@@ -480,10 +493,10 @@ class LagrangeTriangle(FiniteElement):
                 else None,
             )
 
-    def _ensure_coeffs(self) -> tuple[list[tuple[int, int]], np.ndarray]:
+    def _ensure_coeffs(self) -> tuple[list[tuple[int, int]], FloatArray]:
         return _lagrange_triangle_monomial_coeffs(self.degree)
 
-    def tabulate(self, ref_pts: np.ndarray, max_deriv: int = 1, subcell_ids: np.ndarray | None = None) -> Tabulation:
+    def tabulate(self, ref_pts: ArrayLike, max_deriv: int = 1, subcell_ids: IntArray | None = None) -> Tabulation:
         pts = np.asarray(ref_pts, dtype=np.float64)
         n_q = pts.shape[0]
         p = self.degree
@@ -551,7 +564,7 @@ class LagrangeTriangle(FiniteElement):
 
 
 class LagrangeQuad(FiniteElement):
-    """Unified arbitrary-degree tensor-product Lagrange element on `[0, 1]^2`: `Q{n}` (n >= 1) and `DG_Q{n}` (n >= 0)."""
+    """Unified arbitrary-degree tensor-product Lagrange element on `[0, 1]^2` (`Q{n}` and `DG_Q{n}`)."""
 
     reference_cell = REFERENCE_QUAD
 
@@ -585,10 +598,10 @@ class LagrangeQuad(FiniteElement):
                 else None,
             )
 
-    def _ensure_coeffs(self) -> tuple[list[tuple[int, int]], np.ndarray]:
+    def _ensure_coeffs(self) -> tuple[list[tuple[int, int]], FloatArray]:
         return _lagrange_quad_monomial_coeffs(self.degree)
 
-    def tabulate(self, ref_pts: np.ndarray, max_deriv: int = 1, subcell_ids: np.ndarray | None = None) -> Tabulation:
+    def tabulate(self, ref_pts: ArrayLike, max_deriv: int = 1, subcell_ids: IntArray | None = None) -> Tabulation:
         pts = np.asarray(ref_pts, dtype=np.float64)
         n_q = pts.shape[0]
         p = self.degree
@@ -632,7 +645,15 @@ class LagrangeQuad(FiniteElement):
 
         return Tabulation(values=values, grads=grads, hess=hess, d3=d3)
 
-    def pushforward(self, tab, geom, mesh, cell_indices, is_affine=False, geometry_map=None):
+    def pushforward(
+        self,
+        tab: Tabulation,
+        geom: GeometryData,
+        mesh: Mesh,
+        cell_indices: IntArray,
+        is_affine: bool = False,
+        geometry_map: GeometryMap | None = None,
+    ) -> PhysicalBasis:
         return super().pushforward(tab, geom, mesh, cell_indices, is_affine=False, geometry_map=geometry_map)
 
 
@@ -676,10 +697,10 @@ class LagrangeTetra(FiniteElement):
                 ),
             )
 
-    def _ensure_coeffs(self) -> tuple[list[tuple[int, int, int]], np.ndarray]:
+    def _ensure_coeffs(self) -> tuple[list[tuple[int, int, int]], FloatArray]:
         return _lagrange_tetra_monomial_coeffs(self.degree)
 
-    def tabulate(self, ref_pts: np.ndarray, max_deriv: int = 1, subcell_ids: np.ndarray | None = None) -> Tabulation:
+    def tabulate(self, ref_pts: ArrayLike, max_deriv: int = 1, subcell_ids: IntArray | None = None) -> Tabulation:
         pts = np.asarray(ref_pts, dtype=np.float64)
         n_q = pts.shape[0]
         p = self.degree
@@ -715,7 +736,7 @@ class LagrangeTetra(FiniteElement):
         C = [R2[i2, d, :].T for d in range(max_deriv + 1)]
         D = [R3[i3, d, :].T for d in range(max_deriv + 1)]
 
-        def _deriv3(a: int, b: int, c: int) -> np.ndarray:
+        def _deriv3(a: int, b: int, c: int) -> FloatArray:
             acc = np.zeros((n_q, len(lat)), dtype=np.float64)
             for r in range(a + 1):
                 ca = math.comb(a, r)
@@ -773,10 +794,45 @@ class LagrangeTetra(FiniteElement):
 # ---------------------------------------------------------------------------
 
 
-def _make_lagrange_subclass(cls_name: str, base_cls: type[FiniteElement], degree: int, discontinuous: bool):
+if TYPE_CHECKING:
+
+    class _FixedLagrangeTriangle(LagrangeTriangle):
+        def __init__(self) -> None: ...
+
+    class _FixedLagrangeQuad(LagrangeQuad):
+        def __init__(self) -> None: ...
+
+    class _FixedLagrangeTetra(LagrangeTetra):
+        def __init__(self) -> None: ...
+
+
+@overload
+def _make_lagrange_subclass(
+    cls_name: str, base_cls: type[LagrangeTriangle], degree: int, discontinuous: bool
+) -> type[_FixedLagrangeTriangle]: ...
+
+
+@overload
+def _make_lagrange_subclass(
+    cls_name: str, base_cls: type[LagrangeQuad], degree: int, discontinuous: bool
+) -> type[_FixedLagrangeQuad]: ...
+
+
+@overload
+def _make_lagrange_subclass(
+    cls_name: str, base_cls: type[LagrangeTetra], degree: int, discontinuous: bool
+) -> type[_FixedLagrangeTetra]: ...
+
+
+def _make_lagrange_subclass(
+    cls_name: str,
+    base_cls: type[LagrangeTriangle] | type[LagrangeQuad] | type[LagrangeTetra],
+    degree: int,
+    discontinuous: bool,
+) -> type[FiniteElement]:
     proto = base_cls(degree, discontinuous=discontinuous)
 
-    def _init(self) -> None:
+    def _init(self: Any) -> None:
         base_cls.__init__(self, degree, discontinuous=discontinuous)
 
     ns = {
@@ -790,7 +846,7 @@ def _make_lagrange_subclass(cls_name: str, base_cls: type[FiniteElement], degree
         "continuity_order": proto.continuity_order,
         "dof_layout": proto.dof_layout,
     }
-    return type(cls_name, (base_cls,), ns)
+    return cast("type[FiniteElement]", type(cls_name, (base_cls,), ns))
 
 
 DiscontinuousLagrangeP0 = _make_lagrange_subclass("DiscontinuousLagrangeP0", LagrangeTriangle, 0, True)

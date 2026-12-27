@@ -2,22 +2,30 @@
 
 from __future__ import annotations
 
-from typing import Sequence
+from collections.abc import Sequence
+from typing import TYPE_CHECKING
 
 import numpy as np
-from scipy.sparse import csc_matrix, diags
+from scipy.sparse import diags
 from scipy.sparse.csgraph import connected_components
 
 from fem.assembly import assemble_matrix, assemble_vector
-from fem.bc.conditions import CompositeBC
-from fem.forms.bilinear import BilinearForm, MassForm
-from fem.forms.linear import LinearForm, ScalarOrFn, SourceLinearForm, eval_scalar_field
+from fem.bc.conditions import BoundaryCondition, CompositeBC
+from fem.forms.bilinear import MassForm
+from fem.forms.linear import LinearForm, SourceLinearForm, eval_scalar_field
 from fem.solvers.linear import solve_linear
+
+if TYPE_CHECKING:
+    from scipy.sparse import csc_matrix
+
+    from fem.forms.bilinear import BilinearForm
+    from fem.space.function_space import FunctionSpace
+    from fem.typing import BCSpec, FloatArray, PreconditionerKind, RefineStepsSpec, ScalarOrFn, SolverBackend
 
 _VALID_LUMPING_ELEMENTS = frozenset({"P1", "Q1", "P1_3D", "CR", "DG_P0", "DG_Q0"})
 
 
-def lump_mass_matrix(M: csc_matrix, space=None) -> csc_matrix:
+def lump_mass_matrix(M: csc_matrix, space: FunctionSpace | None = None) -> csc_matrix:
     """Compute row-sum lumped diagonal mass matrix, validating element compatibility and strict positivity."""
     if space is not None:
         el = space.element
@@ -64,18 +72,23 @@ def lump_mass_matrix(M: csc_matrix, space=None) -> csc_matrix:
     return diags(diag, format="csc")
 
 
-def _extract_essential_bc(space, bc) -> CompositeBC | None:
+def _extract_essential_bc(space: FunctionSpace, bc: BCSpec) -> CompositeBC | None:
     """Extract only essential (strong, periodic, saddle) constraints from `bc`, dropping weak flux terms."""
     if bc is None:
         return None
-    if isinstance(bc, (list, tuple)):
+    if isinstance(bc, Sequence):
         if len(bc) == 0:
             return None
         comp = CompositeBC(space, bc)
     elif isinstance(bc, CompositeBC):
         comp = bc
-    else:
+    elif isinstance(bc, BoundaryCondition):
         comp = CompositeBC(space, [bc])
+    else:
+        raise TypeError(
+            "project_l2 `bc` must be None, a BoundaryCondition, or a sequence of BoundaryConditions "
+            f"(bind time-dependent BC factories before projecting); got {type(bc).__name__}."
+        )
 
     if not comp.strong_bcs and not comp.periodic_bcs and not comp.saddle_bcs:
         return None
@@ -87,7 +100,7 @@ def _weight_scalar_field(fn: ScalarOrFn, coeff: ScalarOrFn) -> ScalarOrFn:
     """Multiply a scalar/callable field `fn` by `MassForm` weight `coeff`."""
     if callable(coeff):
 
-        def _weighted_fn(*coords):
+        def _weighted_fn(*coords: FloatArray) -> FloatArray:
             pts = np.stack([np.asarray(c, dtype=np.float64) for c in coords], axis=-1)
             return eval_scalar_field(coeff, pts) * eval_scalar_field(fn, pts)
 
@@ -101,17 +114,17 @@ def _weight_scalar_field(fn: ScalarOrFn, coeff: ScalarOrFn) -> ScalarOrFn:
 
 
 def project_l2(
-    space,
-    fn: ScalarOrFn | LinearForm | Sequence[LinearForm] | np.ndarray,
+    space: FunctionSpace,
+    fn: ScalarOrFn | LinearForm | Sequence[LinearForm] | FloatArray,
     *,
     mass_form: BilinearForm | None = None,
-    bc=None,
+    bc: BCSpec = None,
     quad_order: int | None = None,
     mass_lumping: bool = False,
-    backend: str = "auto",
-    preconditioner: str | None = "auto",
-    refine_steps: int | str = "auto",
-) -> np.ndarray:
+    backend: SolverBackend | str = "auto",
+    preconditioner: PreconditionerKind | str | None = "auto",
+    refine_steps: RefineStepsSpec = "auto",
+) -> FloatArray:
     """Project a scalar, spatial callable `fn(x, y[, z])`, `LinearForm` (e.g. `SourceLinearForm` or
     `PointSourceLinearForm` Dirac pulse), or DOF vector onto `space`.
 
@@ -133,7 +146,7 @@ def project_l2(
         M = lump_mass_matrix(M, space=space)
 
     coeff = getattr(m_form, "coeff", 1.0)
-    if isinstance(fn, LinearForm) or isinstance(fn, (list, tuple)):
+    if isinstance(fn, (LinearForm, Sequence)):
         forms = [fn] if isinstance(fn, LinearForm) else list(fn)
         b = np.zeros(space.n_dofs, dtype=np.float64)
         for lf in forms:

@@ -14,8 +14,9 @@ reusable preconditioned sparse factorizations.
 from __future__ import annotations
 
 import copy
+from collections.abc import Sequence
 from dataclasses import dataclass
-from typing import Callable, Sequence
+from typing import TYPE_CHECKING, Any, TypeVar
 
 import numpy as np
 from scipy.sparse import bmat, csc_matrix, diags, vstack
@@ -23,16 +24,9 @@ from scipy.sparse.linalg import eigsh
 
 from fem.assembly import assemble_matrix, assemble_vector
 from fem.bc.conditions import AbsorbingBC, BoundaryCondition, CompositeBC
-from fem.forms.bilinear import (
-    AdvectionDiffusionForm,
-    BiharmonicForm,
-    BilinearForm,
-    CoeffOrTensor,
-    MassForm,
-    PoissonForm,
-)
+from fem.forms.bilinear import AdvectionDiffusionForm, BiharmonicForm, MassForm, PoissonForm
 from fem.forms.dg import DGPoissonRDGP0Form, DGPoissonSIPGForm
-from fem.forms.linear import LinearForm, ScalarOrFn, SourceLinearForm, eval_scalar_field
+from fem.forms.linear import LinearForm, SourceLinearForm, eval_scalar_field
 from fem.forms.ultra_weak import (
     UltraWeakPoissonForm,
     _assemble_boundary_normal_deriv_load,
@@ -59,6 +53,27 @@ from fem.time.parabolic import (
 )
 from fem.time.projection import _extract_essential_bc, lump_mass_matrix, project_l2
 from fem.time.result import TimeDependentResult, bind_space_time_field, classify_time_callable
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
+
+    from fem.forms.bilinear import BilinearForm
+    from fem.space.function_space import FunctionSpace
+    from fem.typing import (
+        BCSpec,
+        CoeffOrTensor,
+        FloatArray,
+        HyperbolicMethod,
+        InitialProjectionKind,
+        IntArray,
+        PreconditionerKind,
+        RefineStepsSpec,
+        ScalarOrFn,
+        SolverBackend,
+        SpacePair,
+        TestNormKind,
+        TimeSourceSpec,
+    )
 
 _HYPERBOLIC_METHOD_ALIASES: dict[str, str] = {
     "newmark": "newmark",
@@ -93,7 +108,7 @@ class _AlphaParams:
 
 
 def _normalize_hyperbolic_method(
-    method: str,
+    method: HyperbolicMethod | str,
     *,
     beta: float | None = None,
     gamma: float | None = None,
@@ -157,7 +172,7 @@ def _pair_key(c_c: float, c_a: float) -> tuple[float, float]:
     return (_alpha_key(c_c), _alpha_key(c_a))
 
 
-def _bc_hyperbolic_time_flags(bc_spec, dim: int) -> tuple[bool, bool]:
+def _bc_hyperbolic_time_flags(bc_spec: BCSpec, dim: int) -> tuple[bool, bool]:
     """Inspect BC spec for time-varying values or matrices, including `AbsorbingBC`."""
     has_val, has_mat = _bc_time_flags(bc_spec, dim)
     if bc_spec is None or callable(bc_spec):
@@ -165,7 +180,7 @@ def _bc_hyperbolic_time_flags(bc_spec, dim: int) -> tuple[bool, bool]:
 
     items = list(bc_spec) if isinstance(bc_spec, (list, tuple)) else [bc_spec]
 
-    def _inspect_abs(obj) -> None:
+    def _inspect_abs(obj: object) -> None:
         nonlocal has_val, has_mat
         if isinstance(obj, CompositeBC):
             for sub in obj.damping_bcs:
@@ -183,31 +198,38 @@ def _bc_hyperbolic_time_flags(bc_spec, dim: int) -> tuple[bool, bool]:
     return has_val, has_mat
 
 
+_BC_T = TypeVar("_BC_T", bound=BoundaryCondition)
+
+
 def _bind_hyperbolic_bc_instance(
-    obj: BoundaryCondition, t: float, dim: int, kappa, absorbing_coeff
-) -> BoundaryCondition:
+    obj: _BC_T, t: float, dim: int, kappa: CoeffOrTensor | None, absorbing_coeff: ScalarOrFn | None
+) -> _BC_T:
     """Bind time `t` and propagate `kappa` (Nitsche/Penalty) and `absorbing_coeff` (AbsorbingBC)."""
     if isinstance(obj, CompositeBC):
-        c = copy.copy(obj)
-        c.weak_bcs = [_bind_hyperbolic_bc_instance(w, t, dim, kappa, absorbing_coeff) for w in c.weak_bcs]
-        c.damping_bcs = [_bind_hyperbolic_bc_instance(d, t, dim, kappa, absorbing_coeff) for d in c.damping_bcs]
-        c.strong_bcs = [_bind_hyperbolic_bc_instance(s, t, dim, kappa, absorbing_coeff) for s in c.strong_bcs]
-        c.saddle_bcs = [_bind_hyperbolic_bc_instance(s, t, dim, kappa, absorbing_coeff) for s in c.saddle_bcs]
-        c.periodic_bcs = list(c.periodic_bcs)
-        return c
+        c_comp = copy.copy(obj)
+        c_comp.weak_bcs = [_bind_hyperbolic_bc_instance(w, t, dim, kappa, absorbing_coeff) for w in c_comp.weak_bcs]
+        c_comp.damping_bcs = [
+            _bind_hyperbolic_bc_instance(d, t, dim, kappa, absorbing_coeff) for d in c_comp.damping_bcs
+        ]
+        c_comp.strong_bcs = [_bind_hyperbolic_bc_instance(s, t, dim, kappa, absorbing_coeff) for s in c_comp.strong_bcs]
+        c_comp.saddle_bcs = [_bind_hyperbolic_bc_instance(s, t, dim, kappa, absorbing_coeff) for s in c_comp.saddle_bcs]
+        c_comp.periodic_bcs = list(c_comp.periodic_bcs)
+        return c_comp
 
     if isinstance(obj, AbsorbingBC):
-        c = copy.copy(obj)
-        if not getattr(c, "_coeff_explicit", False) and absorbing_coeff is not None:
-            c.coeff = absorbing_coeff
-        c.coeff = bind_space_time_field(c.coeff, t, dim)
-        c.value = bind_space_time_field(c.value, t, dim)
-        return c
+        c_abs = copy.copy(obj)
+        if not getattr(c_abs, "_coeff_explicit", False) and absorbing_coeff is not None:
+            c_abs.coeff = absorbing_coeff
+        c_abs.coeff = bind_space_time_field(c_abs.coeff, t, dim)
+        c_abs.value = bind_space_time_field(c_abs.value, t, dim)
+        return c_abs
 
     return _bind_bc_instance(obj, t, dim, kappa)
 
 
-def _resolve_hyperbolic_bc_at_time(bc_spec, t: float, space, kappa, absorbing_coeff) -> CompositeBC | None:
+def _resolve_hyperbolic_bc_at_time(
+    bc_spec: BCSpec, t: float, space: FunctionSpace, kappa: CoeffOrTensor | None, absorbing_coeff: ScalarOrFn | None
+) -> CompositeBC | None:
     """Resolve `bc_spec` at time `t` into a normalized `CompositeBC` (or `None`)."""
     if bc_spec is None:
         return None
@@ -248,7 +270,7 @@ def _impedance_field(wave_speed: ScalarOrFn, density: ScalarOrFn) -> ScalarOrFn:
     if not callable(wave_speed) and not callable(density):
         return float(wave_speed) * float(np.sqrt(float(density)))
 
-    def _imp(*coords):
+    def _imp(*coords: FloatArray) -> FloatArray:
         pts = np.stack([np.asarray(c, dtype=np.float64) for c in coords], axis=-1)
         c_v = eval_scalar_field(wave_speed, pts)
         rho_v = eval_scalar_field(density, pts)
@@ -268,13 +290,13 @@ class _HyperbolicBCState:
     t: float
     A_w: csc_matrix | None
     C_w: csc_matrix | None
-    b_w: np.ndarray
+    b_w: FloatArray
     P: csc_matrix | None
     Q: csc_matrix | None
-    bc_dofs: np.ndarray
-    bc_vals: np.ndarray
+    bc_dofs: IntArray
+    bc_vals: FloatArray
     B_full: csc_matrix | None
-    d_rhs: np.ndarray | None
+    d_rhs: FloatArray | None
 
 
 class _HyperbolicOperatorEngine:
@@ -282,22 +304,22 @@ class _HyperbolicOperatorEngine:
 
     def __init__(
         self,
-        space,
+        space: FunctionSpace,
         M_base: csc_matrix,
         C_base: csc_matrix | None,
         A_base: csc_matrix,
-        b_dg_static: np.ndarray,
-        source_spec,
-        bc_spec,
-        kappa,
-        absorbing_coeff,
+        b_dg_static: FloatArray,
+        source_spec: Any,
+        bc_spec: BCSpec,
+        kappa: CoeffOrTensor | None,
+        absorbing_coeff: ScalarOrFn | None,
         *,
         static_forms: Sequence[LinearForm] = (),
         quad_order: int | None,
         mass_lumping: bool,
-        backend: str,
-        preconditioner: str | None,
-        refine_steps: int | str,
+        backend: SolverBackend | str,
+        preconditioner: PreconditionerKind | str | None,
+        refine_steps: RefineStepsSpec,
     ) -> None:
         self.space = space
         self.dim = space.mesh.dim
@@ -320,7 +342,7 @@ class _HyperbolicOperatorEngine:
         # Source cache
         self._vol_cache: _VolumeSourceCache | None = None
         self._src_kind: str = "static"
-        self._b_src_static: np.ndarray = b_dg_static.copy()
+        self._b_src_static: FloatArray = b_dg_static.copy()
         self._init_source()
 
         # BC time-dependence flags
@@ -328,13 +350,13 @@ class _HyperbolicOperatorEngine:
         self._bc_has_time_vals, self._bc_has_time_mat = _bc_hyperbolic_time_flags(bc_spec, self.dim)
         self._bc_has_time_essential = _bc_essential_time_flag(bc_spec, self.dim)
         self._static_bc_state: _HyperbolicBCState | None = None
-        self._static_bc_vals: np.ndarray = np.zeros(0, dtype=np.float64)
-        self._static_d_rhs: np.ndarray | None = None
+        self._static_bc_vals: FloatArray = np.zeros(0, dtype=np.float64)
+        self._static_d_rhs: FloatArray | None = None
 
         # Cached transformed matrices & factorized solvers
         self.P: csc_matrix | None = None
         self.Q: csc_matrix | None = None
-        self.bc_dofs: np.ndarray = np.zeros(0, dtype=np.int64)
+        self.bc_dofs: IntArray = np.zeros(0, dtype=np.int64)
         self.A_w: csc_matrix | None = None
         self.C_w: csc_matrix | None = None
         self.B_full: csc_matrix | None = None
@@ -396,7 +418,7 @@ class _HyperbolicOperatorEngine:
         else:
             raise ValueError(f"Unsupported source callable classification '{kind}'.")
 
-    def assemble_source_full(self, t: float) -> np.ndarray:
+    def assemble_source_full(self, t: float) -> FloatArray:
         if self._src_kind == "static":
             return self._b_src_static
         if self._src_kind == "space_time":
@@ -518,7 +540,7 @@ class _HyperbolicOperatorEngine:
 
     def eval_bc_time_derivs(
         self, t: float, st_t: _HyperbolicBCState, dt_scale: float
-    ) -> tuple[np.ndarray, np.ndarray, np.ndarray | None, np.ndarray | None]:
+    ) -> tuple[FloatArray, FloatArray, FloatArray | None, FloatArray | None]:
         """Compute `(v_bc, a_bc, d_dot, d_ddot)` for time-varying essential/saddle BCs at time `t`."""
         n_bc = len(st_t.bc_vals)
         d_zero = None if st_t.d_rhs is None else np.zeros_like(st_t.d_rhs)
@@ -551,6 +573,8 @@ class _HyperbolicOperatorEngine:
                 a_bc = (
                     -st_m2.bc_vals + 16.0 * st_m1.bc_vals - 30.0 * st_t.bc_vals + 16.0 * st_p1.bc_vals - st_p2.bc_vals
                 ) / (12.0 * eps * eps)
+                d_dot: FloatArray | None
+                d_ddot: FloatArray | None
                 if st_t.d_rhs is not None:
                     assert st_m2.d_rhs is not None and st_m1.d_rhs is not None
                     assert st_p1.d_rhs is not None and st_p2.d_rhs is not None
@@ -598,7 +622,7 @@ class _HyperbolicOperatorEngine:
     def close(self) -> None:
         self._clear_solvers()
 
-    def sync_operators(self, st: _HyperbolicBCState, state_vectors: list[np.ndarray] | None = None) -> None:
+    def sync_operators(self, st: _HyperbolicBCState, state_vectors: list[FloatArray] | None = None) -> None:
         """Ensure `(M_y, C_y, A_y, B_y, bc_dofs)` match `st`, rebuilding solvers only on matrix change."""
         if self._initialized and st is self._synced_state:
             return
@@ -687,7 +711,7 @@ class _HyperbolicOperatorEngine:
     def has_damping(self) -> bool:
         return self.C_y is not None
 
-    def rhs_to_y(self, b_full: np.ndarray) -> np.ndarray:
+    def rhs_to_y(self, b_full: FloatArray) -> FloatArray:
         out = b_full
         if self.P is not None:
             out = self.P.T @ out
@@ -695,11 +719,11 @@ class _HyperbolicOperatorEngine:
             out = self.Q @ out
         return out
 
-    def eval_total_rhs_y(self, t: float, st: _HyperbolicBCState) -> np.ndarray:
+    def eval_total_rhs_y(self, t: float, st: _HyperbolicBCState) -> FloatArray:
         b_full = self.assemble_source_full(t) + st.b_w
         return self.rhs_to_y(b_full)
 
-    def to_full(self, y: np.ndarray) -> np.ndarray:
+    def to_full(self, y: FloatArray) -> FloatArray:
         u = y
         if self.Q is not None:
             u = self.Q.T @ u
@@ -707,7 +731,7 @@ class _HyperbolicOperatorEngine:
             u = self.P @ u
         return u.copy()
 
-    def to_y(self, u_full: np.ndarray) -> np.ndarray:
+    def to_y(self, u_full: FloatArray) -> FloatArray:
         u = np.asarray(u_full, dtype=np.float64)
         if self.P is not None:
             ptp = np.asarray((self.P.T @ self.P).diagonal(), dtype=np.float64)
@@ -716,18 +740,18 @@ class _HyperbolicOperatorEngine:
             u = self.Q @ u
         return u.copy()
 
-    def apply_M(self, y: np.ndarray) -> np.ndarray:
+    def apply_M(self, y: FloatArray) -> FloatArray:
         return self.M_y @ y
 
-    def apply_C(self, y: np.ndarray) -> np.ndarray:
+    def apply_C(self, y: FloatArray) -> FloatArray:
         if self.C_y is None:
             return np.zeros_like(y)
         return self.C_y @ y
 
-    def apply_A(self, y: np.ndarray) -> np.ndarray:
+    def apply_A(self, y: FloatArray) -> FloatArray:
         return self.A_y @ y
 
-    def compute_energy(self, y_u: np.ndarray, y_v: np.ndarray) -> float:
+    def compute_energy(self, y_u: FloatArray, y_v: FloatArray) -> float:
         """Compute discrete mechanical energy `0.5 * v^T M v + 0.5 * u^T A u`."""
         kin = 0.5 * float(np.dot(y_v, self.M_y @ y_v))
         pot = 0.5 * float(np.dot(y_u, self.A_y @ y_u))
@@ -784,7 +808,7 @@ class _HyperbolicOperatorEngine:
         self._solvers[key] = (L, solver)
         return L, solver
 
-    def solve_impulse_jump(self, b_full: np.ndarray) -> np.ndarray:
+    def solve_impulse_jump(self, b_full: FloatArray) -> FloatArray:
         """Solve `M_y dy = rhs_to_y(b_full)` subject to homogeneous essential and saddle constraints."""
         rhs_y = self.rhs_to_y(b_full)
         z_bc = np.zeros(len(self.bc_dofs), dtype=np.float64)
@@ -792,13 +816,13 @@ class _HyperbolicOperatorEngine:
         return self.solve_linear_step(0.0, 0.0, rhs_y, z_bc, z_d)
 
     def solve_linear_step(
-        self, c_c: float, c_a: float, rhs_y: np.ndarray, bc_vals: np.ndarray, d_rhs: np.ndarray | None = None
-    ) -> np.ndarray:
+        self, c_c: float, c_a: float, rhs_y: FloatArray, bc_vals: FloatArray, d_rhs: FloatArray | None = None
+    ) -> FloatArray:
         """Solve `(M_y + c_c C_y + c_a A_y) y = rhs_y` subject to strong `bc_vals` and optional saddle `d_rhs`."""
         L, solver = self._get_solver(c_c, c_a)
         n_y = self.M_y.shape[0]
         r_mod = rhs_y.copy()
-        y_bc: np.ndarray | None = None
+        y_bc: FloatArray | None = None
 
         if len(self.bc_dofs) > 0:
             y_bc = np.zeros(n_y, dtype=np.float64)
@@ -831,9 +855,9 @@ class _UWHyperbolicBCState:
     """Evaluated ultra-weak BC specs at time `t`."""
 
     t: float
-    d_specs: list[tuple[str, list, float]]
-    n_specs: list[tuple[str, list]]
-    struct_sig: tuple
+    d_specs: list[tuple[str, list[Any], float]]
+    n_specs: list[tuple[str, list[Any]]]
+    struct_sig: tuple[Any, ...]
 
 
 class _UltraWeakHyperbolicEngine:
@@ -846,21 +870,21 @@ class _UltraWeakHyperbolicEngine:
 
     def __init__(
         self,
-        trial_space,
-        test_space,
+        trial_space: FunctionSpace,
+        test_space: FunctionSpace,
         uw_form: UltraWeakPoissonForm,
         mass_form: MassForm,
         damping_form: MassForm | None,
         rayleigh: tuple[float, float],
         wave_speed_sq: float,
-        source_spec,
-        bc_spec,
+        source_spec: Any,
+        bc_spec: BCSpec,
         *,
         static_forms: Sequence[LinearForm] = (),
         quad_order: int | None,
-        backend: str,
-        preconditioner: str | None,
-        refine_steps: int | str,
+        backend: SolverBackend | str,
+        preconditioner: PreconditionerKind | str | None,
+        refine_steps: RefineStepsSpec,
     ) -> None:
         self.trial_space = trial_space
         self.test_space = test_space
@@ -919,13 +943,13 @@ class _UltraWeakHyperbolicEngine:
         self._bc_has_time_vals, self._bc_has_time_mat = _bc_hyperbolic_time_flags(bc_spec, self.dim)
         self._static_bc_state: _UWHyperbolicBCState | None = None
 
-        self._struct_sig: tuple | None = None
+        self._struct_sig: tuple[Any, ...] | None = None
         self.P_free: csc_matrix | None = None
         self.G_r: csc_matrix | None = None
         self.M_vu_r: csc_matrix | None = None
         self.C_vu_r: csc_matrix | None = None
         self.B_stiff_r: csc_matrix | None = None
-        self.bc_dofs: np.ndarray = np.zeros(0, dtype=np.int64)
+        self.bc_dofs: IntArray = np.zeros(0, dtype=np.int64)
         self.B_elim: csc_matrix | None = None
         self._solvers: dict[tuple[float, float], FactorizedLinearSolver] = {}
 
@@ -969,7 +993,7 @@ class _UltraWeakHyperbolicEngine:
         else:
             raise ValueError(f"Unsupported source callable classification '{kind}'.")
 
-    def _assemble_source_test_full(self, t: float) -> np.ndarray:
+    def _assemble_source_test_full(self, t: float) -> FloatArray:
         if self._src_kind == "static":
             return self._ell_src_static
         if self._src_kind == "space_time":
@@ -994,6 +1018,7 @@ class _UltraWeakHyperbolicEngine:
             return self._static_bc_state
 
         raw_bc = self.bc_spec(float(t)) if callable(self.bc_spec) else self.bc_spec
+        bound_bc: BoundaryCondition | list[BoundaryCondition] | None
         if raw_bc is None:
             bound_bc = None
         elif isinstance(raw_bc, (list, tuple)):
@@ -1012,7 +1037,9 @@ class _UltraWeakHyperbolicEngine:
             self._static_bc_state = st
         return st
 
-    def eval_bc_time_derivs(self, t: float, st_t, dt_scale: float):
+    def eval_bc_time_derivs(
+        self, t: float, st_t: _UWHyperbolicBCState, dt_scale: float
+    ) -> tuple[FloatArray, FloatArray, FloatArray | None, FloatArray | None]:
         z = np.zeros(0, dtype=np.float64)
         return z, z, None, None
 
@@ -1024,7 +1051,7 @@ class _UltraWeakHyperbolicEngine:
     def close(self) -> None:
         self._clear_solvers()
 
-    def sync_operators(self, st: _UWHyperbolicBCState, state_vectors: list[np.ndarray] | None = None) -> None:
+    def sync_operators(self, st: _UWHyperbolicBCState, state_vectors: list[FloatArray] | None = None) -> None:
         if self._struct_sig == st.struct_sig:
             return
         self._clear_solvers()
@@ -1071,7 +1098,7 @@ class _UltraWeakHyperbolicEngine:
             C_r = (self.beta_K * self.B_stiff_r) if C_r is None else (C_r + self.beta_K * self.B_stiff_r).tocsc()
         self.C_vu_r = None if _has_zero_matrix(C_r) else C_r
 
-    def eval_total_rhs_y(self, t: float, st: _UWHyperbolicBCState) -> np.ndarray:
+    def eval_total_rhs_y(self, t: float, st: _UWHyperbolicBCState) -> FloatArray:
         assert self.P_free is not None
         ell_full = self._assemble_source_test_full(t).copy()
         for tag, terms, _ in st.d_specs:
@@ -1086,27 +1113,27 @@ class _UltraWeakHyperbolicEngine:
                 )
         return self.P_free @ ell_full
 
-    def apply_M(self, y: np.ndarray) -> np.ndarray:
+    def apply_M(self, y: FloatArray) -> FloatArray:
         assert self.M_vu_r is not None
         return self.M_vu_r @ y
 
-    def apply_C(self, y: np.ndarray) -> np.ndarray:
+    def apply_C(self, y: FloatArray) -> FloatArray:
         assert self.M_vu_r is not None
         if self.C_vu_r is None:
             return np.zeros(self.M_vu_r.shape[0], dtype=np.float64)
         return self.C_vu_r @ y
 
-    def apply_A(self, y: np.ndarray) -> np.ndarray:
+    def apply_A(self, y: FloatArray) -> FloatArray:
         assert self.B_stiff_r is not None
         return self.B_stiff_r @ y
 
-    def to_full(self, y: np.ndarray) -> np.ndarray:
+    def to_full(self, y: FloatArray) -> FloatArray:
         return y.copy()
 
-    def to_y(self, u_full: np.ndarray) -> np.ndarray:
+    def to_y(self, u_full: FloatArray) -> FloatArray:
         return np.asarray(u_full, dtype=np.float64).copy()
 
-    def compute_energy(self, y_u: np.ndarray, y_v: np.ndarray) -> float | None:
+    def compute_energy(self, y_u: FloatArray, y_v: FloatArray) -> float | None:
         return None
 
     def _get_solver(self, c_c: float, c_a: float) -> FactorizedLinearSolver:
@@ -1140,14 +1167,14 @@ class _UltraWeakHyperbolicEngine:
         self._solvers[key] = solver
         return solver
 
-    def solve_impulse_jump(self, ell_full: np.ndarray) -> np.ndarray:
+    def solve_impulse_jump(self, ell_full: FloatArray) -> FloatArray:
         """Solve ultra-weak mass projection for trial-space velocity jump from test functional `ell_full`."""
         assert self.P_free is not None
         return self.solve_linear_step(0.0, 0.0, self.P_free @ ell_full, np.zeros(0, dtype=np.float64), None)
 
     def solve_linear_step(
-        self, c_c: float, c_a: float, rhs_y: np.ndarray, bc_vals: np.ndarray, d_rhs: np.ndarray | None = None
-    ) -> np.ndarray:
+        self, c_c: float, c_a: float, rhs_y: FloatArray, bc_vals: FloatArray, d_rhs: FloatArray | None = None
+    ) -> FloatArray:
         assert self.G_r is not None
         n_tf = self.G_r.shape[0]
         n_tr = self.trial_space.n_dofs
@@ -1178,17 +1205,19 @@ class HyperbolicProblem:
 
     def __init__(
         self,
-        space,
+        space: FunctionSpace | SpacePair,
         *,
         stiffness_form: BilinearForm | DGPoissonSIPGForm | DGPoissonRDGP0Form | UltraWeakPoissonForm | None = None,
         mass_form: BilinearForm | None = None,
         damping_form: BilinearForm | None = None,
         rayleigh: tuple[float, float] = (0.0, 0.0),
-        source=None,
-        bc=None,
+        source: TimeSourceSpec = None,
+        bc: BCSpec = None,
         quad_order: int | None = None,
     ) -> None:
         self.rayleigh = _validate_rayleigh(rayleigh)
+        self.space: FunctionSpace
+        self.test_space: FunctionSpace | None
 
         if isinstance(space, (tuple, list)):
             if len(space) != 2:
@@ -1241,7 +1270,7 @@ class HyperbolicProblem:
 
     def _assemble_base_matrices(
         self, quad_order: int | None, mass_lumping: bool
-    ) -> tuple[csc_matrix, csc_matrix | None, csc_matrix, np.ndarray]:
+    ) -> tuple[csc_matrix, csc_matrix | None, csc_matrix, FloatArray]:
         M_base = assemble_matrix(self.space, self.mass_form, quad_order=quad_order)
         if mass_lumping:
             M_base = lump_mass_matrix(M_base, space=self.space)
@@ -1272,27 +1301,27 @@ class HyperbolicProblem:
 
     def solve(
         self,
-        u0: ScalarOrFn | LinearForm | Sequence[LinearForm] | np.ndarray,
-        v0: ScalarOrFn | LinearForm | Sequence[LinearForm] | np.ndarray = 0.0,
+        u0: ScalarOrFn | LinearForm | Sequence[LinearForm] | FloatArray,
+        v0: ScalarOrFn | LinearForm | Sequence[LinearForm] | FloatArray = 0.0,
         t_span: tuple[float, float] = (0.0, 1.0),
         *,
         dt: float | None = None,
         n_steps: int | None = None,
-        method: str = "newmark",
+        method: HyperbolicMethod | str = "newmark",
         beta: float | None = None,
         gamma: float | None = None,
         rho_inf: float | None = None,
         alpha_f: float | None = None,
         save_every: int = 1,
-        save_times: Sequence[float] | np.ndarray | None = None,
-        initial_projection: str = "l2_bc",
+        save_times: Sequence[float] | FloatArray | None = None,
+        initial_projection: InitialProjectionKind = "l2_bc",
         mass_lumping: bool = False,
         track_energy: bool = True,
-        backend: str = "auto",
-        preconditioner: str | None = "auto",
-        refine_steps: int | str = "auto",
+        backend: SolverBackend | str = "auto",
+        preconditioner: PreconditionerKind | str | None = "auto",
+        refine_steps: RefineStepsSpec = "auto",
         quad_order: int | None = None,
-        callback: Callable[[int, float, np.ndarray, np.ndarray], None] | None = None,
+        callback: Callable[[int, float, FloatArray, FloatArray], None] | None = None,
     ) -> TimeDependentResult:
         """Integrate the second-order hyperbolic PDE over ``t_span = (t0, T)``.
 
@@ -1361,7 +1390,7 @@ class HyperbolicProblem:
         t0, t_end = float(times_grid[0]), float(times_grid[-1])
         total_steps = len(dts)
 
-        target_save_times: np.ndarray | None = None
+        target_save_times: FloatArray | None = None
         if save_times is not None:
             target_save_times = np.asarray(save_times, dtype=np.float64).ravel()
             if len(target_save_times) == 0:
@@ -1378,13 +1407,15 @@ class HyperbolicProblem:
         )
         kappa = getattr(self.stiffness_form, "kappa", None)
 
+        engine: Any
         if self._is_ultra_weak:
             if mass_lumping:
                 raise ValueError("mass_lumping=True is not supported for ultra-weak hyperbolic formulations.")
+            assert self.test_space is not None
             assert isinstance(self.stiffness_form, UltraWeakPoissonForm)
             assert isinstance(self.mass_form, MassForm)
             assert self.damping_form is None or isinstance(self.damping_form, MassForm)
-            engine: _HyperbolicOperatorEngine | _UltraWeakHyperbolicEngine = _UltraWeakHyperbolicEngine(
+            engine = _UltraWeakHyperbolicEngine(
                 self.space,
                 self.test_space,
                 self.stiffness_form,
@@ -1422,8 +1453,8 @@ class HyperbolicProblem:
             )
             uw_mode = False
 
-        imp_cache: dict[int, np.ndarray] = {}
-        imp_target_space = self.test_space if uw_mode else self.space
+        imp_cache: dict[int, FloatArray] = {}
+        imp_target_space = self.test_space if (uw_mode and self.test_space is not None) else self.space
 
         try:
             st0 = engine.eval_bc_state(t0)
@@ -1472,7 +1503,7 @@ class HyperbolicProblem:
                 v0_full = v0_full.copy()
             elif (
                 not callable(v0)
-                and not isinstance(v0, (LinearForm, list, tuple))
+                and not isinstance(v0, (LinearForm, Sequence))
                 and float(v0) == 0.0
                 and len(v_bc0) == 0
                 and d_dot0 is None
@@ -1519,23 +1550,23 @@ class HyperbolicProblem:
             a0_full = engine.to_full(y_a)
 
             saved_times: list[float] = []
-            saved_u: list[np.ndarray] = []
-            saved_v: list[np.ndarray] = []
-            saved_a: list[np.ndarray] = []
+            saved_u: list[FloatArray] = []
+            saved_v: list[FloatArray] = []
+            saved_a: list[FloatArray] = []
             saved_e: list[float] = []
             eff_track_energy = bool(track_energy) and not uw_mode
             st_ptr = 0
 
             def _record_interval(
                 ta: float,
-                ua: np.ndarray,
-                va: np.ndarray,
-                aa: np.ndarray,
+                ua: FloatArray,
+                va: FloatArray,
+                aa: FloatArray,
                 ea: float | None,
                 tb: float,
-                ub: np.ndarray,
-                vb: np.ndarray,
-                ab: np.ndarray,
+                ub: FloatArray,
+                vb: FloatArray,
+                ab: FloatArray,
                 eb: float | None,
                 step_idx: int,
                 orig_idx: int = 0,
@@ -1608,8 +1639,8 @@ class HyperbolicProblem:
             st_prev = st0
 
             def _rk4_rhs(
-                t_s: float, y_u_s: np.ndarray, y_v_s: np.ndarray, dt_s: float
-            ) -> tuple[np.ndarray, np.ndarray]:
+                t_s: float, y_u_s: FloatArray, y_v_s: FloatArray, dt_s: float
+            ) -> tuple[FloatArray, FloatArray]:
                 """Evaluate `(du/dt, dv/dt)` at RK4 stage time `t_s`."""
                 st_s = engine.eval_bc_state(t_s)
                 box = [y_u_s, y_v_s]
@@ -1626,20 +1657,22 @@ class HyperbolicProblem:
                 y_a_s = engine.solve_linear_step(0.0, 0.0, rhs_acc, a_bcs, d_dds)
                 return yv_loc, y_a_s
 
-            def _bc_scatter(vals: np.ndarray, n_y: int) -> np.ndarray:
+            def _bc_scatter(vals: FloatArray, n_y: int) -> FloatArray:
                 vec = np.zeros(n_y, dtype=np.float64)
                 if len(engine.bc_dofs) > 0:
                     vec[engine.bc_dofs] = vals
                 return vec
 
-            def _zero_bc(vec: np.ndarray) -> np.ndarray:
+            def _zero_bc(vec: FloatArray) -> FloatArray:
                 if len(engine.bc_dofs) == 0:
                     return vec
                 out = vec.copy()
                 out[engine.bc_dofs] = 0.0
                 return out
 
-            def _interior_rhs(t_s: float, st_s, dt_s: float) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+            def _interior_rhs(
+                t_s: float, st_s: Any, dt_s: float
+            ) -> tuple[FloatArray, FloatArray, FloatArray, FloatArray]:
                 """Return `(b_eff_y, u_bc_vec, v_bc_vec, a_bc_vec)` moving strong Dirichlet kinematics to RHS."""
                 b_s = engine.eval_total_rhs_y(t_s, st_s)
                 n_y = len(y_u)
@@ -1903,7 +1936,7 @@ class HyperbolicProblem:
                     a_prev_full = a_curr_full
                     e_prev = e_curr
 
-            dt_out: float | np.ndarray = (
+            dt_out: float | FloatArray = (
                 float(dts[0]) if np.allclose(dts, dts[0], rtol=1e-12, atol=1e-15) else dts.copy()
             )
             return TimeDependentResult(
@@ -1941,7 +1974,7 @@ class WaveEquation(HyperbolicProblem):
 
     def __init__(
         self,
-        space,
+        space: FunctionSpace | SpacePair,
         wave_speed: ScalarOrFn = 1.0,
         *,
         stiffness_tensor: CoeffOrTensor | None = None,
@@ -1949,10 +1982,10 @@ class WaveEquation(HyperbolicProblem):
         damping: ScalarOrFn = 0.0,
         rayleigh: tuple[float, float] = (0.0, 0.0),
         reaction: ScalarOrFn = 0.0,
-        source=None,
-        bc=None,
+        source: TimeSourceSpec = None,
+        bc: BCSpec = None,
         dg_penalty: float = 10.0,
-        test_norm: str = "h2",
+        test_norm: TestNormKind = "h2",
         quad_order: int | None = None,
     ) -> None:
         if stiffness_tensor is not None:
@@ -2035,15 +2068,15 @@ class WaveEquation(HyperbolicProblem):
 
 
 def estimate_cfl_dt(
-    space,
+    space: FunctionSpace,
     wave_speed: ScalarOrFn = 1.0,
     *,
     density: ScalarOrFn = 1.0,
     mass_lumping: bool = False,
-    method: str = "leapfrog",
+    method: HyperbolicMethod | str = "leapfrog",
     safety: float = 0.9,
     exact: bool = False,
-    bc=None,
+    bc: BCSpec = None,
     dg_penalty: float = 10.0,
 ) -> float:
     """Estimate a stable explicit time step `dt` for `leapfrog` or `rk4` on `space`.
@@ -2119,9 +2152,9 @@ def estimate_cfl_dt(
 
 
 def solve_hyperbolic(
-    space,
-    u0: ScalarOrFn | LinearForm | Sequence[LinearForm] | np.ndarray,
-    v0: ScalarOrFn | LinearForm | Sequence[LinearForm] | np.ndarray = 0.0,
+    space: FunctionSpace | SpacePair,
+    u0: ScalarOrFn | LinearForm | Sequence[LinearForm] | FloatArray,
+    v0: ScalarOrFn | LinearForm | Sequence[LinearForm] | FloatArray = 0.0,
     t_span: tuple[float, float] = (0.0, 1.0),
     *,
     dt: float | None = None,
@@ -2130,23 +2163,23 @@ def solve_hyperbolic(
     mass_form: BilinearForm | None = None,
     damping_form: BilinearForm | None = None,
     rayleigh: tuple[float, float] = (0.0, 0.0),
-    source=None,
-    bc=None,
-    method: str = "newmark",
+    source: TimeSourceSpec = None,
+    bc: BCSpec = None,
+    method: HyperbolicMethod | str = "newmark",
     beta: float | None = None,
     gamma: float | None = None,
     rho_inf: float | None = None,
     alpha_f: float | None = None,
     save_every: int = 1,
-    save_times: Sequence[float] | np.ndarray | None = None,
-    initial_projection: str = "l2_bc",
+    save_times: Sequence[float] | FloatArray | None = None,
+    initial_projection: InitialProjectionKind = "l2_bc",
     mass_lumping: bool = False,
     track_energy: bool = True,
-    backend: str = "auto",
-    preconditioner: str | None = "auto",
-    refine_steps: int | str = "auto",
+    backend: SolverBackend | str = "auto",
+    preconditioner: PreconditionerKind | str | None = "auto",
+    refine_steps: RefineStepsSpec = "auto",
     quad_order: int | None = None,
-    callback: Callable[[int, float, np.ndarray, np.ndarray], None] | None = None,
+    callback: Callable[[int, float, FloatArray, FloatArray], None] | None = None,
 ) -> TimeDependentResult:
     """Functional shortcut for :class:`HyperbolicProblem`."""
     prob = HyperbolicProblem(

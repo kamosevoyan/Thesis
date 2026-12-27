@@ -1,4 +1,4 @@
-"""Boundary condition enforcement (Dirichlet, Hermite, Simply-Supported, Clamped, Robin, Nitsche, Periodic, Composite)."""
+"""Boundary conditions (Dirichlet, Hermite, Simply-Supported, Clamped, Robin, Nitsche, Periodic, Composite)."""
 
 from fem.bc.conditions import (
     AbsorbingBC,
